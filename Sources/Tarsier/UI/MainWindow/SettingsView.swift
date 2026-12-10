@@ -3,9 +3,9 @@ import AppKit
 
 struct SettingsView: View {
     @Environment(\.colorScheme) private var colorScheme
-    @Bindable var monitor: SystemMonitor
-    @Bindable var settings: AppSettings
-    private let updateManager = AppUpdateManager.shared
+    let monitor: SystemMonitor
+    @ObservedObject var settings: AppSettings
+    @ObservedObject private var updateManager = AppUpdateManager.shared
 
     @State private var dbSizeBytes: UInt64 = 0
     @State private var isRepoLinkHovered: Bool = false
@@ -38,81 +38,8 @@ struct SettingsView: View {
                     icon: "menubar.rectangle",
                     accent: TarsierPalette.cpu
                 ) {
-                    // 实时菜单栏预览条
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text(L10n.t("实时预览", "Live Preview"))
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Text(L10n.t("点击状态栏图标展开浮窗 · 右键打开快捷菜单", "Left-click for popover · Right-click for quick menu"))
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(.tertiary)
-                        }
-
-                        HStack {
-                            Spacer()
-                            HStack(spacing: 7) {
-                                TarsierMenuBarIcon(
-                                    isAlert: monitor.cpu.totalUsage >= 85.0 || (monitor.cpu.temperatureC ?? 0) >= 82.0
-                                )
-
-                                if settings.showMenuBarSparkline {
-                                    SmoothWaveChart(
-                                        primary: Array(monitor.cpuHistory.suffix(18)),
-                                        primaryColor: .primary,
-                                        maxValue: 100,
-                                        lineWidth: 1.25
-                                    )
-                                    .frame(width: 24, height: 12)
-                                }
-
-                                if settings.showMenuBarCPU {
-                                    Text(String(format: "%.0f%%", monitor.cpu.totalUsage))
-                                        .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
-                                }
-
-                                if settings.showMenuBarTemp {
-                                    let temp = monitor.cpu.temperatureC ?? 46
-                                    Text(String(format: "%.0f°C", temp))
-                                        .font(.system(size: 11.5, weight: .medium).monospacedDigit())
-                                        .foregroundStyle(temp >= 82 ? .red : (temp >= 68 ? .orange : .secondary))
-                                }
-
-                                if settings.showMenuBarMemory {
-                                    Text(ByteFormat.memoryCompact(monitor.memory.usedBytes))
-                                        .font(.system(size: 11.5, weight: .medium).monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                }
-
-                                if settings.showMenuBarNetwork {
-                                    Text("↓\(ByteFormat.speedCompact(monitor.network.downBytesPerSec))")
-                                        .font(.system(size: 11, weight: .medium).monospacedDigit())
-                                }
-
-                                if settings.showMenuBarBattery {
-                                    Text("\(monitor.battery.isPresent ? monitor.battery.percentage : 100)%")
-                                        .font(.system(size: 11.5, weight: .medium).monospacedDigit())
-                                }
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(
-                                TarsierPalette.cardBackground,
-                                in: Capsule()
-                            )
-                            .overlay(
-                                Capsule().strokeBorder(TarsierPalette.hairline, lineWidth: 0.75)
-                            )
-                            .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.25 : 0.05), radius: 3, y: 1)
-                            Spacer()
-                        }
-                        .padding(.vertical, 10)
-                        .background(
-                            TarsierPalette.subtleSurface,
-                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        )
-                    }
+                    // 实时菜单栏预览条（独立子视图订阅高频指标，避免整页设置表单每秒重绘）
+                    SettingsMenuBarLivePreview(monitor: monitor, settings: settings)
 
                     // 2x3 开关卡片网格
                     LazyVGrid(
@@ -155,25 +82,25 @@ struct SettingsView: View {
                             isOn: $settings.showMenuBarNetwork
                         )
                         menuBarToggleTile(
-                            icon: "battery.75percent",
+                            icon: TarsierSymbols.batteryLevel,
                             accent: TarsierPalette.battery,
                             title: L10n.t("电池电量", "Battery Level"),
                             subtitle: L10n.t("剩余电量百分比", "Remaining battery percentage"),
                             isOn: $settings.showMenuBarBattery
                         )
                     }
-                    .onChange(of: settings.showMenuBarSparkline) { _, _ in monitor.onMenuBarLayoutChange?() }
-                    .onChange(of: settings.showMenuBarCPU) { _, _ in monitor.onMenuBarLayoutChange?() }
-                    .onChange(of: settings.showMenuBarTemp) { _, enabled in
+                    .onChangeCompat(of: settings.showMenuBarSparkline) { _ in monitor.onMenuBarLayoutChange?() }
+                    .onChangeCompat(of: settings.showMenuBarCPU) { _ in monitor.onMenuBarLayoutChange?() }
+                    .onChangeCompat(of: settings.showMenuBarTemp) { enabled in
                         if enabled { monitor.sampleNow(forceAll: true) }
                         monitor.onMenuBarLayoutChange?()
                     }
-                    .onChange(of: settings.showMenuBarMemory) { _, _ in monitor.onMenuBarLayoutChange?() }
-                    .onChange(of: settings.showMenuBarNetwork) { _, enabled in
+                    .onChangeCompat(of: settings.showMenuBarMemory) { _ in monitor.onMenuBarLayoutChange?() }
+                    .onChangeCompat(of: settings.showMenuBarNetwork) { enabled in
                         if enabled { monitor.sampleNow(forceAll: true) }
                         monitor.onMenuBarLayoutChange?()
                     }
-                    .onChange(of: settings.showMenuBarBattery) { _, enabled in
+                    .onChangeCompat(of: settings.showMenuBarBattery) { enabled in
                         if enabled { monitor.sampleNow(forceAll: true) }
                         monitor.onMenuBarLayoutChange?()
                     }
@@ -243,7 +170,7 @@ struct SettingsView: View {
                 settingsSection(
                     title: L10n.t("刷新与历史数据", "Refresh & History"),
                     subtitle: L10n.t("调整数据刷新频率与本地历史记录的保留时长", "Configure sampling interval and local history retention"),
-                    icon: "gauge.with.dots.needle.67percent",
+                    icon: TarsierSymbols.performanceGauge,
                     accent: TarsierPalette.disk
                 ) {
                     settingRow(
@@ -902,5 +829,88 @@ struct SettingsView: View {
         Rectangle()
             .fill(TarsierPalette.hairline)
             .frame(height: 1)
+    }
+}
+
+private struct SettingsMenuBarLivePreview: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @ObservedObject var monitor: SystemMonitor
+    @ObservedObject var settings: AppSettings
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(L10n.t("实时预览", "Live Preview"))
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(L10n.t("点击状态栏图标展开浮窗 · 右键打开快捷菜单", "Left-click for popover · Right-click for quick menu"))
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.tertiary)
+            }
+
+            HStack {
+                Spacer()
+                HStack(spacing: 7) {
+                    TarsierMenuBarIcon(
+                        isAlert: monitor.cpu.totalUsage >= 85.0 || (monitor.cpu.temperatureC ?? 0) >= 82.0
+                    )
+
+                    if settings.showMenuBarSparkline {
+                        SmoothWaveChart(
+                            primary: Array(monitor.cpuHistory.suffix(18)),
+                            primaryColor: .primary,
+                            maxValue: 100,
+                            lineWidth: 1.25
+                        )
+                        .frame(width: 24, height: 12)
+                    }
+
+                    if settings.showMenuBarCPU {
+                        Text(String(format: "%.0f%%", monitor.cpu.totalUsage))
+                            .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                    }
+
+                    if settings.showMenuBarTemp {
+                        let temp = monitor.cpu.temperatureC ?? 46
+                        Text(String(format: "%.0f°C", temp))
+                            .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                            .foregroundStyle(temp >= 82 ? .red : (temp >= 68 ? .orange : .secondary))
+                    }
+
+                    if settings.showMenuBarMemory {
+                        Text(ByteFormat.memoryCompact(monitor.memory.usedBytes))
+                            .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if settings.showMenuBarNetwork {
+                        Text("↓\(ByteFormat.speedCompact(monitor.network.downBytesPerSec))")
+                            .font(.system(size: 11, weight: .medium).monospacedDigit())
+                    }
+
+                    if settings.showMenuBarBattery {
+                        Text("\(monitor.battery.isPresent ? monitor.battery.percentage : 100)%")
+                            .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(
+                    TarsierPalette.cardBackground,
+                    in: Capsule()
+                )
+                .overlay(
+                    Capsule().strokeBorder(TarsierPalette.hairline, lineWidth: 0.75)
+                )
+                .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.25 : 0.05), radius: 3, y: 1)
+                Spacer()
+            }
+            .padding(.vertical, 10)
+            .background(
+                TarsierPalette.subtleSurface,
+                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+            )
+        }
     }
 }

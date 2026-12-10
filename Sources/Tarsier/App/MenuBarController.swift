@@ -78,8 +78,8 @@ final class MenuBarController: NSObject {
 }
 
 private struct MenuBarStatusLabelView: View {
-    @Bindable var monitor: SystemMonitor
-    @Bindable var settings: AppSettings
+    @ObservedObject var monitor: SystemMonitor
+    @ObservedObject var settings: AppSettings
 
     private var isAlertState: Bool {
         monitor.cpu.totalUsage >= 85.0 || (monitor.cpu.temperatureC ?? 0) >= 82.0

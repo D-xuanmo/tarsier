@@ -5,7 +5,7 @@
 
   <p>
     <a href="https://github.com/D-xuanmo/tarsier/releases"><img src="https://img.shields.io/github/v/release/D-xuanmo/tarsier?include_prereleases&label=Release" alt="Release" /></a>
-    <img src="https://img.shields.io/badge/macOS-14.0%2B-000000?logo=apple&logoColor=white" alt="macOS 14.0+" />
+    <img src="https://img.shields.io/badge/macOS-13.0%2B-000000?logo=apple&logoColor=white" alt="macOS 13.0+" />
     <img src="https://img.shields.io/badge/Arch-Apple%20Silicon%20%26%20Intel-blue" alt="Universal Binary" />
     <img src="https://img.shields.io/badge/Swift-6.0-F05138?logo=swift&logoColor=white" alt="Swift 6.0" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-green" alt="AGPL-3.0" /></a>
@@ -99,7 +99,7 @@
 ## Installation & Usage
 
 ### System Requirements
-- **OS**: macOS 14.0 (Sonoma) or later
+- **OS**: macOS 13.0 (Ventura) or later
 - **Architecture**: Apple Silicon (M-series) & Intel Mac (Universal Binary)
 
 ### Option 1: Download Prebuilt App (Recommended)
@@ -140,7 +140,7 @@ open build/Tarsier.app
 
 ```text
 tarsier/
-├── Package.swift                        # SwiftPM manifest (macOS 14+, zero third-party deps)
+├── Package.swift                        # SwiftPM manifest (macOS 13+, zero third-party deps)
 ├── Resources/
 │   ├── Info.plist                       # App metadata (LSUIElement menu bar app)
 │   ├── AppIcon.icns                     # macOS app icon

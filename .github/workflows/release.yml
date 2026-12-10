@@ -145,7 +145,7 @@ jobs:
             fi
             cat <<EOF
           ### 安装说明
-          - 支持 **Apple Silicon (M 系列)** 与 **Intel Mac**（Universal Binary），系统要求 **macOS 14.0+**。
+          - 支持 **Apple Silicon (M 系列)** 与 **Intel Mac**（Universal Binary），系统要求 **macOS 13.0+**。
           - 推荐下载 \`Tarsier-${VERSION}-universal.dmg\`，打开后将 **Tarsier.app** 拖入 \`Applications\` 文件夹即可；也可直接下载 \`.zip\` 解压运行。
           - 当前发布包使用 Ad-hoc 签名，首次启动如遇 macOS 提示“无法验证开发者”或“已损坏”，可在终端执行：
             \`\`\`bash

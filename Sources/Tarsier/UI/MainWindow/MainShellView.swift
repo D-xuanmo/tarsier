@@ -1,10 +1,112 @@
 import SwiftUI
 
 struct MainShellView: View {
+    let monitor: SystemMonitor
+    @ObservedObject var navigation: SystemMonitor.NavigationState
+    @ObservedObject var settings: AppSettings
+
+    init(monitor: SystemMonitor, settings: AppSettings) {
+        self.monitor = monitor
+        self.navigation = monitor.navigation
+        self.settings = settings
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            MainSidebarRailView(
+                monitor: monitor,
+                navigation: monitor.navigation,
+                connectionsState: monitor.connectionsState,
+                settings: settings,
+                updateManager: AppUpdateManager.shared
+            )
+            .frame(width: 220)
+
+            Rectangle()
+                .fill(TarsierPalette.hairline)
+                .frame(width: 1)
+                .ignoresSafeArea()
+
+            detailWorkspace
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .ignoresSafeArea(.container, edges: .top)
+        .environment(\.locale, settings.locale)
+    }
+
+    // MARK: - Detail Workspace
+
+    private var detailWorkspace: some View {
+        ZStack(alignment: .bottomTrailing) {
+            TarsierPalette.canvasBackground
+                .ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                // 统一顶栏（与左侧交通灯等高对齐）
+                HStack(spacing: 10) {
+                    Text(navigation.activeNav.localizedTitle)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.primary)
+
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .frame(height: 40)
+
+                Rectangle()
+                    .fill(TarsierPalette.hairline)
+                    .frame(height: 1)
+
+                Group {
+                    switch navigation.activeNav {
+                    case .processes:
+                        ProcessesView(monitor: monitor)
+                    case .performance:
+                        PerformanceView(monitor: monitor)
+                    case .connections:
+                        ConnectionsView(monitor: monitor)
+                    case .fileLocks:
+                        FileLocksView(monitor: monitor)
+                    case .history:
+                        HistoryView(monitor: monitor)
+                    case .startup:
+                        StartupView(monitor: monitor)
+                    case .rules:
+                        RulesView(monitor: monitor, settings: settings)
+                    case .settings:
+                        SettingsView(monitor: monitor, settings: settings)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+
+            if let toast = navigation.toastMessage {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(TarsierPalette.cpu)
+                    Text(toast)
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .padding(.horizontal, 13)
+                .padding(.vertical, 8)
+                .tarsierToastSurface(cornerRadius: 10)
+                .padding(16)
+                .transition(.opacity.combined(with: .move(edge: .bottom)))
+            }
+        }
+        .animation(.easeInOut(duration: 0.18), value: navigation.toastMessage)
+    }
+}
+
+/// 独立侧边栏视图：仅侧边栏订阅高频实时徽标（进程数 / CPU 温度），
+/// 防止每秒采样触发右侧非实时详情页（设置 / 历史 / 启动项 / 规则 / 文件锁）的视图树重算。
+private struct MainSidebarRailView: View {
     @Environment(\.colorScheme) private var colorScheme
-    @Bindable var monitor: SystemMonitor
-    @Bindable var settings: AppSettings
-    private let updateManager = AppUpdateManager.shared
+    @ObservedObject var monitor: SystemMonitor
+    @ObservedObject var navigation: SystemMonitor.NavigationState
+    @ObservedObject var connectionsState: SystemMonitor.ConnectionsState
+    @ObservedObject var settings: AppSettings
+    @ObservedObject var updateManager: AppUpdateManager
 
     @State private var hoveredNav: MainNavTab? = nil
 
@@ -23,25 +125,6 @@ struct MainShellView: View {
     }
 
     var body: some View {
-        HStack(spacing: 0) {
-            sidebarRail
-                .frame(width: 220)
-
-            Rectangle()
-                .fill(TarsierPalette.hairline)
-                .frame(width: 1)
-                .ignoresSafeArea()
-
-            detailWorkspace
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-        .ignoresSafeArea(.container, edges: .top)
-        .environment(\.locale, settings.locale)
-    }
-
-    // MARK: - Custom Native Sidebar
-
-    private var sidebarRail: some View {
         ZStack {
             SidebarVisualEffectBackdrop()
                 .ignoresSafeArea()
@@ -91,7 +174,7 @@ struct MainShellView: View {
     }
 
     private func sidebarRow(for tab: MainNavTab) -> some View {
-        let isSelected = monitor.activeNav == tab
+        let isSelected = navigation.activeNav == tab
         let isHovered = hoveredNav == tab
         let accent = navAccent(for: tab)
 
@@ -172,69 +255,6 @@ struct MainShellView: View {
         }
     }
 
-    // MARK: - Detail Workspace
-
-    private var detailWorkspace: some View {
-        ZStack(alignment: .bottomTrailing) {
-            TarsierPalette.canvasBackground
-                .ignoresSafeArea()
-
-            VStack(spacing: 0) {
-                // 统一顶栏（与左侧交通灯等高对齐）
-                HStack(spacing: 10) {
-                    Text(monitor.activeNav.localizedTitle)
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.primary)
-
-                    Spacer()
-                }
-                .padding(.horizontal, 16)
-                .frame(height: 40)
-
-                Rectangle()
-                    .fill(TarsierPalette.hairline)
-                    .frame(height: 1)
-
-                Group {
-                    switch monitor.activeNav {
-                    case .processes:
-                        ProcessesView(monitor: monitor)
-                    case .performance:
-                        PerformanceView(monitor: monitor)
-                    case .connections:
-                        ConnectionsView(monitor: monitor)
-                    case .fileLocks:
-                        FileLocksView(monitor: monitor)
-                    case .history:
-                        HistoryView(monitor: monitor)
-                    case .startup:
-                        StartupView(monitor: monitor)
-                    case .rules:
-                        RulesView(monitor: monitor, settings: settings)
-                    case .settings:
-                        SettingsView(monitor: monitor, settings: settings)
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-
-            if let toast = monitor.toastMessage {
-                HStack(spacing: 8) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .foregroundStyle(TarsierPalette.cpu)
-                    Text(toast)
-                        .font(.system(size: 12, weight: .medium))
-                }
-                .padding(.horizontal, 13)
-                .padding(.vertical, 8)
-                .tarsierToastSurface(cornerRadius: 10)
-                .padding(16)
-                .transition(.opacity.combined(with: .move(edge: .bottom)))
-            }
-        }
-        .animation(.easeInOut(duration: 0.18), value: monitor.toastMessage)
-    }
-
     // MARK: - Helpers
 
     private var chipBrief: String {
@@ -265,7 +285,7 @@ struct MainShellView: View {
         case .performance:
             return monitor.cpu.temperatureC.map { String(format: "%.0f°C", $0) }
         case .connections:
-            return monitor.listenPortCount > 0 ? "\(monitor.listenPortCount)" : nil
+            return connectionsState.listenPortCount > 0 ? "\(connectionsState.listenPortCount)" : nil
         case .rules:
             let active = settings.automationRules.filter(\.isEnabled).count
             return active > 0 ? "\(active)" : nil

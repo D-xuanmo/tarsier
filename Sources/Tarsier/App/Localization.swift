@@ -58,7 +58,7 @@ enum ResolvedLanguage: String, Equatable, Sendable {
 }
 
 /// 轻量强类型本地化工具：在 @MainActor 上直接读取 AppSettings.shared.language，
-/// 配合 SwiftUI @Observable 实现零重启即时切换中英文。
+/// 配合视图对 AppSettings 的观察实现零重启即时切换中英文。
 enum L10n {
     @MainActor
     static var current: ResolvedLanguage {

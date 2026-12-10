@@ -53,7 +53,8 @@ private enum ProcessTableCol {
 
 struct ProcessesView: View {
     @Environment(\.colorScheme) private var colorScheme
-    @Bindable var monitor: SystemMonitor
+    @ObservedObject var monitor: SystemMonitor
+    @ObservedObject private var settings = AppSettings.shared
 
     @State private var viewMode: ProcessViewMode = .app
     @State private var archFilter: ProcessArchitecture = .all
@@ -115,7 +116,7 @@ struct ProcessesView: View {
             }
         }
         .padding(14)
-        .onChange(of: monitor.selectedPid) { _, newPid in
+        .onChangeCompat(of: monitor.selectedPid) { newPid in
             updateCommandLine(for: newPid)
             monitor.refreshSelectedProcessConnections()
         }

@@ -1,15 +1,22 @@
 import SwiftUI
 
 struct ConnectionsView: View {
-    @Bindable var monitor: SystemMonitor
+    let monitor: SystemMonitor
+    @ObservedObject var connectionsState: SystemMonitor.ConnectionsState
+    @ObservedObject private var settings = AppSettings.shared
 
     @State private var listenOnly: Bool = true
     @State private var protoFilter: String = "ALL"
     @State private var searchText: String = ""
 
+    init(monitor: SystemMonitor) {
+        self.monitor = monitor
+        self.connectionsState = monitor.connectionsState
+    }
+
     private var filtered: [PortConnection] {
         let q = searchText.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ":", with: "").lowercased()
-        return monitor.connections.filter { c in
+        return connectionsState.connections.filter { c in
             if listenOnly && c.state != "LISTEN" { return false }
             if protoFilter != "ALL" && c.proto != protoFilter { return false }
             if q.isEmpty { return true }

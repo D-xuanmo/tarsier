@@ -4,7 +4,7 @@ import PackageDescription
 let package = Package(
     name: "Tarsier",
     platforms: [
-        .macOS(.v14)
+        .macOS(.v13)
     ],
     products: [
         .executable(name: "Tarsier", targets: ["Tarsier"])

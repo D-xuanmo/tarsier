@@ -1,5 +1,5 @@
 import Foundation
-import Observation
+import Combine
 import AppKit
 
 enum MainNavTab: String, CaseIterable, Identifiable {
@@ -36,7 +36,7 @@ enum MainNavTab: String, CaseIterable, Identifiable {
         case .fileLocks: return "lock.doc"
         case .history: return "clock.arrow.circlepath"
         case .startup: return "power"
-        case .rules: return "bolt.badge.automatic"
+        case .rules: return TarsierSymbols.automationRule
         case .settings: return "gearshape"
         }
     }
@@ -71,17 +71,56 @@ enum PerformanceSubTab: String, CaseIterable, Identifiable {
         case .disk: return "internaldrive"
         case .network: return "wifi"
         case .gpu: return "display"
-        case .battery: return "battery.75percent"
+        case .battery: return TarsierSymbols.batteryLevel
         }
     }
 }
 
 @MainActor
-@Observable
-final class SystemMonitor {
+final class SystemMonitor: ObservableObject {
     static let shared = SystemMonitor()
 
-    // Live Metrics
+    // MARK: - Low-Frequency Sub-Stores
+    // 将导航、端口、文件锁、启动项与历史回放拆分为独立 ObservableObject，
+    // 避免非实时页面被每秒一次的 CPU/内存高频采样唤醒重绘。
+
+    @MainActor
+    final class NavigationState: ObservableObject {
+        @Published var activeNav: MainNavTab = .processes
+        @Published var activePerfTab: PerformanceSubTab = .cpu
+        @Published var toastMessage: String? = nil
+    }
+
+    @MainActor
+    final class ConnectionsState: ObservableObject {
+        @Published var connections: [PortConnection] = []
+        @Published var listenPortCount: Int = 0
+    }
+
+    @MainActor
+    final class FileLocksState: ObservableObject {
+        @Published var fileLocks: [FileLockItem] = []
+        @Published var fileLockTargetPath: String = ""
+        @Published var isScanningFileLocks: Bool = false
+    }
+
+    @MainActor
+    final class StartupState: ObservableObject {
+        @Published var startupItems: [StartupItem] = []
+    }
+
+    @MainActor
+    final class HistoryState: ObservableObject {
+        @Published var historySamples: [HistorySample] = []
+    }
+
+    let navigation = NavigationState()
+    let connectionsState = ConnectionsState()
+    let fileLocksState = FileLocksState()
+    let startupState = StartupState()
+    let historyState = HistoryState()
+
+    // Live Metrics (高频采样字段：每次 tick 合并发送一次 objectWillChange，避免逐字段重复广播)
     var cpu = CPUMetrics()
     var memory = MemoryMetrics()
     var disk = DiskMetrics()
@@ -108,61 +147,97 @@ final class SystemMonitor {
     var gpuMemoryGBHistory: [Double] = Array(repeating: 0, count: 60)
     var batteryPowerHistory: [Double] = Array(repeating: 0, count: 60)
 
-    // Processes, Ports, File Locks, Startup, History
+    // Live Process Snapshot
     var processes: [ProcessItem] = []
     var appGroups: [AppProcessGroup] = []
     var runningAppCount: Int = 0
-    var connections: [PortConnection] = []
-    var listenPortCount: Int = 0
     var selectedProcessConnections: [PortConnection] = []
-    var fileLocks: [FileLockItem] = []
-    var fileLockTargetPath: String = ""
-    var isScanningFileLocks: Bool = false
-    var startupItems: [StartupItem] = []
-    var historySamples: [HistorySample] = []
+    var selectedPid: Int32? = nil {
+        willSet {
+            if selectedPid != newValue {
+                objectWillChange.send()
+            }
+        }
+    }
 
-    // Navigation & Global Selection
-    var activeNav: MainNavTab = .processes
-    var activePerfTab: PerformanceSubTab = .cpu
-    var selectedPid: Int32? = nil
-    var toastMessage: String? = nil
+    // Convenience forwarding properties to low-frequency sub-stores
+    var connections: [PortConnection] {
+        get { connectionsState.connections }
+        set { connectionsState.connections = newValue }
+    }
+    var listenPortCount: Int {
+        get { connectionsState.listenPortCount }
+        set { connectionsState.listenPortCount = newValue }
+    }
+    var fileLocks: [FileLockItem] {
+        get { fileLocksState.fileLocks }
+        set { fileLocksState.fileLocks = newValue }
+    }
+    var fileLockTargetPath: String {
+        get { fileLocksState.fileLockTargetPath }
+        set { fileLocksState.fileLockTargetPath = newValue }
+    }
+    var isScanningFileLocks: Bool {
+        get { fileLocksState.isScanningFileLocks }
+        set { fileLocksState.isScanningFileLocks = newValue }
+    }
+    var startupItems: [StartupItem] {
+        get { startupState.startupItems }
+        set { startupState.startupItems = newValue }
+    }
+    var historySamples: [HistorySample] {
+        get { historyState.historySamples }
+        set { historyState.historySamples = newValue }
+    }
+    var activeNav: MainNavTab {
+        get { navigation.activeNav }
+        set { navigation.activeNav = newValue }
+    }
+    var activePerfTab: PerformanceSubTab {
+        get { navigation.activePerfTab }
+        set { navigation.activePerfTab = newValue }
+    }
+    var toastMessage: String? {
+        get { navigation.toastMessage }
+        set { navigation.toastMessage = newValue }
+    }
 
     // Visibility state (used to throttle/skip off-screen heavy collectors)
-    @ObservationIgnored private var isMainWindowVisible: Bool = false
-    @ObservationIgnored private var isPopoverVisible: Bool = false
-    @ObservationIgnored private var isPopoverShowingPorts: Bool = false
+    private var isMainWindowVisible: Bool = false
+    private var isPopoverVisible: Bool = false
+    private var isPopoverShowingPorts: Bool = false
 
     // Collectors (accessed exclusively on workerQueue)
-    @ObservationIgnored private let workerQueue = DispatchQueue(label: "com.tarsier.metrics.worker", qos: .utility)
-    @ObservationIgnored private let cpuMemCollector = CPUAndMemoryCollector()
-    @ObservationIgnored private let processCollector = ProcessCollector()
-    @ObservationIgnored private let netDiskCollector = NetworkAndDiskCollector()
-    @ObservationIgnored private let sensorCollector = HardwareSensorsCollector()
-    @ObservationIgnored private let portLockScanner = PortAndFileLockScanner()
-    @ObservationIgnored private let startupManager = StartupManager()
-    @ObservationIgnored let historyStore = HistoryStore()
+    private let workerQueue = DispatchQueue(label: "com.tarsier.metrics.worker", qos: .utility)
+    private let cpuMemCollector = CPUAndMemoryCollector()
+    private let processCollector = ProcessCollector()
+    private let netDiskCollector = NetworkAndDiskCollector()
+    private let sensorCollector = HardwareSensorsCollector()
+    private let portLockScanner = PortAndFileLockScanner()
+    private let startupManager = StartupManager()
+    let historyStore = HistoryStore()
 
     // Cached snapshots & timestamps (accessed exclusively on workerQueue)
-    @ObservationIgnored nonisolated(unsafe) private var lastThermalSnap = ThermalMetrics()
-    @ObservationIgnored nonisolated(unsafe) private var lastDiskSnap = DiskMetrics()
-    @ObservationIgnored nonisolated(unsafe) private var lastGPUSnap = GPUMetrics()
-    @ObservationIgnored nonisolated(unsafe) private var lastBatterySnap = BatteryMetrics()
-    @ObservationIgnored nonisolated(unsafe) private var lastTempSampleTime: TimeInterval = 0
-    @ObservationIgnored nonisolated(unsafe) private var lastBatterySampleTime: TimeInterval = 0
-    @ObservationIgnored nonisolated(unsafe) private var lastHistoryRecordTime: TimeInterval = 0
-    @ObservationIgnored nonisolated(unsafe) private var lastRuleProcessScanTime: TimeInterval = 0
-    @ObservationIgnored nonisolated(unsafe) private var lastConnectionsScanTime: TimeInterval = 0
-    @ObservationIgnored nonisolated(unsafe) private var lastSelectedPidPortScanTime: TimeInterval = 0
-    @ObservationIgnored nonisolated(unsafe) private var lastPruneTime: TimeInterval = 0
+    nonisolated(unsafe) private var lastThermalSnap = ThermalMetrics()
+    nonisolated(unsafe) private var lastDiskSnap = DiskMetrics()
+    nonisolated(unsafe) private var lastGPUSnap = GPUMetrics()
+    nonisolated(unsafe) private var lastBatterySnap = BatteryMetrics()
+    nonisolated(unsafe) private var lastTempSampleTime: TimeInterval = 0
+    nonisolated(unsafe) private var lastBatterySampleTime: TimeInterval = 0
+    nonisolated(unsafe) private var lastHistoryRecordTime: TimeInterval = 0
+    nonisolated(unsafe) private var lastRuleProcessScanTime: TimeInterval = 0
+    nonisolated(unsafe) private var lastConnectionsScanTime: TimeInterval = 0
+    nonisolated(unsafe) private var lastSelectedPidPortScanTime: TimeInterval = 0
+    nonisolated(unsafe) private var lastPruneTime: TimeInterval = 0
 
-    @ObservationIgnored private var timer: Timer?
-    @ObservationIgnored private var tickCounter: Int = 0
-    @ObservationIgnored private var isSampling: Bool = false
-    @ObservationIgnored private var appliedRuleKeys: Set<String> = []
-    @ObservationIgnored private var iconCache: [String: NSImage] = [:]
+    private var timer: Timer?
+    private var tickCounter: Int = 0
+    private var isSampling: Bool = false
+    private var appliedRuleKeys: Set<String> = []
+    private var iconCache: [String: NSImage] = [:]
 
-    @ObservationIgnored var onMenuBarUpdate: (() -> Void)?
-    @ObservationIgnored var onMenuBarLayoutChange: (() -> Void)?
+    var onMenuBarUpdate: (() -> Void)?
+    var onMenuBarLayoutChange: (() -> Void)?
 
     private init() {}
 
@@ -417,6 +492,8 @@ final class SystemMonitor {
             }
 
             Task { @MainActor in
+                // 单次采样合并触发一次 objectWillChange，替代逐字段 @Published 的数十次广播
+                self.objectWillChange.send()
                 self.cpu = cpuSnap
                 self.memory = memSnap
                 self.pushRing(&self.cpuHistory, cpuSnap.totalUsage)
@@ -496,7 +573,10 @@ final class SystemMonitor {
 
     func refreshSelectedProcessConnections() {
         guard let pid = selectedPid else {
-            selectedProcessConnections = []
+            if !selectedProcessConnections.isEmpty {
+                objectWillChange.send()
+                selectedProcessConnections = []
+            }
             return
         }
         let procName = processes.first(where: { $0.pid == pid })?.name ?? "PID \(pid)"
@@ -506,6 +586,7 @@ final class SystemMonitor {
             self.lastSelectedPidPortScanTime = Date().timeIntervalSinceReferenceDate
             Task { @MainActor in
                 if self.selectedPid == pid {
+                    self.objectWillChange.send()
                     self.selectedProcessConnections = found
                 }
             }
@@ -645,11 +726,63 @@ final class SystemMonitor {
         if iconCache.count >= 300 {
             iconCache.removeAll(keepingCapacity: true)
         }
-        let pathToUse = bundlePath ?? executablePath
-        let img = NSWorkspace.shared.icon(forFile: pathToUse)
-        img.size = NSSize(width: 18, height: 18)
-        iconCache[key] = img
-        return img
+
+        let source: NSImage
+        let selfBundlePath = Bundle.main.bundlePath
+        let selfExecPath = Bundle.main.executablePath
+        let isSelfProcess = (bundlePath == selfBundlePath)
+            || (selfExecPath != nil && executablePath == selfExecPath)
+            || executablePath.hasPrefix(selfBundlePath + "/")
+
+        if isSelfProcess, let selfIcon = NSApp.applicationIconImage {
+            // 自身进程直接复用启动时从本地 AppIcon.icns 加载的图标，避免原地覆盖构建后命中脏 IconServices 缓存
+            source = selfIcon
+        } else {
+            let pathToUse = bundlePath ?? executablePath
+            source = NSWorkspace.shared.icon(forFile: pathToUse)
+        }
+
+        // 光栅化为独立的 64x64 sRGB 位图，避免将 NSISIconImageRep 动态显存代理直接交给 SwiftUI 导致花屏
+        let rendered = Self.rasterizedIcon(from: source, pointSize: 32, scale: 2)
+        iconCache[key] = rendered
+        return rendered
+    }
+
+    private static func rasterizedIcon(from source: NSImage, pointSize: CGFloat, scale: CGFloat) -> NSImage {
+        let pixelSize = Int(pointSize * scale)
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        guard let cgContext = CGContext(
+            data: nil,
+            width: pixelSize,
+            height: pixelSize,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            return source
+        }
+
+        cgContext.interpolationQuality = .high
+        cgContext.scaleBy(x: scale, y: scale)
+
+        NSGraphicsContext.saveGraphicsState()
+        let nsContext = NSGraphicsContext(cgContext: cgContext, flipped: false)
+        nsContext.imageInterpolation = .high
+        NSGraphicsContext.current = nsContext
+        source.draw(
+            in: NSRect(x: 0, y: 0, width: pointSize, height: pointSize),
+            from: .zero,
+            operation: .sourceOver,
+            fraction: 1.0
+        )
+        NSGraphicsContext.restoreGraphicsState()
+
+        guard let cgImage = cgContext.makeImage() else {
+            return source
+        }
+        return NSImage(cgImage: cgImage, size: NSSize(width: pointSize, height: pointSize))
     }
 
     func showToast(_ message: String) {

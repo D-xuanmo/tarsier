@@ -31,12 +31,32 @@ enum PopoverProcSort: String, CaseIterable {
 
 struct MenuBarPopoverView: View {
     @Environment(\.colorScheme) private var colorScheme
-    @Bindable var monitor: SystemMonitor
-    @Bindable var settings: AppSettings
-    private let updateManager = AppUpdateManager.shared
+    @ObservedObject var monitor: SystemMonitor
+    @ObservedObject var navigation: SystemMonitor.NavigationState
+    @ObservedObject var connectionsState: SystemMonitor.ConnectionsState
+    @ObservedObject var fileLocksState: SystemMonitor.FileLocksState
+    @ObservedObject var settings: AppSettings
+    @ObservedObject private var updateManager = AppUpdateManager.shared
     var isPinned: Bool
     var onTogglePin: () -> Void
     var onOpenMainWindow: (MainNavTab, PerformanceSubTab?) -> Void
+
+    init(
+        monitor: SystemMonitor,
+        settings: AppSettings,
+        isPinned: Bool,
+        onTogglePin: @escaping () -> Void,
+        onOpenMainWindow: @escaping (MainNavTab, PerformanceSubTab?) -> Void
+    ) {
+        self.monitor = monitor
+        self.navigation = monitor.navigation
+        self.connectionsState = monitor.connectionsState
+        self.fileLocksState = monitor.fileLocksState
+        self.settings = settings
+        self.isPinned = isPinned
+        self.onTogglePin = onTogglePin
+        self.onOpenMainWindow = onOpenMainWindow
+    }
 
     @State private var searchText: String = ""
     @State private var selectedTab: PopoverTab = .procs
@@ -60,10 +80,10 @@ struct MenuBarPopoverView: View {
         .onAppear {
             monitor.setPopoverShowingPorts(selectedTab == .ports)
         }
-        .onChange(of: selectedTab) { _, newTab in
+        .onChangeCompat(of: selectedTab) { newTab in
             monitor.setPopoverShowingPorts(newTab == .ports)
         }
-        .onChange(of: updateManager.status) { _, newStatus in
+        .onChangeCompat(of: updateManager.status) { newStatus in
             if case .installFailed(let release, let error) = newStatus {
                 awaitingManualUpdateCheck = false
                 monitor.showToast(L10n.t(
@@ -119,7 +139,7 @@ struct MenuBarPopoverView: View {
                 TextField(L10n.t("搜进程、PID 或 :端口", "Search process, PID, or :port"), text: $searchText)
                     .textFieldStyle(.plain)
                     .font(.system(size: 12))
-                    .onChange(of: searchText) { _, newValue in
+                    .onChangeCompat(of: searchText) { newValue in
                         if newValue.trimmingCharacters(in: .whitespaces).hasPrefix(":") {
                             selectedTab = .ports
                         }
@@ -363,7 +383,7 @@ struct MenuBarPopoverView: View {
             // 6. Battery
             miniCard(tab: .battery) {
                 HStack {
-                    Label(L10n.t("电池", "Battery"), systemImage: monitor.battery.isCharging ? "battery.100percent.bolt" : "battery.75percent")
+                    Label(L10n.t("电池", "Battery"), systemImage: monitor.battery.isCharging ? TarsierSymbols.batteryCharging : TarsierSymbols.batteryLevel)
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -551,7 +571,7 @@ struct MenuBarPopoverView: View {
 
     private var popoverPortsList: some View {
         let q = searchText.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ":", with: "").lowercased()
-        let listening = monitor.connections.filter { conn in
+        let listening = connectionsState.connections.filter { conn in
             guard conn.state == "LISTEN" else { return false }
             if q.isEmpty { return true }
             return "\(conn.localPort)".contains(q) || conn.processName.lowercased().contains(q)
@@ -635,29 +655,29 @@ struct MenuBarPopoverView: View {
                 handleDrop(providers: providers)
             }
 
-            if !monitor.fileLockTargetPath.isEmpty {
+            if !fileLocksState.fileLockTargetPath.isEmpty {
                 HStack {
-                    Text(monitor.fileLockTargetPath)
+                    Text(fileLocksState.fileLockTargetPath)
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Spacer()
-                    Text(L10n.t("\(monitor.fileLocks.count) 个占用", "\(monitor.fileLocks.count) \(monitor.fileLocks.count == 1 ? "lock" : "locks")"))
+                    Text(L10n.t("\(fileLocksState.fileLocks.count) 个占用", "\(fileLocksState.fileLocks.count) \(fileLocksState.fileLocks.count == 1 ? "lock" : "locks")"))
                         .font(.system(size: 11).monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
                 .padding(.horizontal, 4)
 
-                if monitor.isScanningFileLocks {
+                if fileLocksState.isScanningFileLocks {
                     ProgressView().controlSize(.small).padding(10)
-                } else if monitor.fileLocks.isEmpty {
+                } else if fileLocksState.fileLocks.isEmpty {
                     Text(L10n.t("✓ 当前没有进程占用该路径", "✓ No processes are using this path"))
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(.green)
                         .padding(.vertical, 8)
                 } else {
-                    ForEach(monitor.fileLocks) { lock in
+                    ForEach(fileLocksState.fileLocks) { lock in
                         HStack(spacing: 8) {
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(verbatim: "\(lock.processName) (PID \(lock.pid))")
@@ -684,7 +704,7 @@ struct MenuBarPopoverView: View {
 
     private var footerBar: some View {
         HStack {
-            if let toast = monitor.toastMessage {
+            if let toast = navigation.toastMessage {
                 Text(toast)
                     .font(.system(size: 11))
                     .foregroundStyle(Color.accentColor)

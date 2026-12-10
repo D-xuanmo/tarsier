@@ -1,5 +1,5 @@
 import Foundation
-import Observation
+import Combine
 import AppKit
 import CryptoKit
 
@@ -131,21 +131,20 @@ enum AppUpdateStatus: Equatable {
 }
 
 @MainActor
-@Observable
-final class AppUpdateManager {
+final class AppUpdateManager: ObservableObject {
     static let shared = AppUpdateManager()
 
     private let defaults = UserDefaults.standard
     private let lastCheckKey = "last_update_check_ts"
     private let autoCheckCooldown: TimeInterval = 12 * 3600
 
-    var status: AppUpdateStatus = .idle
-    var lastCheckedAt: Date?
+    @Published var status: AppUpdateStatus = .idle
+    @Published var lastCheckedAt: Date?
 
-    @ObservationIgnored private var activeCheckTask: Task<Void, Never>?
-    @ObservationIgnored private var activeUpdateTask: Task<Void, Never>?
-    @ObservationIgnored private var activeDownloader: ReleaseAssetDownloader?
-    @ObservationIgnored private var isPresentingRestartAlert = false
+    private var activeCheckTask: Task<Void, Never>?
+    private var activeUpdateTask: Task<Void, Never>?
+    private var activeDownloader: ReleaseAssetDownloader?
+    private var isPresentingRestartAlert = false
 
     var currentVersion: String {
         (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?

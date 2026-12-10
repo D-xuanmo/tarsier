@@ -14,12 +14,19 @@ private enum CPUChartDisplayMode: String, CaseIterable {
 }
 
 struct PerformanceView: View {
-    @Bindable var monitor: SystemMonitor
+    @ObservedObject var monitor: SystemMonitor
+    @ObservedObject var navigation: SystemMonitor.NavigationState
+    @ObservedObject private var settings = AppSettings.shared
     @State private var hoveredTab: PerformanceSubTab? = nil
     @State private var cpuChartMode: CPUChartDisplayMode = .combined
 
+    init(monitor: SystemMonitor) {
+        self.monitor = monitor
+        self.navigation = monitor.navigation
+    }
+
     private var timeWindowLabel: String {
-        let secs = Int(round(Double(monitor.ringCapacity) * max(0.5, AppSettings.shared.refreshInterval)))
+        let secs = Int(round(Double(monitor.ringCapacity) * max(0.5, settings.refreshInterval)))
         return L10n.t("\(secs) 秒", "\(secs)s")
     }
 
@@ -43,7 +50,7 @@ struct PerformanceView: View {
             // 右侧硬件详情面板
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    switch monitor.activePerfTab {
+                    switch navigation.activePerfTab {
                     case .cpu: cpuDetail
                     case .memory: memoryDetail
                     case .disk: diskDetail
@@ -61,12 +68,12 @@ struct PerformanceView: View {
     // MARK: - Left Sidebar Subsystem Cards (Argus Style with Sparklines)
 
     private func sidebarMetricCard(for tab: PerformanceSubTab) -> some View {
-        let isSelected = monitor.activePerfTab == tab
+        let isSelected = navigation.activePerfTab == tab
         let isHovered = hoveredTab == tab
         let accent = tabAccent(for: tab)
 
         return Button {
-            monitor.activePerfTab = tab
+            navigation.activePerfTab = tab
         } label: {
             HStack(spacing: 10) {
                 sidebarMiniChart(for: tab, accent: accent)

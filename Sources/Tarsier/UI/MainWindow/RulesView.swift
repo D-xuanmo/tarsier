@@ -1,8 +1,8 @@
 import SwiftUI
 
 struct RulesView: View {
-    @Bindable var monitor: SystemMonitor
-    @Bindable var settings: AppSettings
+    let monitor: SystemMonitor
+    @ObservedObject var settings: AppSettings
 
     @State private var newPattern: String = ""
     @State private var newAction: RuleActionType = .efficiencyMode
@@ -20,7 +20,7 @@ struct RulesView: View {
                             RoundedRectangle(cornerRadius: 7, style: .continuous)
                                 .fill(TarsierPalette.gpu.opacity(0.13))
                                 .frame(width: 26, height: 26)
-                            Image(systemName: "bolt.badge.automatic")
+                            Image(systemName: TarsierSymbols.automationRule)
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(TarsierPalette.gpu)
                         }

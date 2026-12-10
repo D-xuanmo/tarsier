@@ -5,7 +5,7 @@
 
   <p>
     <a href="https://github.com/D-xuanmo/tarsier/releases"><img src="https://img.shields.io/github/v/release/D-xuanmo/tarsier?include_prereleases&label=Release" alt="Release" /></a>
-    <img src="https://img.shields.io/badge/macOS-14.0%2B-000000?logo=apple&logoColor=white" alt="macOS 14.0+" />
+    <img src="https://img.shields.io/badge/macOS-13.0%2B-000000?logo=apple&logoColor=white" alt="macOS 13.0+" />
     <img src="https://img.shields.io/badge/Arch-Apple%20Silicon%20%26%20Intel-blue" alt="Universal Binary" />
     <img src="https://img.shields.io/badge/Swift-6.0-F05138?logo=swift&logoColor=white" alt="Swift 6.0" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-green" alt="AGPL-3.0" /></a>
@@ -99,7 +99,7 @@
 ## 安装使用
 
 ### 系统要求
-- **系统版本**：macOS 14.0 (Sonoma) 及以上
+- **系统版本**：macOS 13.0 (Ventura) 及以上
 - **芯片支持**：Apple Silicon（M 系列）与 Intel Mac（Universal Binary）
 
 ### 方式一：下载安装包（推荐）
@@ -140,7 +140,7 @@ open build/Tarsier.app
 
 ```text
 tarsier/
-├── Package.swift                        # SwiftPM 配置（macOS 14+，零第三方依赖）
+├── Package.swift                        # SwiftPM 配置（macOS 13+，零第三方依赖）
 ├── Resources/
 │   ├── Info.plist                       # 应用元数据（LSUIElement 常驻菜单栏）
 │   ├── AppIcon.icns                     # macOS 应用图标

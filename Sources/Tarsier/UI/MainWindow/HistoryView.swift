@@ -27,9 +27,16 @@ enum HistoryTimeRange: String, CaseIterable {
 }
 
 struct HistoryView: View {
-    @Bindable var monitor: SystemMonitor
+    let monitor: SystemMonitor
+    @ObservedObject var historyState: SystemMonitor.HistoryState
+    @ObservedObject private var settings = AppSettings.shared
     @State private var range: HistoryTimeRange = .oneDay
     @State private var selectedIndex: Double = 0
+
+    init(monitor: SystemMonitor) {
+        self.monitor = monitor
+        self.historyState = monitor.historyState
+    }
 
     private static let timeFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -37,7 +44,7 @@ struct HistoryView: View {
         return f
     }()
 
-    private var samples: [HistorySample] { monitor.historySamples }
+    private var samples: [HistorySample] { historyState.historySamples }
 
     private var selectedSample: HistorySample? {
         guard !samples.isEmpty else { return nil }
@@ -54,7 +61,7 @@ struct HistoryView: View {
                         selection: $range,
                         title: \.localizedTitle
                     )
-                    .onChange(of: range) { _, newRange in
+                    .onChangeCompat(of: range) { newRange in
                         monitor.loadHistory(hours: newRange.hours)
                     }
 
@@ -203,7 +210,7 @@ struct HistoryView: View {
         .onAppear {
             monitor.loadHistory(hours: range.hours)
         }
-        .onChange(of: monitor.historySamples.count) { _, newCount in
+        .onChangeCompat(of: historyState.historySamples.count) { newCount in
             if newCount > 0 {
                 selectedIndex = Double(newCount - 1)
             }

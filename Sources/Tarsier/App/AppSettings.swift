@@ -1,5 +1,5 @@
 import Foundation
-import Observation
+import Combine
 import ServiceManagement
 import AppKit
 
@@ -21,27 +21,26 @@ enum AppAppearanceMode: String, CaseIterable, Identifiable {
 }
 
 @MainActor
-@Observable
-final class AppSettings {
+final class AppSettings: ObservableObject {
     static let shared = AppSettings()
 
     private let defaults = UserDefaults.standard
 
-    var showMenuBarCPU: Bool { didSet { defaults.set(showMenuBarCPU, forKey: "mb_cpu") } }
-    var showMenuBarTemp: Bool { didSet { defaults.set(showMenuBarTemp, forKey: "mb_temp") } }
-    var showMenuBarSparkline: Bool { didSet { defaults.set(showMenuBarSparkline, forKey: "mb_spark") } }
-    var showMenuBarMemory: Bool { didSet { defaults.set(showMenuBarMemory, forKey: "mb_mem") } }
-    var showMenuBarNetwork: Bool { didSet { defaults.set(showMenuBarNetwork, forKey: "mb_net") } }
-    var showMenuBarBattery: Bool { didSet { defaults.set(showMenuBarBattery, forKey: "mb_bat") } }
+    @Published var showMenuBarCPU: Bool { didSet { defaults.set(showMenuBarCPU, forKey: "mb_cpu") } }
+    @Published var showMenuBarTemp: Bool { didSet { defaults.set(showMenuBarTemp, forKey: "mb_temp") } }
+    @Published var showMenuBarSparkline: Bool { didSet { defaults.set(showMenuBarSparkline, forKey: "mb_spark") } }
+    @Published var showMenuBarMemory: Bool { didSet { defaults.set(showMenuBarMemory, forKey: "mb_mem") } }
+    @Published var showMenuBarNetwork: Bool { didSet { defaults.set(showMenuBarNetwork, forKey: "mb_net") } }
+    @Published var showMenuBarBattery: Bool { didSet { defaults.set(showMenuBarBattery, forKey: "mb_bat") } }
 
-    var appearanceMode: AppAppearanceMode {
+    @Published var appearanceMode: AppAppearanceMode {
         didSet {
             defaults.set(appearanceMode.rawValue, forKey: "appearance_mode")
             applyAppearance()
         }
     }
 
-    var language: AppLanguage {
+    @Published var language: AppLanguage {
         didSet {
             defaults.set(language.rawValue, forKey: "app_language")
         }
@@ -55,18 +54,18 @@ final class AppSettings {
         resolvedLanguage.locale
     }
 
-    var refreshInterval: Double { didSet { defaults.set(refreshInterval, forKey: "refresh_interval") } }
-    var historyRetentionDays: Int { didSet { defaults.set(historyRetentionDays, forKey: "history_days") } }
-    var hideDockWhenMainWindowClosed: Bool { didSet { defaults.set(hideDockWhenMainWindowClosed, forKey: "hide_dock") } }
-    var autoCheckUpdates: Bool { didSet { defaults.set(autoCheckUpdates, forKey: "auto_check_updates") } }
-    var launchAtLogin: Bool {
+    @Published var refreshInterval: Double { didSet { defaults.set(refreshInterval, forKey: "refresh_interval") } }
+    @Published var historyRetentionDays: Int { didSet { defaults.set(historyRetentionDays, forKey: "history_days") } }
+    @Published var hideDockWhenMainWindowClosed: Bool { didSet { defaults.set(hideDockWhenMainWindowClosed, forKey: "hide_dock") } }
+    @Published var autoCheckUpdates: Bool { didSet { defaults.set(autoCheckUpdates, forKey: "auto_check_updates") } }
+    @Published var launchAtLogin: Bool {
         didSet {
             defaults.set(launchAtLogin, forKey: "launch_at_login")
             applyLaunchAtLogin()
         }
     }
 
-    var automationRules: [AutomationRule] {
+    @Published var automationRules: [AutomationRule] {
         didSet { saveRules() }
     }
 

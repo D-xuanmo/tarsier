@@ -3,8 +3,15 @@ import AppKit
 import UniformTypeIdentifiers
 
 struct FileLocksView: View {
-    @Bindable var monitor: SystemMonitor
+    let monitor: SystemMonitor
+    @ObservedObject var fileLocksState: SystemMonitor.FileLocksState
+    @ObservedObject private var settings = AppSettings.shared
     @State private var isDropTargeted: Bool = false
+
+    init(monitor: SystemMonitor) {
+        self.monitor = monitor
+        self.fileLocksState = monitor.fileLocksState
+    }
 
     var body: some View {
         ScrollView {
@@ -27,9 +34,9 @@ struct FileLocksView: View {
                             openFileDialog()
                         }
 
-                        if !monitor.fileLockTargetPath.isEmpty {
+                        if !fileLocksState.fileLockTargetPath.isEmpty {
                             TarsierActionButton(L10n.t("重新扫描", "Rescan"), systemImage: "arrow.clockwise", variant: .secondary) {
-                                monitor.scanFileLocks(for: monitor.fileLockTargetPath)
+                                monitor.scanFileLocks(for: fileLocksState.fileLockTargetPath)
                             }
                         }
                     }
@@ -52,26 +59,26 @@ struct FileLocksView: View {
                     handleDrop(providers: providers)
                 }
 
-                if !monitor.fileLockTargetPath.isEmpty {
+                if !fileLocksState.fileLockTargetPath.isEmpty {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(L10n.t("扫描目标路径", "Target Path")).font(.system(size: 11)).foregroundStyle(.secondary)
-                                Text(monitor.fileLockTargetPath)
+                                Text(fileLocksState.fileLockTargetPath)
                                     .font(.system(size: 12, weight: .semibold, design: .monospaced))
                                     .textSelection(.enabled)
                             }
                             Spacer()
-                            if !monitor.fileLocks.isEmpty {
+                            if !fileLocksState.fileLocks.isEmpty {
                                 TarsierActionButton(
                                     L10n.t("一键解除全部占用", "Release All Locks"),
                                     systemImage: "xmark.octagon",
                                     variant: .destructiveProminent,
                                     size: .compact
                                 ) {
-                                    let pids = Set(monitor.fileLocks.map(\.pid))
+                                    let pids = Set(fileLocksState.fileLocks.map(\.pid))
                                     for pid in pids {
-                                        if let item = monitor.fileLocks.first(where: { $0.pid == pid }) {
+                                        if let item = fileLocksState.fileLocks.first(where: { $0.pid == pid }) {
                                             monitor.terminateProcess(pid: pid, name: item.processName, force: false)
                                         }
                                     }
@@ -81,19 +88,19 @@ struct FileLocksView: View {
 
                         Divider()
 
-                        if monitor.isScanningFileLocks {
+                        if fileLocksState.isScanningFileLocks {
                             HStack(spacing: 8) {
                                 ProgressView().controlSize(.small)
                                 Text(L10n.t("正在扫描占用进程...", "Scanning locking processes...")).font(.system(size: 12)).foregroundStyle(.secondary)
                             }
                             .padding(.vertical, 12)
-                        } else if monitor.fileLocks.isEmpty {
+                        } else if fileLocksState.fileLocks.isEmpty {
                             Label(L10n.t("未发现占用进程，可安全删除或推出磁盘", "No locking processes found — safe to delete or eject"), systemImage: "checkmark.circle.fill")
                                 .foregroundStyle(.green)
                                 .font(.system(size: 13, weight: .medium))
                                 .padding(.vertical, 12)
                         } else {
-                            ForEach(monitor.fileLocks) { lock in
+                            ForEach(fileLocksState.fileLocks) { lock in
                                 HStack(spacing: 10) {
                                     Image(nsImage: monitor.icon(for: nil, executablePath: lock.executablePath))
                                         .resizable()

@@ -2,15 +2,22 @@ import SwiftUI
 import AppKit
 
 struct StartupView: View {
-    @Bindable var monitor: SystemMonitor
+    let monitor: SystemMonitor
+    @ObservedObject var startupState: SystemMonitor.StartupState
+    @ObservedObject private var settings = AppSettings.shared
     @State private var scope: StartupScope = .all
     @State private var searchText: String = ""
     @State private var previewItem: StartupItem? = nil
     @State private var previewContent: String = ""
 
+    init(monitor: SystemMonitor) {
+        self.monitor = monitor
+        self.startupState = monitor.startupState
+    }
+
     private var filtered: [StartupItem] {
         let q = searchText.trimmingCharacters(in: .whitespaces).lowercased()
-        return monitor.startupItems.filter { item in
+        return startupState.startupItems.filter { item in
             if scope != .all && item.scope != scope { return false }
             if q.isEmpty { return true }
             return item.label.lowercased().contains(q)
