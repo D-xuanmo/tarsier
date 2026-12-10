@@ -42,13 +42,13 @@ enum ProcessSortColumn: String, CaseIterable {
 }
 
 private enum ProcessTableCol {
-    static let pid: CGFloat = 50
-    static let cpu: CGFloat = 66
-    static let memory: CGFloat = 76
-    static let diskRead: CGFloat = 66
-    static let diskWrite: CGFloat = 66
-    static let threads: CGFloat = 60
-    static let handles: CGFloat = 62
+    static let pid: CGFloat = 48
+    static let cpu: CGFloat = 62
+    static let memory: CGFloat = 74
+    static let diskRead: CGFloat = 62
+    static let diskWrite: CGFloat = 62
+    static let threads: CGFloat = 58
+    static let handles: CGFloat = 60
 }
 
 struct ProcessesView: View {
@@ -111,7 +111,7 @@ struct ProcessesView: View {
                 processListPane
                     .frame(minWidth: 540, maxWidth: .infinity, maxHeight: .infinity)
                 inspectorPane
-                    .frame(width: 278)
+                    .frame(width: 272)
                     .frame(maxHeight: .infinity)
             }
         }
@@ -367,6 +367,8 @@ struct ProcessesView: View {
                              ? L10n.t("仅看高负载 (\(warningProcessCount))", "High Load (\(warningProcessCount))")
                              : "\(warningProcessCount)")
                             .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                         if onlyHighLoad {
                             Image(systemName: "xmark")
                                 .font(.system(size: 8.5, weight: .bold))
@@ -610,10 +612,13 @@ struct ProcessesView: View {
                     Text(grp.appName)
                         .font(.system(size: 12, weight: .medium))
                         .lineLimit(1)
+                        .truncationMode(.tail)
 
                     if isMulti {
                         Text("\(grp.processes.count)")
                             .font(.system(size: 9.5, weight: .semibold).monospacedDigit())
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1)
                             .background(Color.primary.opacity(0.07), in: Capsule())
@@ -623,6 +628,8 @@ struct ProcessesView: View {
                     if grp.processes.first?.architecture == .rosetta {
                         Text("Rosetta")
                             .font(.system(size: 9, weight: .semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .padding(.horizontal, 4)
                             .padding(.vertical, 1)
                             .background(TarsierPalette.warningPillFill, in: RoundedRectangle(cornerRadius: 4))
@@ -630,6 +637,7 @@ struct ProcessesView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .clipped()
 
                 let groupRestricted = grp.processes.allSatisfy(\.isSystemRestricted)
 
@@ -753,9 +761,12 @@ struct ProcessesView: View {
                 Text(proc.name)
                     .font(.system(size: 12))
                     .lineLimit(1)
+                    .truncationMode(.tail)
                 if proc.isEfficiencyMode {
                     Text("E-Core")
                         .font(.system(size: 9, weight: .semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, 4)
                         .padding(.vertical, 1)
                         .background(TarsierPalette.battery.opacity(0.16), in: RoundedRectangle(cornerRadius: 4))
@@ -764,6 +775,8 @@ struct ProcessesView: View {
                 if proc.architecture == .rosetta {
                     Text("Rosetta")
                         .font(.system(size: 9, weight: .semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, 4)
                         .padding(.vertical, 1)
                         .background(TarsierPalette.warningPillFill, in: RoundedRectangle(cornerRadius: 4))
@@ -771,6 +784,7 @@ struct ProcessesView: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            .clipped()
 
             Text(verbatim: "\(proc.pid)")
                 .font(.system(size: 11).monospacedDigit())
@@ -1010,6 +1024,8 @@ struct ProcessesView: View {
     private func inspectorChip(_ text: String, accent: Color) -> some View {
         Text(text)
             .font(.system(size: 10, weight: .medium).monospacedDigit())
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
             .foregroundStyle(accent)
             .padding(.horizontal, 7)
             .padding(.vertical, 2.5)

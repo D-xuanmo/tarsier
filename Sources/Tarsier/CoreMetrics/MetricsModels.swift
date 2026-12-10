@@ -473,6 +473,44 @@ struct ProcessItem: Identifiable, Sendable {
     var handleCount: Int32
     var isMainAppProcess: Bool = false
     var isSystemRestricted: Bool = false
+    var startTimeKey: UInt64 = 0
+    var energyPowerWatts: Double = 0
+    var energyDeltaNanojoules: UInt64 = 0
+    var cumulativeEnergyNanojoules: UInt64 = 0
+    var pCoreEnergyNanojoules: UInt64 = 0
+    var wakeupsPerSec: Double = 0
+}
+
+enum AppEnergyScope: String, CaseIterable {
+    case live = "实时功耗"
+    case cumulative = "累计耗电"
+
+    @MainActor
+    var localizedTitle: String {
+        switch self {
+        case .live: return L10n.t("实时功耗", "Live Power")
+        case .cumulative: return L10n.t("累计耗电", "Total Energy")
+        }
+    }
+}
+
+struct AppEnergyItem: Identifiable, Sendable {
+    var id: String { groupKey }
+    var groupKey: String
+    var appName: String
+    var bundlePath: String?
+    var executablePath: String
+    var primaryPid: Int32
+    var processCount: Int
+    var isRosetta: Bool
+    var livePowerWatts: Double
+    var liveEnergyImpact: Double
+    var totalEnergyWh: Double
+    var liveShare: Double
+    var totalShare: Double
+    var wakeupsPerSec: Double
+    var cpuPercent: Double
+    var pCoreRatio: Double
 }
 
 struct AppProcessGroup: Identifiable, Sendable {
@@ -715,6 +753,49 @@ enum ByteFormat {
             return String(format: "%.0fK", bytesPerSec / 1024.0)
         } else {
             return "0K"
+        }
+    }
+}
+
+enum EnergyFormat {
+    static func watts(_ watts: Double) -> String {
+        let w = max(0, watts)
+        if w >= 10.0 {
+            return String(format: "%.1f W", w)
+        } else if w >= 1.0 {
+            return String(format: "%.2f W", w)
+        } else if w >= 0.001 {
+            return String(format: "%.0f mW", w * 1000.0)
+        } else {
+            return "0 mW"
+        }
+    }
+
+    static func wattHours(_ wh: Double) -> String {
+        let v = max(0, wh)
+        if v >= 10.0 {
+            return String(format: "%.1f Wh", v)
+        } else if v >= 1.0 {
+            return String(format: "%.2f Wh", v)
+        } else if v >= 0.001 {
+            return String(format: "%.0f mWh", v * 1000.0)
+        } else if v > 0 {
+            return "<1 mWh"
+        } else {
+            return "0 mWh"
+        }
+    }
+
+    static func wakeups(_ perSec: Double) -> String {
+        let v = max(0, perSec)
+        if v >= 1000.0 {
+            return String(format: "%.1fk/s", v / 1000.0)
+        } else if v >= 1.0 {
+            return String(format: "%.0f/s", v)
+        } else if v >= 0.1 {
+            return String(format: "%.1f/s", v)
+        } else {
+            return "0/s"
         }
     }
 }

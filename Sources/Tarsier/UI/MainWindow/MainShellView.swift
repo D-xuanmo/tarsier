@@ -20,7 +20,7 @@ struct MainShellView: View {
                 settings: settings,
                 updateManager: AppUpdateManager.shared
             )
-            .frame(width: 220)
+            .frame(width: 208)
 
             Rectangle()
                 .fill(TarsierPalette.hairline)
@@ -219,6 +219,8 @@ private struct MainSidebarRailView: View {
                         }
                         Text(badge)
                             .font(.system(size: 10, weight: isUpdateBadge ? .semibold : .medium).monospacedDigit())
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                     .foregroundStyle(
                         isUpdateBadge

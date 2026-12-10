@@ -4,9 +4,13 @@ import AppKit
 
 final class ProcessCollector {
     private struct PrevSample {
+        let startSec: Int
+        let startUsec: Int32
         let cpuTimeNs: UInt64
         let diskRead: UInt64
         let diskWrite: UInt64
+        let totalEnergyNj: UInt64
+        let interruptWakeups: UInt64
         let timestamp: TimeInterval
     }
 
@@ -209,11 +213,11 @@ final class ProcessCollector {
             }
             nextMetaCache[pid] = meta
 
-            // rusage v4 获取精确物理内存 (phys_footprint)、CPU 时间与磁盘 I/O
-            var rusage = rusage_info_v4()
+            // rusage v6 获取精确物理内存 (phys_footprint)、CPU 时间、磁盘 I/O 与硬件能耗/唤醒计数
+            var rusage = rusage_info_v6()
             let rusageRet = withUnsafeMutablePointer(to: &rusage) { ptr -> Int32 in
                 ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { raw in
-                    proc_pid_rusage(pid, RUSAGE_INFO_V4, raw)
+                    proc_pid_rusage(pid, RUSAGE_INFO_V6, raw)
                 }
             }
 
@@ -222,6 +226,9 @@ final class ProcessCollector {
             let diskRead: UInt64
             let diskWrite: UInt64
             let cpuTimeNs: UInt64
+            let totalEnergyNj: UInt64
+            let pCoreEnergyNj: UInt64
+            let interruptWakeups: UInt64
 
             if rusageRet == 0 {
                 let fallbackRes = hasTaskAll ? taskAll.ptinfo.pti_resident_size : 0
@@ -230,24 +237,36 @@ final class ProcessCollector {
                 diskWrite = rusage.ri_diskio_byteswritten
                 let rawMach = rusage.ri_user_time + rusage.ri_system_time
                 cpuTimeNs = (rawMach * timebaseNumer) / timebaseDenom
+                totalEnergyNj = rusage.ri_energy_nj &+ rusage.ri_billed_energy
+                pCoreEnergyNj = rusage.ri_penergy_nj
+                interruptWakeups = rusage.ri_interrupt_wkups
             } else if hasTaskAll {
                 memBytes = taskAll.ptinfo.pti_resident_size
                 diskRead = 0
                 diskWrite = 0
                 let rawMach = taskAll.ptinfo.pti_total_user + taskAll.ptinfo.pti_total_system
                 cpuTimeNs = (rawMach * timebaseNumer) / timebaseDenom
+                totalEnergyNj = 0
+                pCoreEnergyNj = 0
+                interruptWakeups = 0
             } else {
                 memBytes = 0
                 diskRead = 0
                 diskWrite = 0
                 cpuTimeNs = 0
+                totalEnergyNj = 0
+                pCoreEnergyNj = 0
+                interruptWakeups = 0
             }
 
             var cpuPct = 0.0
             var diskReadRate = 0.0
             var diskWriteRate = 0.0
+            var energyPowerWatts = 0.0
+            var energyDeltaNj: UInt64 = 0
+            var wakeupsPerSec = 0.0
             if !isRestricted {
-                if let prev = prevSamples[pid] {
+                if let prev = prevSamples[pid], prev.startSec == startSec && prev.startUsec == startUsec {
                     let dt = max(0.1, now - prev.timestamp)
                     if cpuTimeNs >= prev.cpuTimeNs {
                         let deltaNs = Double(cpuTimeNs - prev.cpuTimeNs)
@@ -259,8 +278,24 @@ final class ProcessCollector {
                     if diskWrite >= prev.diskWrite {
                         diskWriteRate = Double(diskWrite - prev.diskWrite) / dt
                     }
+                    if totalEnergyNj >= prev.totalEnergyNj {
+                        energyDeltaNj = totalEnergyNj - prev.totalEnergyNj
+                        energyPowerWatts = Double(energyDeltaNj) / (dt * 1_000_000_000.0)
+                    }
+                    if interruptWakeups >= prev.interruptWakeups {
+                        wakeupsPerSec = Double(interruptWakeups - prev.interruptWakeups) / dt
+                    }
                 }
-                nextSamples[pid] = PrevSample(cpuTimeNs: cpuTimeNs, diskRead: diskRead, diskWrite: diskWrite, timestamp: now)
+                nextSamples[pid] = PrevSample(
+                    startSec: startSec,
+                    startUsec: startUsec,
+                    cpuTimeNs: cpuTimeNs,
+                    diskRead: diskRead,
+                    diskWrite: diskWrite,
+                    totalEnergyNj: totalEnergyNj,
+                    interruptWakeups: interruptWakeups,
+                    timestamp: now
+                )
             }
 
             let nice = hasTaskAll ? taskAll.pbsd.pbi_nice : kpNice
@@ -286,6 +321,8 @@ final class ProcessCollector {
             let handleCount: Int32 = hasTaskAll ? Int32(max(0, taskAll.pbsd.pbi_nfiles)) : 0
             let threadCount: Int32 = hasTaskAll ? taskAll.ptinfo.pti_threadnum : 0
 
+            let startTimeKey = (UInt64(bitPattern: Int64(startSec)) << 20) ^ UInt64(max(0, startUsec))
+
             results.append(ProcessItem(
                 pid: pid,
                 ppid: ppid,
@@ -305,7 +342,13 @@ final class ProcessCollector {
                 threadCount: threadCount,
                 handleCount: handleCount,
                 isMainAppProcess: meta.isMainAppProcess,
-                isSystemRestricted: isRestricted
+                isSystemRestricted: isRestricted,
+                startTimeKey: startTimeKey,
+                energyPowerWatts: energyPowerWatts,
+                energyDeltaNanojoules: energyDeltaNj,
+                cumulativeEnergyNanojoules: totalEnergyNj,
+                pCoreEnergyNanojoules: pCoreEnergyNj,
+                wakeupsPerSec: wakeupsPerSec
             ))
         }
 

@@ -153,6 +153,11 @@ final class SystemMonitor: ObservableObject {
     var processes: [ProcessItem] = []
     var appGroups: [AppProcessGroup] = []
     var runningAppCount: Int = 0
+    var appEnergyItems: [AppEnergyItem] = []
+    var hasHardwareAppEnergy: Bool = false
+    var totalObservedAppPowerWatts: Double = 0
+    var totalObservedAppEnergyWh: Double = 0
+    var appEnergySinceDate: Date? = nil
     var selectedProcessConnections: [PortConnection] = []
     var selectedPid: Int32? = nil {
         willSet {
@@ -231,6 +236,31 @@ final class SystemMonitor: ObservableObject {
     nonisolated(unsafe) private var lastConnectionsScanTime: TimeInterval = 0
     nonisolated(unsafe) private var lastSelectedPidPortScanTime: TimeInterval = 0
     nonisolated(unsafe) private var lastPruneTime: TimeInterval = 0
+
+    // Per-app energy accumulator state (accessed exclusively on workerQueue)
+    private struct PidEnergyKey: Hashable {
+        let pid: Int32
+        let startTimeKey: UInt64
+    }
+    private struct AppEnergyMeta {
+        var appName: String
+        var bundlePath: String?
+        var executablePath: String
+        var primaryPid: Int32
+        var isRosetta: Bool
+    }
+    private struct AppEnergySnapshot: Sendable {
+        let items: [AppEnergyItem]
+        let hasHardware: Bool
+        let totalLiveWatts: Double
+        let totalCumulativeWh: Double
+        let sinceDate: Date?
+    }
+    nonisolated(unsafe) private var seenEnergyPids: Set<PidEnergyKey> = []
+    nonisolated(unsafe) private var appEnergyTotalNj: [String: UInt64] = [:]
+    nonisolated(unsafe) private var appEnergySmoothedWatts: [String: Double] = [:]
+    nonisolated(unsafe) private var appEnergyMeta: [String: AppEnergyMeta] = [:]
+    nonisolated(unsafe) private var energyAccumulatorSinceDate: Date? = nil
 
     private var timer: Timer?
     private var tickCounter: Int = 0
@@ -336,7 +366,9 @@ final class SystemMonitor: ObservableObject {
         let popVisible = isPopoverVisible
         let anyVisible = mainVisible || popVisible
         let nav = activeNav
+        let perfTab = activePerfTab
         let viewingProcesses = popVisible || (mainVisible && nav == .processes)
+        let viewingBatteryPerf = mainVisible && nav == .performance && perfTab == .battery
         let viewingPerfOrProcs = popVisible || (mainVisible && (nav == .processes || nav == .performance))
         let viewingPorts = (mainVisible && nav == .connections) || (popVisible && isPopoverShowingPorts)
         let wantTemp = anyVisible || settings.showMenuBarTemp || forceAll
@@ -344,6 +376,7 @@ final class SystemMonitor: ObservableObject {
         let wantBattery = popVisible || (mainVisible && nav == .performance) || settings.showMenuBarBattery || forceAll
         let currentSelectedPid = (mainVisible && nav == .processes) ? selectedPid : nil
         let existingProcs = processes
+        let existingEnergyEmpty = appEnergyItems.isEmpty
 
         workerQueue.async { [weak self] in
             guard let self else { return }
@@ -351,14 +384,15 @@ final class SystemMonitor: ObservableObject {
 
             let shouldRecordHistory = (self.lastHistoryRecordTime == 0) || ((now - self.lastHistoryRecordTime) >= 10.0)
             let shouldScanTemp = wantTemp && (forceAll || self.lastTempSampleTime == 0 || (now - self.lastTempSampleTime) >= 2.0)
-            let shouldScanBattery = (wantBattery || shouldRecordHistory) && (forceAll || self.lastBatterySampleTime == 0 || (now - self.lastBatterySampleTime) >= 5.0)
+            let batteryInterval: TimeInterval = viewingBatteryPerf ? 2.0 : 5.0
+            let shouldScanBattery = (wantBattery || shouldRecordHistory) && (forceAll || self.lastBatterySampleTime == 0 || (now - self.lastBatterySampleTime) >= batteryInterval)
             let shouldScanDisk = viewingPerfOrProcs || shouldRecordHistory || forceAll
             let shouldScanGPU = viewingPerfOrProcs || shouldRecordHistory || forceAll
             let shouldScanNet = wantNet || shouldRecordHistory
 
             let shouldScanConnections = includeConnections || (viewingPorts && (self.lastConnectionsScanTime == 0 || (now - self.lastConnectionsScanTime) >= 3.0))
             let shouldScanRules = !rules.isEmpty && (self.lastRuleProcessScanTime == 0 || (now - self.lastRuleProcessScanTime) >= 3.0)
-            let shouldScanProcesses = viewingProcesses || shouldScanConnections || shouldRecordHistory || shouldScanRules || forceAll
+            let shouldScanProcesses = viewingProcesses || viewingBatteryPerf || shouldScanConnections || shouldRecordHistory || shouldScanRules || forceAll
 
             // 1. 始终采集的轻量核心指标（CPU + 内存，< 0.1ms）
             var cpuSnap = self.cpuMemCollector.collectCPU()
@@ -406,9 +440,10 @@ final class SystemMonitor: ObservableObject {
                 batSnap = b
             }
 
-            // 7. 按需采集进程列表（仅窗口在进程/浮窗、或每 10 秒写历史、或每 3 秒规则检查、或扫端口时）
+            // 7. 按需采集进程列表（仅窗口在进程/电池页/浮窗、或每 10 秒写历史、或每 3 秒规则检查、或扫端口时）
             var procList: [ProcessItem]? = nil
             var groups: [AppProcessGroup]? = nil
+            var energySnap: AppEnergySnapshot? = nil
             var triggeredRuleIDs: [UUID] = []
 
             if shouldScanProcesses {
@@ -417,6 +452,8 @@ final class SystemMonitor: ObservableObject {
                 if viewingProcesses || forceAll {
                     groups = Self.buildAppGroups(from: collected)
                 }
+                let shouldBuildEnergyList = viewingBatteryPerf || forceAll || existingEnergyEmpty
+                energySnap = self.updateAndBuildAppEnergy(from: collected, buildList: shouldBuildEnergyList)
 
                 // 自动化规则检查
                 if !rules.isEmpty {
@@ -541,6 +578,13 @@ final class SystemMonitor: ObservableObject {
                 if let batSnap {
                     self.battery = batSnap
                     self.pushRing(&self.batteryPowerHistory, abs(batSnap.powerWatts))
+                }
+                if let energySnap, (viewingBatteryPerf || forceAll || existingEnergyEmpty) {
+                    self.appEnergyItems = energySnap.items
+                    self.hasHardwareAppEnergy = energySnap.hasHardware
+                    self.totalObservedAppPowerWatts = energySnap.totalLiveWatts
+                    self.totalObservedAppEnergyWh = energySnap.totalCumulativeWh
+                    self.appEnergySinceDate = energySnap.sinceDate
                 }
                 if let procList {
                     // 仅当界面可见进程视图或尚无数据时发布到 Observable，避免后台纯写历史时唤醒无关视图
@@ -814,6 +858,217 @@ final class SystemMonitor: ObservableObject {
                 self?.toastMessage = nil
             }
         }
+    }
+
+    func refreshBatteryEnergyNow() {
+        sampleNow(includeConnections: false, forceAll: false)
+    }
+
+    func resetAppEnergyStats() {
+        let resetDate = Date()
+        workerQueue.async { [weak self] in
+            guard let self else { return }
+            // 先推进一次基线采样，确保所有当前存活进程都已登记进 seenEnergyPids
+            let baseline = self.processCollector.collectProcesses()
+            var currentPids: Set<PidEnergyKey> = []
+            currentPids.reserveCapacity(baseline.count)
+            for p in baseline where !p.isSystemRestricted {
+                currentPids.insert(PidEnergyKey(pid: p.pid, startTimeKey: p.startTimeKey))
+            }
+            self.seenEnergyPids = currentPids
+            self.appEnergyTotalNj.removeAll()
+            self.appEnergySmoothedWatts.removeAll()
+            self.appEnergyMeta.removeAll()
+            self.energyAccumulatorSinceDate = resetDate
+
+            let snap = self.updateAndBuildAppEnergy(from: baseline, buildList: true, skipAccumulation: true)
+            Task { @MainActor in
+                self.objectWillChange.send()
+                self.appEnergyItems = snap.items
+                self.hasHardwareAppEnergy = snap.hasHardware
+                self.totalObservedAppPowerWatts = snap.totalLiveWatts
+                self.totalObservedAppEnergyWh = snap.totalCumulativeWh
+                self.appEnergySinceDate = snap.sinceDate
+                self.showToast(L10n.t("已重置应用耗电累计统计", "App energy statistics reset"))
+            }
+        }
+    }
+
+    nonisolated private func updateAndBuildAppEnergy(
+        from list: [ProcessItem],
+        buildList: Bool,
+        skipAccumulation: Bool = false
+    ) -> AppEnergySnapshot {
+        var liveBuckets: [String: [ProcessItem]] = [:]
+        var currentPids: Set<PidEnergyKey> = []
+        currentPids.reserveCapacity(list.count)
+
+        for p in list where !p.isSystemRestricted {
+            let groupKey = p.bundlePath ?? "proc::\(p.appName)"
+            liveBuckets[groupKey, default: []].append(p)
+
+            let pidKey = PidEnergyKey(pid: p.pid, startTimeKey: p.startTimeKey)
+            currentPids.insert(pidKey)
+
+            if !skipAccumulation {
+                if seenEnergyPids.contains(pidKey) {
+                    if p.energyDeltaNanojoules > 0 {
+                        appEnergyTotalNj[groupKey, default: 0] &+= p.energyDeltaNanojoules
+                    }
+                } else {
+                    if p.cumulativeEnergyNanojoules > 0 {
+                        appEnergyTotalNj[groupKey, default: 0] &+= p.cumulativeEnergyNanojoules
+                    }
+                    seenEnergyPids.insert(pidKey)
+                }
+            }
+        }
+        seenEnergyPids = seenEnergyPids.intersection(currentPids)
+
+        // 更新所有活跃应用的元数据与实时平滑功耗
+        var livePrimaryMap: [String: ProcessItem] = [:]
+        var liveRawStats: [String: (watts: Double, wakeups: Double, cpu: Double, impact: Double, pCoreRatio: Double, count: Int)] = [:]
+
+        for (key, procs) in liveBuckets {
+            let pidSet = Set(procs.map(\.pid))
+            let primary = procs
+                .filter(\.isMainAppProcess)
+                .min(by: { $0.pid < $1.pid })
+                ?? procs.filter { !pidSet.contains($0.ppid) }.min(by: { $0.pid < $1.pid })
+                ?? procs.min(by: { $0.pid < $1.pid })!
+            livePrimaryMap[key] = primary
+
+            appEnergyMeta[key] = AppEnergyMeta(
+                appName: primary.appName,
+                bundlePath: primary.bundlePath,
+                executablePath: primary.executablePath,
+                primaryPid: primary.pid,
+                isRosetta: procs.contains { $0.architecture == .rosetta }
+            )
+
+            let rawWatts = procs.reduce(0.0) { $0 + $1.energyPowerWatts }
+            let smoothed: Double
+            if let prev = appEnergySmoothedWatts[key] {
+                let s = 0.45 * rawWatts + 0.55 * prev
+                smoothed = s < 0.0005 ? 0 : s
+            } else {
+                smoothed = rawWatts
+            }
+            appEnergySmoothedWatts[key] = smoothed
+
+            let wakeups = procs.reduce(0.0) { $0 + $1.wakeupsPerSec }
+            let cpu = procs.reduce(0.0) { $0 + $1.cpuPercent }
+            let diskMBs = procs.reduce(0.0) { $0 + $1.diskReadBytesPerSec + $1.diskWriteBytesPerSec } / 1_048_576.0
+            let impact = cpu + wakeups * 0.12 + diskMBs * 0.5
+            let liveCumNj = procs.reduce(UInt64(0)) { $0 &+ $1.cumulativeEnergyNanojoules }
+            let livePCoreNj = procs.reduce(UInt64(0)) { $0 &+ $1.pCoreEnergyNanojoules }
+            let pCoreRatio = liveCumNj > 0 ? min(1.0, Double(livePCoreNj) / Double(liveCumNj)) : 0
+
+            liveRawStats[key] = (smoothed, wakeups, cpu, impact, pCoreRatio, procs.count)
+        }
+
+        // 已退出应用将实时功耗清零（但保留累计能耗记录）
+        for key in Array(appEnergySmoothedWatts.keys) where liveBuckets[key] == nil {
+            appEnergySmoothedWatts.removeValue(forKey: key)
+        }
+
+        guard buildList else {
+            return AppEnergySnapshot(items: [], hasHardware: false, totalLiveWatts: 0, totalCumulativeWh: 0, sinceDate: energyAccumulatorSinceDate)
+        }
+
+        let allKeys = Set(liveBuckets.keys).union(appEnergyTotalNj.keys)
+        var hasHardware = false
+        var totalLiveWatts = 0.0
+        var totalLiveImpact = 0.0
+        var totalCumulativeWh = 0.0
+
+        struct DraftItem {
+            let key: String
+            let meta: AppEnergyMeta
+            let processCount: Int
+            let liveWatts: Double
+            let liveImpact: Double
+            let totalWh: Double
+            let wakeups: Double
+            let cpu: Double
+            let pCoreRatio: Double
+        }
+
+        var drafts: [DraftItem] = []
+        drafts.reserveCapacity(allKeys.count)
+
+        for key in allKeys {
+            guard let meta = appEnergyMeta[key] else { continue }
+            let stats = liveRawStats[key]
+            let liveWatts = stats?.watts ?? 0
+            let liveImpact = stats?.impact ?? 0
+            let wakeups = stats?.wakeups ?? 0
+            let cpu = stats?.cpu ?? 0
+            let pCoreRatio = stats?.pCoreRatio ?? 0
+            let procCount = stats?.count ?? 0
+            let totalNj = appEnergyTotalNj[key] ?? 0
+            let totalWh = Double(totalNj) / 3_600_000_000_000.0
+
+            if totalNj > 0 || liveWatts > 0 {
+                hasHardware = true
+            }
+
+            // 过滤完全静默且几乎零能耗的条目
+            if liveWatts < 0.0005 && totalWh < 0.0005 && cpu < 0.1 && wakeups < 0.5 {
+                continue
+            }
+
+            totalLiveWatts += liveWatts
+            totalLiveImpact += liveImpact
+            totalCumulativeWh += totalWh
+
+            drafts.append(DraftItem(
+                key: key,
+                meta: meta,
+                processCount: procCount,
+                liveWatts: liveWatts,
+                liveImpact: liveImpact,
+                totalWh: totalWh,
+                wakeups: wakeups,
+                cpu: cpu,
+                pCoreRatio: pCoreRatio
+            ))
+        }
+
+        let items = drafts.map { d -> AppEnergyItem in
+            let liveShare: Double
+            if hasHardware {
+                liveShare = totalLiveWatts > 0 ? min(1.0, d.liveWatts / totalLiveWatts) : 0
+            } else {
+                liveShare = totalLiveImpact > 0 ? min(1.0, d.liveImpact / totalLiveImpact) : 0
+            }
+            let totalShare = totalCumulativeWh > 0 ? min(1.0, d.totalWh / totalCumulativeWh) : 0
+            return AppEnergyItem(
+                groupKey: d.key,
+                appName: d.meta.appName,
+                bundlePath: d.meta.bundlePath,
+                executablePath: d.meta.executablePath,
+                primaryPid: d.meta.primaryPid,
+                processCount: d.processCount,
+                isRosetta: d.meta.isRosetta,
+                livePowerWatts: d.liveWatts,
+                liveEnergyImpact: d.liveImpact,
+                totalEnergyWh: d.totalWh,
+                liveShare: liveShare,
+                totalShare: totalShare,
+                wakeupsPerSec: d.wakeups,
+                cpuPercent: d.cpu,
+                pCoreRatio: d.pCoreRatio
+            )
+        }
+
+        return AppEnergySnapshot(
+            items: items,
+            hasHardware: hasHardware,
+            totalLiveWatts: totalLiveWatts,
+            totalCumulativeWh: totalCumulativeWh,
+            sinceDate: energyAccumulatorSinceDate
+        )
     }
 
     // MARK: - Grouping & Tree Builders

@@ -19,6 +19,15 @@ struct PerformanceView: View {
     @ObservedObject private var settings = AppSettings.shared
     @State private var hoveredTab: PerformanceSubTab? = nil
     @State private var cpuChartMode: CPUChartDisplayMode = .combined
+    @State private var appEnergyScope: AppEnergyScope = .live
+    @State private var showAllEnergyApps: Bool = false
+    @State private var hoveredEnergyGroupKey: String? = nil
+
+    private static let energySinceFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f
+    }()
 
     init(monitor: SystemMonitor) {
         self.monitor = monitor
@@ -261,8 +270,6 @@ struct PerformanceView: View {
                         HStack(spacing: 14) {
                             legendItem(color: TarsierPalette.cpu, label: L10n.format("总计 %.1f%%", "Total %.1f%%", cpu.totalUsage))
                             legendItem(color: TarsierPalette.cpuSystem, label: L10n.format("系统内核 %.1f%%", "System %.1f%%", cpu.systemUsage), dashed: true)
-                            legendItem(color: .secondary, label: L10n.format("用户态 %.1f%%", "User %.1f%%", cpu.userUsage))
-                            legendItem(color: .secondary.opacity(0.45), label: L10n.format("空闲 %.1f%%", "Idle %.1f%%", cpu.idleUsage))
                         }
                         .font(.system(size: 11).monospacedDigit())
                     }
@@ -1304,7 +1311,359 @@ struct PerformanceView: View {
                     .tarsierGlassCard(cornerRadius: 12)
                 }
             }
+
+            appEnergyRankingCard
         }
+        .onAppear {
+            monitor.refreshBatteryEnergyNow()
+        }
+    }
+
+    private var appEnergyRankingCard: some View {
+        let hasHW = monitor.hasHardwareAppEnergy
+        let effectiveScope: AppEnergyScope = hasHW ? appEnergyScope : .live
+
+        let sortedItems: [AppEnergyItem] = {
+            switch effectiveScope {
+            case .live:
+                return monitor.appEnergyItems
+                    .filter { $0.processCount > 0 }
+                    .sorted { a, b in
+                        if hasHW {
+                            if a.livePowerWatts != b.livePowerWatts { return a.livePowerWatts > b.livePowerWatts }
+                        } else {
+                            if a.liveEnergyImpact != b.liveEnergyImpact { return a.liveEnergyImpact > b.liveEnergyImpact }
+                        }
+                        if a.cpuPercent != b.cpuPercent { return a.cpuPercent > b.cpuPercent }
+                        return a.totalEnergyWh > b.totalEnergyWh
+                    }
+            case .cumulative:
+                return monitor.appEnergyItems
+                    .filter { $0.totalEnergyWh >= 0.0005 || $0.livePowerWatts >= 0.0005 }
+                    .sorted { a, b in
+                        if a.totalEnergyWh != b.totalEnergyWh { return a.totalEnergyWh > b.totalEnergyWh }
+                        return a.livePowerWatts > b.livePowerWatts
+                    }
+            }
+        }()
+
+        let visibleItems = showAllEnergyApps ? sortedItems : Array(sortedItems.prefix(10))
+        let maxLivePower = max(0.05, sortedItems.first?.livePowerWatts ?? 0.05)
+        let maxTotalWh = max(0.01, sortedItems.first?.totalEnergyWh ?? 0.01)
+        let maxImpact = max(10.0, sortedItems.first?.liveEnergyImpact ?? 10.0)
+
+        return VStack(alignment: .leading, spacing: 10) {
+            // 卡片顶栏
+            HStack(spacing: 8) {
+                Text(L10n.t("应用耗电排行", "App Energy Usage"))
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+
+                if hasHW {
+                    let summaryText = effectiveScope == .live
+                        ? L10n.t("合计 \(EnergyFormat.watts(monitor.totalObservedAppPowerWatts))", "Total \(EnergyFormat.watts(monitor.totalObservedAppPowerWatts))")
+                        : L10n.t("累计 \(EnergyFormat.wattHours(monitor.totalObservedAppEnergyWh))", "Total \(EnergyFormat.wattHours(monitor.totalObservedAppEnergyWh))")
+                    infoChip(summaryText, accent: TarsierPalette.battery)
+
+                    if effectiveScope == .cumulative, let since = monitor.appEnergySinceDate {
+                        let timeStr = Self.energySinceFormatter.string(from: since)
+                        infoChip(L10n.t("统计自 \(timeStr)", "Since \(timeStr)"), accent: .secondary)
+                    }
+                }
+
+                Image(systemName: "info.circle")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.tertiary)
+                    .help(
+                        hasHW
+                            ? L10n.t(
+                                "基于 Apple Silicon 硬件能耗计数（CPU + 系统代工能耗），不含屏幕背光与逐进程 GPU 功耗，仅统计当前用户应用。",
+                                "Based on Apple Silicon hardware energy counters (CPU + billed system work). Excludes display backlight, per-process GPU power, and root daemons."
+                            )
+                            : L10n.t(
+                                "当前芯片不支持逐进程硬件能耗计数，按 CPU 占用、空闲唤醒与磁盘 I/O 综合评估能耗影响。",
+                                "Hardware per-process energy counters unavailable on this chip; estimated from CPU, idle wakeups, and disk I/O."
+                            )
+                    )
+
+                Spacer()
+
+                if hasHW && effectiveScope == .cumulative {
+                    Button {
+                        monitor.resetAppEnergyStats()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.counterclockwise")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text(L10n.t("重置", "Reset"))
+                                .font(.system(size: 11, weight: .medium))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4.5)
+                        .background(TarsierPalette.subtleSurface, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .strokeBorder(TarsierPalette.hairline, lineWidth: 0.75)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .help(L10n.t("将累计耗电清零并从当前时刻重新统计", "Reset cumulative app energy counters from now"))
+                }
+
+                if hasHW {
+                    TarsierSegmentedControl(
+                        options: AppEnergyScope.allCases,
+                        selection: $appEnergyScope,
+                        title: \.localizedTitle
+                    )
+                }
+            }
+
+            // 表头
+            HStack(spacing: 8) {
+                Text(L10n.t("应用", "App"))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Text(L10n.t("占比", "Share"))
+                    .frame(width: 108, alignment: .leading)
+                if hasHW {
+                    Text(L10n.t("实时功耗", "Live"))
+                        .foregroundStyle(effectiveScope == .live ? .primary : .secondary)
+                        .frame(width: 78, alignment: .trailing)
+                    Text(L10n.t("累计耗电", "Total"))
+                        .foregroundStyle(effectiveScope == .cumulative ? .primary : .secondary)
+                        .frame(width: 78, alignment: .trailing)
+                } else {
+                    Text(L10n.t("能耗影响", "Impact"))
+                        .foregroundStyle(.primary)
+                        .frame(width: 78, alignment: .trailing)
+                }
+                Text(L10n.t("空闲唤醒", "Wakeups"))
+                    .frame(width: 66, alignment: .trailing)
+                Text("CPU")
+                    .frame(width: 58, alignment: .trailing)
+            }
+            .font(.system(size: 10.5, weight: .semibold))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(TarsierPalette.subtleSurface.opacity(0.7), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+
+            if visibleItems.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "bolt.slash")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.tertiary)
+                    Text(L10n.t("正在采集应用能耗数据，请稍候…", "Collecting app energy metrics…"))
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 22)
+            } else {
+                VStack(spacing: 2) {
+                    ForEach(visibleItems) { item in
+                        appEnergyRow(
+                            item: item,
+                            hasHW: hasHW,
+                            effectiveScope: effectiveScope,
+                            maxLivePower: maxLivePower,
+                            maxTotalWh: maxTotalWh,
+                            maxImpact: maxImpact
+                        )
+                    }
+                }
+
+                if sortedItems.count > 10 {
+                    HStack {
+                        Spacer()
+                        Button {
+                            showAllEnergyApps.toggle()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(showAllEnergyApps
+                                     ? L10n.t("收起列表", "Show Less")
+                                     : L10n.t("展开全部（共 \(sortedItems.count) 个应用）", "Show All (\(sortedItems.count) apps)"))
+                                    .font(.system(size: 11, weight: .medium))
+                                Image(systemName: showAllEnergyApps ? "chevron.up" : "chevron.down")
+                                    .font(.system(size: 9, weight: .semibold))
+                            }
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(TarsierPalette.subtleSurface, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        Spacer()
+                    }
+                    .padding(.top, 2)
+                }
+            }
+
+            Text(
+                hasHW
+                    ? L10n.t(
+                        "仅统计当前用户应用的 CPU 与系统代工硬件能耗（不含屏幕背光与逐进程 GPU 功耗），点击活跃应用可跳转查看进程详情",
+                        "Measures current user apps' CPU & billed system hardware energy (excludes display & per-process GPU). Click an active app to inspect its processes."
+                    )
+                    : L10n.t(
+                        "当前芯片未提供逐进程硬件能耗计数，能耗影响由 CPU 负载、空闲唤醒与磁盘 I/O 综合估算",
+                        "Hardware per-process energy counters unavailable on this chip; impact is estimated from CPU, idle wakeups, and disk I/O."
+                    )
+            )
+            .font(.system(size: 10.5))
+            .foregroundStyle(.tertiary)
+        }
+        .padding(14)
+        .tarsierGlassCard(cornerRadius: 12)
+    }
+
+    private func appEnergyRow(
+        item: AppEnergyItem,
+        hasHW: Bool,
+        effectiveScope: AppEnergyScope,
+        maxLivePower: Double,
+        maxTotalWh: Double,
+        maxImpact: Double
+    ) -> some View {
+        let isHovered = hoveredEnergyGroupKey == item.groupKey
+        let share = effectiveScope == .live ? item.liveShare : item.totalShare
+        let sharePercent = Int(round(share * 100.0))
+        let isHighPower = hasHW ? item.livePowerWatts >= 1.0 : item.liveEnergyImpact >= 60.0
+        let barTint: Color = (effectiveScope == .live && isHighPower) ? TarsierPalette.warning : TarsierPalette.battery
+        let canInspect = item.processCount > 0
+
+        return HStack(spacing: 8) {
+            HStack(spacing: 7) {
+                Image(nsImage: monitor.icon(for: item.bundlePath, executablePath: item.executablePath))
+                    .resizable()
+                    .frame(width: 17, height: 17)
+                    .opacity(canInspect ? 1.0 : 0.6)
+
+                Text(item.appName)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(canInspect ? .primary : .secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                if item.processCount > 1 {
+                    Text("\(item.processCount)")
+                        .font(.system(size: 9.5, weight: .semibold).monospacedDigit())
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.primary.opacity(0.07), in: Capsule())
+                        .foregroundStyle(.secondary)
+                } else if !canInspect {
+                    Text(L10n.t("已退出", "Exited"))
+                        .font(.system(size: 9, weight: .medium))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 4.5)
+                        .padding(.vertical, 1)
+                        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 4))
+                        .foregroundStyle(.tertiary)
+                }
+
+                if item.isRosetta {
+                    Text("Rosetta")
+                        .font(.system(size: 9, weight: .semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(TarsierPalette.warningPillFill, in: RoundedRectangle(cornerRadius: 4))
+                        .foregroundStyle(TarsierPalette.warning)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .clipped()
+
+            HStack(spacing: 6) {
+                segmentedCompositionBar(segments: [
+                    (max(0, share), barTint),
+                    (max(0, 1.0 - share), Color.primary.opacity(0.08))
+                ])
+                .frame(height: 6)
+
+                Text(share > 0 && sharePercent == 0 ? "<1%" : "\(sharePercent)%")
+                    .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .frame(width: 30, alignment: .trailing)
+            }
+            .frame(width: 108, alignment: .leading)
+
+            if hasHW {
+                if effectiveScope == .live {
+                    HeatMetricCell(
+                        text: EnergyFormat.watts(item.livePowerWatts),
+                        ratio: item.livePowerWatts / maxLivePower,
+                        tint: isHighPower ? TarsierPalette.warning : TarsierPalette.battery,
+                        highlightText: isHighPower
+                    )
+                    .frame(width: 78)
+
+                    Text(EnergyFormat.wattHours(item.totalEnergyWh))
+                        .font(.system(size: 11).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .frame(width: 78, alignment: .trailing)
+                } else {
+                    Text(canInspect ? EnergyFormat.watts(item.livePowerWatts) : "—")
+                        .font(.system(size: 11).monospacedDigit())
+                        .foregroundStyle(isHighPower ? TarsierPalette.warning : .secondary)
+                        .lineLimit(1)
+                        .frame(width: 78, alignment: .trailing)
+
+                    HeatMetricCell(
+                        text: EnergyFormat.wattHours(item.totalEnergyWh),
+                        ratio: item.totalEnergyWh / maxTotalWh,
+                        tint: TarsierPalette.battery,
+                        highlightText: item.totalShare >= 0.25
+                    )
+                    .frame(width: 78)
+                }
+            } else {
+                HeatMetricCell(
+                    text: String(format: "%.1f", item.liveEnergyImpact),
+                    ratio: item.liveEnergyImpact / maxImpact,
+                    tint: isHighPower ? TarsierPalette.warning : TarsierPalette.battery,
+                    highlightText: isHighPower
+                )
+                .frame(width: 78)
+            }
+
+            Text(canInspect ? EnergyFormat.wakeups(item.wakeupsPerSec) : "—")
+                .font(.system(size: 11, weight: item.wakeupsPerSec >= 150 ? .semibold : .regular).monospacedDigit())
+                .foregroundStyle(item.wakeupsPerSec >= 150 ? TarsierPalette.warning : .secondary)
+                .lineLimit(1)
+                .frame(width: 66, alignment: .trailing)
+
+            Text(canInspect ? String(format: "%.1f%%", item.cpuPercent) : "—")
+                .font(.system(size: 11).monospacedDigit())
+                .foregroundStyle(item.cpuPercent >= 25 ? .primary : .secondary)
+                .lineLimit(1)
+                .frame(width: 58, alignment: .trailing)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(isHovered && canInspect ? TarsierPalette.subtleSurface : Color.clear)
+        )
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            hoveredEnergyGroupKey = hovering ? item.groupKey : (hoveredEnergyGroupKey == item.groupKey ? nil : hoveredEnergyGroupKey)
+        }
+        .onTapGesture {
+            guard canInspect else { return }
+            monitor.selectedPid = item.primaryPid
+            monitor.selectNav(.processes)
+        }
+        .help(canInspect ? L10n.t("点击在进程列表中查看 \(item.appName)", "Click to inspect \(item.appName) in Processes") : "")
     }
 
     // MARK: - Shared Reusable UI Building Blocks
@@ -1329,6 +1688,8 @@ struct PerformanceView: View {
     private func infoChip(_ text: String, accent: Color) -> some View {
         Text(verbatim: text)
             .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
             .foregroundStyle(accent)
             .padding(.horizontal, 7)
             .padding(.vertical, 2.5)

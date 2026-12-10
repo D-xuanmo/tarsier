@@ -18,8 +18,19 @@ final class MainWindowController: NSObject, NSWindowDelegate {
 
             let win = TarsierMainWindow(contentViewController: hosting)
             win.title = "Tarsier"
-            win.setContentSize(NSSize(width: 1200, height: 760))
-            win.minSize = NSSize(width: 980, height: 620)
+            let minWindowSize = NSSize(width: 1080, height: 660)
+            let defaultSize = NSSize(width: 1360, height: 840)
+            let initialSize: NSSize
+            if let visibleFrame = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame {
+                initialSize = NSSize(
+                    width: min(defaultSize.width, max(minWindowSize.width, floor(visibleFrame.width - 48))),
+                    height: min(defaultSize.height, max(minWindowSize.height, floor(visibleFrame.height - 48)))
+                )
+            } else {
+                initialSize = defaultSize
+            }
+            win.setContentSize(initialSize)
+            win.minSize = minWindowSize
             win.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
             win.titleVisibility = .hidden
             win.titlebarAppearsTransparent = true
