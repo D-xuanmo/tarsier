@@ -25,19 +25,19 @@ struct ConnectionsView: View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 TarsierSegmentedControl(
-                    items: [("监听端口", true), ("全部连接", false)],
+                    items: [(L10n.t("监听端口", "Listening"), true), (L10n.t("全部连接", "All Connections"), false)],
                     selection: $listenOnly
                 )
 
                 TarsierSegmentedControl(
-                    items: [("全部", "ALL"), ("TCP", "TCP"), ("UDP", "UDP")],
+                    items: [(L10n.t("全部", "All"), "ALL"), ("TCP", "TCP"), ("UDP", "UDP")],
                     selection: $protoFilter
                 )
 
                 Button {
                     monitor.refreshConnectionsNow()
                 } label: {
-                    Label("刷新", systemImage: "arrow.clockwise")
+                    Label(L10n.t("刷新", "Refresh"), systemImage: "arrow.clockwise")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 10)
@@ -56,7 +56,7 @@ struct ConnectionsView: View {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
-                    TextField("端口号 (如 3000) 或进程名", text: $searchText)
+                    TextField(L10n.t("端口号 (如 3000) 或进程名", "Port (e.g. 3000) or process name"), text: $searchText)
                         .textFieldStyle(.plain)
                         .font(.system(size: 12))
                         .frame(width: 190)
@@ -88,12 +88,12 @@ struct ConnectionsView: View {
             Divider()
 
             HStack(spacing: 8) {
-                Text("协议").frame(width: 48, alignment: .leading)
-                Text("本地地址 : 端口").frame(width: 180, alignment: .leading)
-                Text("远端地址").frame(maxWidth: .infinity, alignment: .leading)
-                Text("状态").frame(width: 96, alignment: .leading)
-                Text("归属进程 / PID").frame(width: 180, alignment: .leading)
-                Text("操作").frame(width: 72, alignment: .trailing)
+                Text(L10n.t("协议", "Proto")).frame(width: 48, alignment: .leading)
+                Text(L10n.t("本地地址 : 端口", "Local Address : Port")).frame(width: 180, alignment: .leading)
+                Text(L10n.t("远端地址", "Remote Address")).frame(maxWidth: .infinity, alignment: .leading)
+                Text(L10n.t("状态", "State")).frame(width: 96, alignment: .leading)
+                Text(L10n.t("归属进程 / PID", "Process / PID")).frame(width: 180, alignment: .leading)
+                Text(L10n.t("操作", "Action")).frame(width: 80, alignment: .trailing)
             }
             .font(.system(size: 11, weight: .semibold))
             .foregroundStyle(.secondary)
@@ -106,7 +106,7 @@ struct ConnectionsView: View {
             ScrollView {
                 LazyVStack(spacing: 1) {
                     if filtered.isEmpty {
-                        Text("暂无匹配的端口连接（当前仅显示本用户的进程端口）")
+                        Text(L10n.t("暂无匹配的端口连接（当前仅显示本用户的进程端口）", "No matching connections (shows current user's processes only)"))
                             .font(.system(size: 12))
                             .foregroundStyle(.secondary)
                             .padding(.vertical, 36)
@@ -134,10 +134,10 @@ struct ConnectionsView: View {
                                     .font(.system(size: 12))
                                     .frame(width: 180, alignment: .leading)
                                     .lineLimit(1)
-                                TarsierActionButton("释放端口", variant: .destructive, size: .compact) {
+                                TarsierActionButton(L10n.t("释放端口", "Release"), variant: .destructive, size: .compact) {
                                     monitor.terminateProcess(pid: conn.pid, name: conn.processName, force: false)
                                 }
-                                .frame(width: 72, alignment: .trailing)
+                                .frame(width: 80, alignment: .trailing)
                             }
                             .padding(.horizontal, 14)
                             .padding(.vertical, 6)

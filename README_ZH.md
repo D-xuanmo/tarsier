@@ -1,0 +1,180 @@
+<div align="center">
+  <img src="Resources/Brand/app-icon-a.svg" alt="Tarsier Logo" width="108" height="108" />
+  <h1>Tarsier</h1>
+  <p><strong>轻量、零第三方依赖的原生 macOS 菜单栏系统监控与排查工具</strong></p>
+
+  <p>
+    <a href="https://github.com/D-xuanmo/tarsier/releases"><img src="https://img.shields.io/github/v/release/D-xuanmo/tarsier?include_prereleases&label=Release" alt="Release" /></a>
+    <img src="https://img.shields.io/badge/macOS-14.0%2B-000000?logo=apple&logoColor=white" alt="macOS 14.0+" />
+    <img src="https://img.shields.io/badge/Arch-Apple%20Silicon%20%26%20Intel-blue" alt="Universal Binary" />
+    <img src="https://img.shields.io/badge/Swift-6.0-F05138?logo=swift&logoColor=white" alt="Swift 6.0" />
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-green" alt="AGPL-3.0" /></a>
+  </p>
+
+  <p>
+    <a href="README.md">English</a> · <strong>简体中文</strong>
+  </p>
+</div>
+
+---
+
+**Tarsier** 是一款完全使用 Swift、SwiftUI 与 AppKit 编写的原生 macOS 系统监控应用。它将菜单栏实时读数、可置顶悬浮面板与完整的系统排查主窗口融为一体，覆盖硬件监控、进程调度、端口/文件占用排查、启动项管理、自动化规则以及本地历史回放，且**无任何第三方依赖**。
+
+## 界面预览
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/processes.png" alt="进程管理与硬件概览" /><br />
+      <sub><strong>主窗口 · 进程列表与检查器</strong></sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/performance-cpu.png" alt="CPU 性能监控" /><br />
+      <sub><strong>性能监控 · CPU 与各核心实时折线</strong></sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/performance-memory.png" alt="内存性能监控" /><br />
+      <sub><strong>性能监控 · 内存构成与分页统计</strong></sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/performance-disk.png" alt="磁盘与 SMART 监控" /><br />
+      <sub><strong>性能监控 · 磁盘 I/O 与 SMART 信息</strong></sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/performance-gpu.png" alt="GPU 多引擎性能监控" /><br />
+      <sub><strong>性能监控 · GPU 多引擎与显存</strong></sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/settings.png" alt="偏好设置与菜单栏实时预览" /><br />
+      <sub><strong>偏好设置 · 菜单栏实时预览与多语言切换</strong></sub>
+    </td>
+  </tr>
+</table>
+
+<p align="center">
+  <img src="docs/screenshots/popover.png" alt="菜单栏悬浮面板" width="360" /><br />
+  <sub><strong>菜单栏悬浮面板</strong></sub>
+</p>
+
+## 核心特性
+
+### 1. 菜单栏状态与悬浮面板
+- **可定制状态栏读数**：自由组合显示 CPU 迷你波形（近 18 秒趋势）、CPU 利用率、CPU 温度、已用内存、实时下载网速与电池电量，并可在设置页实时预览。
+- **异常状态提示**：当 CPU 占用 ≥ 85% 或温度 ≥ 82°C 时，菜单栏图标自动切换告警样式。
+- **快捷悬浮窗**：左键点击状态栏图标展开浮窗（支持一键置顶），右键打开快捷菜单；内置 2×3 硬件概览卡片，以及 **Top 进程**、**监听端口**、**文件查占用**三个高频快捷面板。搜索框输入 `:端口号`（如 `:3000`）可自动切换到端口列表。
+
+### 2. 进程管理与调度控制
+- **三种视图模式**：支持「应用视图（按 App 聚合）」「进程树」「平铺列表」自由切换，支持按名称、PID、CPU、内存、磁盘读写、线程数与句柄数排序，并支持按 **Apple / Rosetta** 架构及高负载进程过滤。
+- **进程详情检查器**：查看可执行路径、启动命令行、当前进程关联的 TCP/UDP 端口以及架构、Nice 值等调度属性。
+- **快捷操作**：支持 Finder 定位、复制路径、一键切换 **后台能效模式（E-Core）**、优雅退出、强制结束以及结束整个进程树。
+
+### 3. 六大硬件性能监控
+- **CPU**：综合 / 分逻辑处理器视图、P 核与 E 核独立利用率曲线、核心温度、负载均值、L1/L2 缓存与系统运行时长。
+- **内存**：应用 / 联动 / 压缩 / 缓存内存结构分布、内存压力等级、Swap 占用与换入/换出统计。
+- **磁盘**：实时读写速率、IOPS、平均延迟、卷空间容量以及 NVMe / APFS SMART 健康与温度信息。
+- **网络**：多网卡实时上下行速率、包速率、累计流量以及 IPv4 / IPv6、MTU 与链路速率。
+- **GPU**：综合利用率、Renderer / Tiler 负载、显存使用量与核心温度。
+- **电池**：电量、充放电实时功率（W）、电池健康度、循环次数、设计/最大容量、电压电流及电源适配器功率（台式 Mac 自动识别为交流电模式）。
+
+### 4. 系统排查工具箱
+- **端口与连接**：扫描 TCP / UDP 监听端口及活跃网络连接，按端口号、地址、PID 或进程名快速检索，支持一键释放被占用的端口。
+- **文件占用排查**：将文件、文件夹或无法推出的外接硬盘直接拖入窗口（或菜单栏浮窗），快速定位占用进程，支持单个或一键解除全部占用。
+- **启动项与服务**：扫描用户 `LaunchAgents`、系统 `LaunchAgents` 与 `LaunchDaemons`，实时识别运行状态与触发方式，支持 `.plist` 配置预览（自动转换二进制 plist 为可读 XML）以及用户级启动项直接启停。
+- **自动化规则**：按进程名或路径关键字配置规则，当匹配进程出现时自动应用**后台能效模式（E-Core）**或调整优先级（`Nice +15` / `Nice -5`），并记录命中次数与最近触发时间。
+
+### 5. 本地历史回放
+- 每 10 秒自动将 CPU、内存、磁盘、网络、GPU、功耗与 Top 5 高占用进程快照记录到本地 SQLite 数据库（WAL 模式，位于 `~/Library/Application Support/Tarsier/history.sqlite`）。
+- 支持回看近 **1 小时 / 24 小时 / 7 天 / 30 天**曲线，拖动时间轴游标即可还原任意时刻的资源占用与高负载进程，保留天数可按需配置（3 / 7 / 14 / 30 天）或随时清空。
+
+### 6. 低开销与原生体验
+- **可见性感知节流**：窗口或浮窗关闭时自动暂停高开销采集（如端口扫描、进程树构建等），并启用定时器合并以降低后台唤醒与电量消耗。
+- **偏好定制**：支持中英文实时切换（含跟随系统）、浅色 / 深色 / 跟随系统外观、刷新频率调节（0.5s / 1.0s / 2.0s / 5.0s）、主窗口关闭后隐藏 Dock 图标、登录时启动，以及基于 GitHub Releases 的更新检查。
+
+---
+
+## 安装使用
+
+### 系统要求
+- **系统版本**：macOS 14.0 (Sonoma) 及以上
+- **芯片支持**：Apple Silicon（M 系列）与 Intel Mac（Universal Binary）
+
+### 方式一：下载安装包（推荐）
+1. 前往 [GitHub Releases](https://github.com/D-xuanmo/tarsier/releases) 下载最新版本的 `Tarsier-<version>-universal.dmg`（或 `.zip`）。
+2. 打开 `.dmg`，将 **Tarsier.app** 拖入 `Applications` 文件夹即可启动。
+
+> **首次启动提示**：当前发布包使用 Ad-hoc 签名。如首次打开时 macOS 提示“无法验证开发者”或“已损坏”，请在终端执行以下命令清除隔离属性后重新打开：
+> ```bash
+> xattr -cr /Applications/Tarsier.app
+> ```
+
+### 方式二：从源码构建
+需要安装 **Xcode**（或包含 Swift 6.0+ 的 Command Line Tools）。
+
+```bash
+git clone https://github.com/D-xuanmo/tarsier.git
+cd tarsier
+
+# 构建当前架构的 Release 版本
+./scripts/build-app.sh release
+
+# 如需构建 Universal Binary（arm64 + x86_64）
+BUILD_UNIVERSAL=1 ./scripts/build-app.sh release
+
+# 启动构建产物
+open build/Tarsier.app
+```
+
+`scripts/build-app.sh` 支持以下可选参数与环境变量：
+- 第一个参数为构建配置：`release`（默认）或 `debug`
+- `BUILD_UNIVERSAL=1`：构建 `arm64 + x86_64` 通用二进制
+- `APP_VERSION` / `APP_BUILD`：覆盖写入 `Info.plist` 的版本号与构建号
+- `CODESIGN_IDENTITY`：自定义代码签名身份（默认 `-` 即 Ad-hoc 签名）
+
+---
+
+## 项目结构
+
+```text
+tarsier/
+├── Package.swift                        # SwiftPM 配置（macOS 14+，零第三方依赖）
+├── Resources/
+│   ├── Info.plist                       # 应用元数据（LSUIElement 常驻菜单栏）
+│   ├── AppIcon.icns                     # macOS 应用图标
+│   └── Brand/                           # 品牌与菜单栏 SVG 资源
+├── docs/screenshots/                    # README 界面预览截图
+├── scripts/
+│   └── build-app.sh                     # 编译并组装 Tarsier.app 的脚本
+├── .github/workflows/
+│   └── release.yml                      # 打 Tag 自动构建 Universal DMG/ZIP 并发布 Release
+└── Sources/Tarsier/
+    ├── App/                             # 应用入口、菜单栏控制、浮窗/主窗口、设置、多语言与更新检查
+    ├── CoreMetrics/                     # 原生系统指标采集、进程/端口/文件占用扫描、启动项与 SQLite 历史存储
+    └── UI/
+        ├── Popover/                     # 菜单栏悬浮面板
+        ├── MainWindow/                  # 进程、性能、端口、文件占用、历史回放、启动项、规则与设置视图
+        └── Components/                  # 波形图、热力单元格、分段控件、毛玻璃卡片与品牌图标组件
+```
+
+## 技术实现
+
+Tarsier 直接调用 macOS 系统框架完成数据采集与控制，不依赖外部包或常驻辅助守护进程：
+
+- **界面层**：`SwiftUI` + `AppKit`（`NSStatusItem`、`NSPanel`、`NSVisualEffectView`）
+- **CPU / 内存**：`Darwin` / `Mach` / `sysctl`
+- **进程 / 端口 / 文件占用**：`libproc`（`proc_pidinfo`、`proc_pidfdinfo`）、`setpriority` 与 `taskpolicy`
+- **温度 / GPU / 电池 / 磁盘**：`IOKit`（AppleSMC 主通道 + IOHID 传感器兜底、IOAccelerator、IOPowerSources、NVMe SMART）
+- **网络接口**：BSD `getifaddrs`
+- **历史存储与系统集成**：系统内置 `SQLite3`（WAL 模式）、`ServiceManagement`（`SMAppService`）、`launchctl`
+
+## 权限与隐私说明
+
+- **系统保护限制**：受 macOS SIP 与普通用户权限限制，部分系统级进程仅能查看基本信息，系统级 `LaunchDaemons` 暂不支持直接启停。
+- **本地优先与隐私**：所有监控指标与历史记录均仅保存在本机，不会收集或上传任何遥测数据；唯一网络请求为应用更新检查（访问 GitHub Releases API，可在设置中关闭自动检查）。
+
+## 开源协议
+
+本项目基于 **GNU Affero General Public License v3.0 (AGPL-3.0)** 开源，详见 [LICENSE](LICENSE)。

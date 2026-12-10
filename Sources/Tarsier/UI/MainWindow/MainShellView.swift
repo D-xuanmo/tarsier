@@ -14,16 +14,18 @@ struct MainShellView: View {
         let tabs: [MainNavTab]
     }
 
-    private let navSections: [NavSection] = [
-        NavSection(id: "monitor", title: "核心监控", tabs: [.processes, .performance, .history]),
-        NavSection(id: "inspect", title: "系统排查", tabs: [.connections, .fileLocks, .startup, .rules]),
-        NavSection(id: "prefs", title: "偏好", tabs: [.settings])
-    ]
+    private var navSections: [NavSection] {
+        [
+            NavSection(id: "monitor", title: L10n.t("核心监控", "MONITOR"), tabs: [.processes, .performance, .history]),
+            NavSection(id: "inspect", title: L10n.t("系统排查", "DIAGNOSTICS"), tabs: [.connections, .fileLocks, .startup, .rules]),
+            NavSection(id: "prefs", title: L10n.t("偏好", "PREFERENCES"), tabs: [.settings])
+        ]
+    }
 
     var body: some View {
         HStack(spacing: 0) {
             sidebarRail
-                .frame(width: 214)
+                .frame(width: 220)
 
             Rectangle()
                 .fill(TarsierPalette.hairline)
@@ -34,6 +36,7 @@ struct MainShellView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .ignoresSafeArea(.container, edges: .top)
+        .environment(\.locale, settings.locale)
     }
 
     // MARK: - Custom Native Sidebar
@@ -112,7 +115,7 @@ struct MainShellView: View {
                         .foregroundStyle(isSelected ? Color.white : accent)
                 }
 
-                Text(tab.rawValue)
+                Text(tab.localizedTitle)
                     .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
                     .foregroundStyle(isSelected ? Color.primary : Color.primary.opacity(0.82))
                     .lineLimit(1)
@@ -172,7 +175,7 @@ struct MainShellView: View {
             VStack(spacing: 0) {
                 // 统一顶栏（与左侧交通灯等高对齐）
                 HStack(spacing: 10) {
-                    Text(monitor.activeNav.rawValue)
+                    Text(monitor.activeNav.localizedTitle)
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(.primary)
 
@@ -230,7 +233,7 @@ struct MainShellView: View {
     private var chipBrief: String {
         let cores = monitor.cpu.performanceCoreCount + monitor.cpu.efficiencyCoreCount
         if cores > 0 {
-            return "\(monitor.cpu.brandName) · \(cores)核"
+            return L10n.t("\(monitor.cpu.brandName) · \(cores)核", "\(monitor.cpu.brandName) · \(cores)-Core")
         }
         return monitor.cpu.brandName
     }
@@ -260,7 +263,7 @@ struct MainShellView: View {
             let active = settings.automationRules.filter(\.isEnabled).count
             return active > 0 ? "\(active)" : nil
         case .settings:
-            return updateManager.hasUpdateAvailable ? "有更新" : nil
+            return updateManager.hasUpdateAvailable ? L10n.t("有更新", "Update") : nil
         default:
             return nil
         }

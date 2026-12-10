@@ -25,13 +25,13 @@ struct StartupView: View {
                 TarsierSegmentedControl(
                     options: StartupScope.allCases,
                     selection: $scope,
-                    title: \.rawValue
+                    title: \.localizedTitle
                 )
 
                 Button {
                     monitor.refreshStartupItems()
                 } label: {
-                    Label("刷新", systemImage: "arrow.clockwise")
+                    Label(L10n.t("刷新", "Refresh"), systemImage: "arrow.clockwise")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 10)
@@ -50,7 +50,7 @@ struct StartupView: View {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
-                    TextField("搜索服务名称或路径", text: $searchText)
+                    TextField(L10n.t("搜索服务名称或路径", "Search service name or path"), text: $searchText)
                         .textFieldStyle(.plain)
                         .font(.system(size: 12))
                         .frame(minWidth: 130, idealWidth: 170, maxWidth: 185)
@@ -84,7 +84,7 @@ struct StartupView: View {
             ScrollView {
                 LazyVStack(spacing: 6) {
                     if filtered.isEmpty {
-                        Text("未发现符合条件的启动项或后台代理")
+                        Text(L10n.t("未发现符合条件的启动项或后台代理", "No matching startup items or background agents"))
                             .font(.system(size: 12))
                             .foregroundStyle(.secondary)
                             .padding(.vertical, 40)
@@ -95,7 +95,7 @@ struct StartupView: View {
                                     HStack(spacing: 6) {
                                         Text(item.displayName)
                                             .font(.system(size: 13, weight: .semibold))
-                                        Text(item.scope.rawValue)
+                                        Text(item.scope.localizedTitle)
                                             .font(.system(size: 10))
                                             .padding(.horizontal, 6)
                                             .padding(.vertical, 1)
@@ -106,7 +106,7 @@ struct StartupView: View {
                                         .font(.system(size: 11, design: .monospaced))
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
-                                    Text("\(item.triggerDescription) · \(item.program)")
+                                    Text("\(item.localizedTriggerDescription) · \(item.program)")
                                         .font(.system(size: 10))
                                         .foregroundStyle(.tertiary)
                                         .lineLimit(1)
@@ -115,26 +115,26 @@ struct StartupView: View {
                                 Spacer()
 
                                 if item.isRunning {
-                                    Text(verbatim: "运行中 (\(item.pid ?? 0))")
+                                    Text(verbatim: L10n.t("运行中 (\(item.pid ?? 0))", "Running (\(item.pid ?? 0))"))
                                         .font(.system(size: 11, weight: .medium).monospacedDigit())
                                         .foregroundStyle(.green)
                                 } else {
-                                    Text(item.isEnabled ? "已加载" : "已禁用")
+                                    Text(item.isEnabled ? L10n.t("已加载", "Loaded") : L10n.t("已禁用", "Disabled"))
                                         .font(.system(size: 11))
                                         .foregroundStyle(.secondary)
                                 }
 
-                                TarsierActionButton("查看配置", variant: .secondary, size: .compact) {
+                                TarsierActionButton(L10n.t("查看配置", "Config"), variant: .secondary, size: .compact) {
                                     previewContent = monitor.plistPreview(for: item)
                                     previewItem = item
                                 }
 
-                                TarsierActionButton("定位", variant: .secondary, size: .compact) {
+                                TarsierActionButton(L10n.t("定位", "Reveal"), variant: .secondary, size: .compact) {
                                     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.plistPath)])
                                 }
 
                                 TarsierActionButton(
-                                    item.isRunning ? "停止" : "启动",
+                                    item.isRunning ? L10n.t("停止", "Stop") : L10n.t("启动", "Start"),
                                     variant: item.isRunning ? .destructive : .secondary,
                                     size: .compact
                                 ) {
@@ -154,7 +154,7 @@ struct StartupView: View {
                 HStack {
                     Text(item.label).font(.headline)
                     Spacer()
-                    Button("关闭") { previewItem = nil }
+                    Button(L10n.t("关闭", "Close")) { previewItem = nil }
                 }
                 Text(item.plistPath).font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
                 ScrollView {

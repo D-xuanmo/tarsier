@@ -32,12 +32,60 @@ struct AppReleaseInfo: Equatable, Sendable {
     let downloadURL: URL?
 }
 
+enum AppUpdateNote: Equatable, Sendable {
+    case noPublishedRelease
+
+    @MainActor
+    var localizedText: String {
+        switch self {
+        case .noPublishedRelease:
+            return L10n.t("仓库暂未发布 Release", "No releases published yet")
+        }
+    }
+}
+
+enum AppUpdateFailure: Equatable, Sendable {
+    case invalidResponse
+    case rateLimited
+    case httpStatus(Int)
+    case cancelled
+    case noInternet
+    case timedOut
+    case cannotConnect
+    case networkError(Int)
+    case parseFailed
+
+    @MainActor
+    var localizedMessage: String {
+        switch self {
+        case .invalidResponse:
+            return L10n.t("服务器响应异常", "Invalid server response")
+        case .rateLimited:
+            return L10n.t("GitHub API 请求受限，请稍后再试", "GitHub API rate limit exceeded. Please try again later.")
+        case .httpStatus(let code):
+            return L10n.t("GitHub 返回状态码 \(code)", "GitHub returned status code \(code)")
+        case .cancelled:
+            return L10n.t("已取消检测", "Update check cancelled")
+        case .noInternet:
+            return L10n.t("当前网络不可用", "No internet connection")
+        case .timedOut:
+            return L10n.t("连接 GitHub 超时", "Connection to GitHub timed out")
+        case .cannotConnect:
+            return L10n.t("无法连接到 GitHub", "Unable to connect to GitHub")
+        case .networkError(let code):
+            return L10n.t("网络请求失败 (\(code))", "Network request failed (\(code))")
+        case .parseFailed:
+            return L10n.t("解析版本信息失败", "Failed to parse version info")
+        }
+    }
+}
+
 enum AppUpdateStatus: Equatable {
     case idle
     case checking
-    case upToDate(latestVersion: String, checkedAt: Date, note: String?)
+    case upToDate(latestVersion: String, checkedAt: Date, note: AppUpdateNote?)
     case updateAvailable(AppReleaseInfo, checkedAt: Date)
-    case failed(message: String, checkedAt: Date)
+    case failed(error: AppUpdateFailure, checkedAt: Date)
 }
 
 @MainActor
@@ -120,9 +168,9 @@ final class AppUpdateManager {
                     self.lastCheckedAt = now
                     self.defaults.set(now.timeIntervalSince1970, forKey: self.lastCheckKey)
                     self.status = .updateAvailable(release, checkedAt: now)
-                case .failed(let message):
+                case .failed(let error):
                     if userInitiated {
-                        self.status = .failed(message: message, checkedAt: now)
+                        self.status = .failed(error: error, checkedAt: now)
                     } else {
                         self.status = previousStatus
                     }
@@ -143,9 +191,9 @@ final class AppUpdateManager {
     // MARK: - Networking & Parsing
 
     private enum FetchOutcome: Sendable {
-        case upToDate(latestVersion: String, note: String?)
+        case upToDate(latestVersion: String, note: AppUpdateNote?)
         case updateAvailable(AppReleaseInfo)
-        case failed(String)
+        case failed(AppUpdateFailure)
     }
 
     private struct GitHubReleaseDTO: Decodable {
@@ -199,7 +247,7 @@ final class AppUpdateManager {
         do {
             let (data, response) = try await session.data(for: releaseReq)
             guard let http = response as? HTTPURLResponse else {
-                return .failed("服务器响应异常")
+                return .failed(.invalidResponse)
             }
 
             switch http.statusCode {
@@ -229,26 +277,26 @@ final class AppUpdateManager {
                 return await fetchFromTagsFallback(currentVersion: currentVersion, session: session)
 
             case 403:
-                return .failed("GitHub API 请求受限，请稍后再试")
+                return .failed(.rateLimited)
 
             default:
-                return .failed("GitHub 返回状态码 \(http.statusCode)")
+                return .failed(.httpStatus(http.statusCode))
             }
         } catch is CancellationError {
-            return .failed("已取消检测")
+            return .failed(.cancelled)
         } catch let urlError as URLError {
             switch urlError.code {
             case .notConnectedToInternet, .networkConnectionLost:
-                return .failed("当前网络不可用")
+                return .failed(.noInternet)
             case .timedOut:
-                return .failed("连接 GitHub 超时")
+                return .failed(.timedOut)
             case .cannotFindHost, .cannotConnectToHost:
-                return .failed("无法连接到 GitHub")
+                return .failed(.cannotConnect)
             default:
-                return .failed("网络请求失败 (\(urlError.code.rawValue))")
+                return .failed(.networkError(urlError.code.rawValue))
             }
         } catch {
-            return .failed("解析版本信息失败")
+            return .failed(.parseFailed)
         }
     }
 
@@ -257,16 +305,16 @@ final class AppUpdateManager {
         do {
             let (data, response) = try await session.data(for: tagReq)
             guard let http = response as? HTTPURLResponse else {
-                return .upToDate(latestVersion: currentVersion, note: "仓库暂未发布 Release")
+                return .upToDate(latestVersion: currentVersion, note: .noPublishedRelease)
             }
             guard http.statusCode == 200 else {
-                return .upToDate(latestVersion: currentVersion, note: "仓库暂未发布 Release")
+                return .upToDate(latestVersion: currentVersion, note: .noPublishedRelease)
             }
 
             let tags = try JSONDecoder().decode([GitHubTagDTO].self, from: data)
             let semverTags = tags.filter { isLikelySemver($0.name) }
             guard let best = semverTags.max(by: { compareVersions($0.name, $1.name) < 0 }) else {
-                return .upToDate(latestVersion: currentVersion, note: "仓库暂未发布 Release")
+                return .upToDate(latestVersion: currentVersion, note: .noPublishedRelease)
             }
 
             let remoteVersion = normalizeVersion(best.name)
@@ -286,7 +334,7 @@ final class AppUpdateManager {
             }
             return .upToDate(latestVersion: remoteVersion, note: nil)
         } catch {
-            return .upToDate(latestVersion: currentVersion, note: "仓库暂未发布 Release")
+            return .upToDate(latestVersion: currentVersion, note: .noPublishedRelease)
         }
     }
 

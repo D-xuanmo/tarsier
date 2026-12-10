@@ -124,7 +124,7 @@ final class PortAndFileLockScanner {
                         pid: pid,
                         processName: p.name,
                         fd: "cwd",
-                        accessMode: "工作目录",
+                        accessMode: .workingDirectory,
                         path: cwdPath,
                         executablePath: p.executablePath
                     ))
@@ -149,10 +149,10 @@ final class PortAndFileLockScanner {
                 let openPath = Self.extractPath(from: vnodeInfo.pvip.vip_path)
                 if Self.pathMatches(candidate: openPath, target: normalizedTarget) {
                     let flags = Int32(bitPattern: vnodeInfo.pfi.fi_openflags)
-                    let mode: String
-                    if (flags & FWRITE) != 0 && (flags & FREAD) != 0 { mode = "读/写" }
-                    else if (flags & FWRITE) != 0 { mode = "写入" }
-                    else { mode = "只读" }
+                    let mode: FileLockAccessMode
+                    if (flags & FWRITE) != 0 && (flags & FREAD) != 0 { mode = .readWrite }
+                    else if (flags & FWRITE) != 0 { mode = .writeOnly }
+                    else { mode = .readOnly }
 
                     locks.append(FileLockItem(
                         pid: pid,

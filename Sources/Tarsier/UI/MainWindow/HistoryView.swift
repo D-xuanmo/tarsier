@@ -6,6 +6,16 @@ enum HistoryTimeRange: String, CaseIterable {
     case sevenDays = "近 7 天"
     case thirtyDays = "近 30 天"
 
+    @MainActor
+    var localizedTitle: String {
+        switch self {
+        case .oneHour: return L10n.t("近 1 小时", "Last 1h")
+        case .oneDay: return L10n.t("近 24 小时", "Last 24h")
+        case .sevenDays: return L10n.t("近 7 天", "Last 7d")
+        case .thirtyDays: return L10n.t("近 30 天", "Last 30d")
+        }
+    }
+
     var hours: Double {
         switch self {
         case .oneHour: return 1
@@ -42,7 +52,7 @@ struct HistoryView: View {
                     TarsierSegmentedControl(
                         options: HistoryTimeRange.allCases,
                         selection: $range,
-                        title: \.rawValue
+                        title: \.localizedTitle
                     )
                     .onChange(of: range) { _, newRange in
                         monitor.loadHistory(hours: newRange.hours)
@@ -51,7 +61,7 @@ struct HistoryView: View {
                     Button {
                         monitor.loadHistory(hours: range.hours)
                     } label: {
-                        Label("刷新", systemImage: "arrow.clockwise")
+                        Label(L10n.t("刷新", "Refresh"), systemImage: "arrow.clockwise")
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(.secondary)
                             .padding(.horizontal, 10)
@@ -72,9 +82,12 @@ struct HistoryView: View {
                         Image(systemName: "clock.badge.checkmark")
                             .font(.system(size: 28))
                             .foregroundStyle(.secondary)
-                        Text("正在收集历史记录...")
+                        Text(L10n.t("正在收集历史记录...", "Collecting history data..."))
                             .font(.system(size: 14, weight: .semibold))
-                        Text("系统资源与高占用进程将自动保存在本地，稍等片刻点击「刷新」即可拖动时间轴回看。")
+                        Text(L10n.t(
+                            "系统资源与高占用进程将自动保存在本地，稍等片刻点击「刷新」即可拖动时间轴回看。",
+                            "System metrics and top processes are saved locally every 10s. Click Refresh shortly to scrub the timeline."
+                        ))
                             .font(.system(size: 12))
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
@@ -115,7 +128,7 @@ struct HistoryView: View {
                         .frame(height: 180)
 
                         HStack(spacing: 12) {
-                            Text("时间游标").font(.system(size: 12)).foregroundStyle(.secondary)
+                            Text(L10n.t("时间游标", "Timeline")).font(.system(size: 12)).foregroundStyle(.secondary)
                             Slider(value: $selectedIndex, in: 0...Double(max(1, samples.count - 1)), step: 1)
                             if let cur = selectedSample {
                                 Text(Self.timeFormatter.string(from: cur.timestamp))
@@ -125,9 +138,9 @@ struct HistoryView: View {
 
                         HStack(spacing: 16) {
                             Label("CPU %", systemImage: "circle.fill").foregroundStyle(.blue)
-                            Label("内存 %", systemImage: "circle.fill").foregroundStyle(.purple)
+                            Label(L10n.t("内存 %", "Memory %"), systemImage: "circle.fill").foregroundStyle(.purple)
                             Spacer()
-                            Text("点击或拖动曲线查看对应时刻的 Top 进程").foregroundStyle(.secondary)
+                            Text(L10n.t("点击或拖动曲线查看对应时刻的 Top 进程", "Click or drag on the chart to inspect top processes at that moment")).foregroundStyle(.secondary)
                         }
                         .font(.system(size: 11))
                     }
@@ -137,13 +150,13 @@ struct HistoryView: View {
                     if let cur = selectedSample {
                         HStack(alignment: .top, spacing: 14) {
                             VStack(alignment: .leading, spacing: 10) {
-                                Text("时刻快照 · \(Self.timeFormatter.string(from: cur.timestamp))")
+                                Text(L10n.t("时刻快照 · \(Self.timeFormatter.string(from: cur.timestamp))", "Snapshot · \(Self.timeFormatter.string(from: cur.timestamp))"))
                                     .font(.system(size: 13, weight: .semibold))
                                 LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
                                     snapCell("CPU", String(format: "%.1f%%", cur.cpuPercent), .blue)
-                                    snapCell("内存", String(format: "%.1f%%", cur.memPercent), .purple)
+                                    snapCell(L10n.t("内存", "Memory"), String(format: "%.1f%%", cur.memPercent), .purple)
                                     snapCell("GPU", String(format: "%.0f%%", cur.gpuPercent), .pink)
-                                    snapCell("磁盘", String(format: "%.1f MB/s", cur.diskMBs), .orange)
+                                    snapCell(L10n.t("磁盘", "Disk"), String(format: "%.1f MB/s", cur.diskMBs), .orange)
                                 }
                             }
                             .padding(14)
@@ -151,7 +164,7 @@ struct HistoryView: View {
                             .tarsierGlassCard(cornerRadius: 12)
 
                             VStack(alignment: .leading, spacing: 8) {
-                                Text("该时刻 Top 占用进程")
+                                Text(L10n.t("该时刻 Top 占用进程", "Top Processes at This Moment"))
                                     .font(.system(size: 13, weight: .semibold))
                                 ForEach(Array(cur.topProcesses.enumerated()), id: \.offset) { idx, tp in
                                     HStack {

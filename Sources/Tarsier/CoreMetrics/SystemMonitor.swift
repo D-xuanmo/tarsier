@@ -14,6 +14,20 @@ enum MainNavTab: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
+    @MainActor
+    var localizedTitle: String {
+        switch self {
+        case .processes: return L10n.t("进程", "Processes")
+        case .performance: return L10n.t("性能", "Performance")
+        case .connections: return L10n.t("端口", "Ports")
+        case .fileLocks: return L10n.t("文件占用", "File Locks")
+        case .history: return L10n.t("历史回放", "History")
+        case .startup: return L10n.t("启动项与服务", "Startup Items")
+        case .rules: return L10n.t("自动化规则", "Automation")
+        case .settings: return L10n.t("设置", "Settings")
+        }
+    }
+
     var symbolName: String {
         switch self {
         case .processes: return "square.grid.2x2"
@@ -37,6 +51,18 @@ enum PerformanceSubTab: String, CaseIterable, Identifiable {
     case battery = "电池"
 
     var id: String { rawValue }
+
+    @MainActor
+    var localizedTitle: String {
+        switch self {
+        case .cpu: return "CPU"
+        case .memory: return L10n.t("内存", "Memory")
+        case .disk: return L10n.t("磁盘", "Disk")
+        case .network: return L10n.t("网络", "Network")
+        case .gpu: return "GPU"
+        case .battery: return L10n.t("电池", "Battery")
+        }
+    }
 
     var symbolName: String {
         switch self {
@@ -503,7 +529,10 @@ final class SystemMonitor {
             Task { @MainActor in
                 self.fileLocks = found
                 self.isScanningFileLocks = false
-                self.showToast("扫描完成：发现 \(found.count) 个进程占用该路径")
+                self.showToast(L10n.t(
+                    "扫描完成：发现 \(found.count) 个进程占用该路径",
+                    "Scan complete: \(found.count) \(found.count == 1 ? "process" : "processes") using this path"
+                ))
             }
         }
     }
@@ -534,7 +563,7 @@ final class SystemMonitor {
     }
 
     func plistPreview(for item: StartupItem) -> String {
-        startupManager.readPlistPreview(path: item.plistPath)
+        startupManager.readPlistPreview(path: item.plistPath).localizedText
     }
 
     func toggleStartupItem(_ item: StartupItem) {
@@ -545,7 +574,7 @@ final class SystemMonitor {
             let updated = self.startupManager.scanStartupItems()
             Task { @MainActor in
                 self.startupItems = updated
-                self.showToast(res.message)
+                self.showToast(res.localizedMessage)
             }
         }
     }
@@ -563,7 +592,9 @@ final class SystemMonitor {
     func terminateProcess(pid: Int32, name: String, force: Bool) {
         let ok = ProcessCollector.terminateProcess(pid: pid, force: force)
         if ok {
-            showToast(force ? "已强制结束 \(name)" : "已请求退出 \(name)")
+            showToast(force
+                ? L10n.t("已强制结束 \(name)", "Force quit \(name)")
+                : L10n.t("已请求退出 \(name)", "Requested quit for \(name)"))
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
                 self.sampleNow(includeConnections: true)
                 if !self.fileLockTargetPath.isEmpty {
@@ -571,13 +602,18 @@ final class SystemMonitor {
                 }
             }
         } else {
-            showToast("无法结束 \(name) (PID \(pid))，可能需要更高权限")
+            showToast(L10n.t(
+                "无法结束 \(name) (PID \(pid))，可能需要更高权限",
+                "Failed to terminate \(name) (PID \(pid)); elevated privileges may be required"
+            ))
         }
     }
 
     func terminateProcessTree(pid: Int32, name: String, force: Bool) {
         let count = ProcessCollector.terminateProcessTree(rootPid: pid, allProcesses: processes, force: force)
-        showToast(count > 0 ? "已结束 \(name) 进程树（共 \(count) 个进程）" : "无法结束进程树，可能需要更高权限")
+        showToast(count > 0
+            ? L10n.t("已结束 \(name) 进程树（共 \(count) 个进程）", "Terminated \(name) process tree (\(count) \(count == 1 ? "process" : "processes"))")
+            : L10n.t("无法结束进程树，可能需要更高权限", "Failed to terminate process tree; elevated privileges may be required"))
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
             self.sampleNow(includeConnections: true)
         }
@@ -588,13 +624,18 @@ final class SystemMonitor {
         let pid = item.pid
         let ok = ProcessCollector.setEfficiencyMode(pid: pid, enabled: target)
         if ok {
-            showToast("\(item.name) 已\(target ? "开启" : "关闭")后台能效模式")
+            showToast(target
+                ? L10n.t("\(item.name) 已开启后台能效模式", "Enabled Efficiency Mode for \(item.name)")
+                : L10n.t("\(item.name) 已关闭后台能效模式", "Disabled Efficiency Mode for \(item.name)"))
             workerQueue.async { [weak self] in
                 self?.processCollector.invalidatePriorityCache(for: pid)
             }
             sampleNow(forceAll: true)
         } else {
-            showToast("切换 \(item.name) 能效模式失败（仅支持当前用户进程）")
+            showToast(L10n.t(
+                "切换 \(item.name) 能效模式失败（仅支持当前用户进程）",
+                "Failed to toggle Efficiency Mode for \(item.name) (current user processes only)"
+            ))
         }
     }
 

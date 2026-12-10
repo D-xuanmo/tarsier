@@ -57,7 +57,7 @@ final class HardwareSensorsCollector {
 
     private let healthLock = NSLock()
     private var cachedOfficialMaxCapacity: Int? = nil
-    private var cachedOfficialCondition: String? = nil
+    private var cachedOfficialCondition: BatteryCondition? = nil
     private var lastHealthFetchTime: TimeInterval = 0
     private var isFetchingOfficialHealth: Bool = false
 
@@ -581,9 +581,9 @@ final class HardwareSensorsCollector {
         if let officialCond {
             metrics.condition = officialCond
         } else if metrics.healthPercentage < 80 {
-            metrics.condition = "建议维修"
+            metrics.condition = .serviceRecommended
         } else {
-            metrics.condition = "正常"
+            metrics.condition = .normal
         }
 
         // 4. 用 IOPSCopyPowerSourcesInfo 补充校准剩余百分比与时间
@@ -615,7 +615,7 @@ final class HardwareSensorsCollector {
         return metrics
     }
 
-    private func readCachedOfficialHealth() -> (Int?, String?) {
+    private func readCachedOfficialHealth() -> (Int?, BatteryCondition?) {
         healthLock.lock()
         defer { healthLock.unlock() }
         return (cachedOfficialMaxCapacity, cachedOfficialCondition)
@@ -648,7 +648,7 @@ final class HardwareSensorsCollector {
         }
     }
 
-    private static func fetchOfficialBatteryHealthViaProfiler() -> (maxCapacityPercent: Int?, condition: String?) {
+    private static func fetchOfficialBatteryHealthViaProfiler() -> (maxCapacityPercent: Int?, condition: BatteryCondition?) {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/sbin/system_profiler")
         proc.arguments = ["SPPowerDataType", "-json"]
@@ -682,17 +682,17 @@ final class HardwareSensorsCollector {
                     pct = capNum
                 }
 
-                var cond: String? = nil
+                var cond: BatteryCondition? = nil
                 if let rawCond = healthInfo["sppower_battery_health"] as? String {
                     let lower = rawCond.lowercased()
                     if lower.contains("good") || lower.contains("normal") {
-                        cond = "正常"
+                        cond = .normal
                     } else if lower.contains("fair") {
-                        cond = "一般"
+                        cond = .fair
                     } else if lower.contains("check") || lower.contains("service") || lower.contains("poor") || lower.contains("replace") {
-                        cond = "建议维修"
+                        cond = .serviceRecommended
                     } else {
-                        cond = rawCond
+                        cond = .custom(rawCond)
                     }
                 }
                 return (pct, cond)

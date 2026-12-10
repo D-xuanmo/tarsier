@@ -14,7 +14,7 @@ struct SmoothWaveChart: View {
     var showEndpointDot: Bool = false
     var lineWidth: CGFloat = 1.65
     var unitLabel: String = "%"
-    var timeWindowLabel: String = "60 秒"
+    var timeWindowLabel: String? = nil
 
     private var effectiveMax: Double {
         let peak1 = primary.max() ?? 0
@@ -113,7 +113,7 @@ struct SmoothWaveChart: View {
                     }
                     Spacer()
                     HStack {
-                        Text(timeWindowLabel)
+                        Text(timeWindowLabel ?? L10n.t("60 秒", "60s"))
                             .font(.system(size: 9.5).monospacedDigit())
                             .foregroundStyle(.tertiary)
                         Spacer()

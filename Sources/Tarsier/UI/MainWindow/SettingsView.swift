@@ -10,38 +10,42 @@ struct SettingsView: View {
     @State private var dbSizeBytes: UInt64 = 0
     @State private var isRepoLinkHovered: Bool = false
 
-    private let refreshOptions: [(label: String, value: Double)] = [
-        ("0.5s 高敏", 0.5),
-        ("1.0s 推荐", 1.0),
-        ("2.0s 省电", 2.0),
-        ("5.0s 极简", 5.0)
-    ]
+    private var refreshOptions: [(label: String, value: Double)] {
+        [
+            (L10n.t("0.5s 高敏", "0.5s Fast"), 0.5),
+            (L10n.t("1.0s 推荐", "1.0s Rec."), 1.0),
+            (L10n.t("2.0s 省电", "2.0s Eco"), 2.0),
+            (L10n.t("5.0s 极简", "5.0s Min"), 5.0)
+        ]
+    }
 
-    private let retentionOptions: [(label: String, days: Int)] = [
-        ("3 天", 3),
-        ("7 天", 7),
-        ("14 天", 14),
-        ("30 天", 30)
-    ]
+    private var retentionOptions: [(label: String, days: Int)] {
+        [
+            (L10n.t("3 天", "3 Days"), 3),
+            (L10n.t("7 天", "7 Days"), 7),
+            (L10n.t("14 天", "14 Days"), 14),
+            (L10n.t("30 天", "30 Days"), 30)
+        ]
+    }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 // MARK: - 1. 顶部菜单栏实时显示项（带实时状态栏预览）
                 settingsSection(
-                    title: "顶部菜单栏",
-                    subtitle: "自定义 macOS 状态栏展示的实时指标，修改后即时生效",
+                    title: L10n.t("顶部菜单栏", "Menu Bar"),
+                    subtitle: L10n.t("自定义 macOS 状态栏展示的实时指标，修改后即时生效", "Customize live metrics shown in the macOS menu bar with instant updates"),
                     icon: "menubar.rectangle",
                     accent: TarsierPalette.cpu
                 ) {
                     // 实时菜单栏预览条
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
-                            Text("实时预览")
+                            Text(L10n.t("实时预览", "Live Preview"))
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(.secondary)
                             Spacer()
-                            Text("点击状态栏图标展开浮窗 · 右键打开快捷菜单")
+                            Text(L10n.t("点击状态栏图标展开浮窗 · 右键打开快捷菜单", "Left-click for popover · Right-click for quick menu"))
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(.tertiary)
                         }
@@ -118,43 +122,43 @@ struct SettingsView: View {
                         menuBarToggleTile(
                             icon: "waveform.path.ecg",
                             accent: TarsierPalette.cpu,
-                            title: "CPU 迷你波形",
-                            subtitle: "最近 18 秒趋势曲线",
+                            title: L10n.t("CPU 迷你波形", "CPU Sparkline"),
+                            subtitle: L10n.t("最近 18 秒趋势曲线", "18-second live activity graph"),
                             isOn: $settings.showMenuBarSparkline
                         )
                         menuBarToggleTile(
                             icon: "cpu",
                             accent: TarsierPalette.cpu,
-                            title: "CPU 利用率",
-                            subtitle: "实时总百分比读数",
+                            title: L10n.t("CPU 利用率", "CPU Usage"),
+                            subtitle: L10n.t("实时总百分比读数", "Live total utilization percentage"),
                             isOn: $settings.showMenuBarCPU
                         )
                         menuBarToggleTile(
                             icon: "thermometer.medium",
                             accent: TarsierPalette.cpuSystem,
-                            title: "CPU 温度",
-                            subtitle: "处理器实时温度",
+                            title: L10n.t("CPU 温度", "CPU Temperature"),
+                            subtitle: L10n.t("处理器实时温度", "Live processor temperature"),
                             isOn: $settings.showMenuBarTemp
                         )
                         menuBarToggleTile(
                             icon: "memorychip",
                             accent: TarsierPalette.memory,
-                            title: "内存已用",
-                            subtitle: "物理内存占用 (GB)",
+                            title: L10n.t("内存已用", "Memory Used"),
+                            subtitle: L10n.t("物理内存占用 (GB)", "Physical memory footprint (GB)"),
                             isOn: $settings.showMenuBarMemory
                         )
                         menuBarToggleTile(
                             icon: "arrow.down.circle",
                             accent: TarsierPalette.network,
-                            title: "实时下载网速",
-                            subtitle: "实时网络下载速度",
+                            title: L10n.t("实时下载网速", "Download Speed"),
+                            subtitle: L10n.t("实时网络下载速度", "Live network download throughput"),
                             isOn: $settings.showMenuBarNetwork
                         )
                         menuBarToggleTile(
                             icon: "battery.75percent",
                             accent: TarsierPalette.battery,
-                            title: "电池电量",
-                            subtitle: "剩余电量百分比",
+                            title: L10n.t("电池电量", "Battery Level"),
+                            subtitle: L10n.t("剩余电量百分比", "Remaining battery percentage"),
                             isOn: $settings.showMenuBarBattery
                         )
                     }
@@ -177,17 +181,32 @@ struct SettingsView: View {
 
                 // MARK: - 2. 外观与系统行为
                 settingsSection(
-                    title: "外观与窗口行为",
-                    subtitle: "调整界面主题、Dock 显示策略与开机自启",
+                    title: L10n.t("外观与窗口行为", "Appearance & Behavior"),
+                    subtitle: L10n.t("调整界面语言、主题外观、Dock 显示策略与开机自启", "Configure language, theme, Dock behavior, and launch at login"),
                     icon: "paintbrush",
                     accent: TarsierPalette.memory
                 ) {
                     settingRow(
-                        title: "界面外观",
-                        subtitle: "切换浅色、深色或自动跟随 macOS 系统外观"
+                        title: L10n.t("界面语言", "Language"),
+                        subtitle: L10n.t("切换应用显示语言，修改后立即生效", "Switch app display language with immediate effect")
                     ) {
                         TarsierSegmentedControl(
-                            items: AppAppearanceMode.allCases.map { ($0.rawValue, $0) },
+                            items: AppLanguage.allCases.map { ($0.optionLabel, $0) },
+                            selection: settings.language,
+                            size: .compact
+                        ) { selected in
+                            settings.language = selected
+                        }
+                    }
+
+                    rowDivider
+
+                    settingRow(
+                        title: L10n.t("界面外观", "Appearance"),
+                        subtitle: L10n.t("切换浅色、深色或自动跟随 macOS 系统外观", "Choose Light, Dark, or match macOS system appearance")
+                    ) {
+                        TarsierSegmentedControl(
+                            items: AppAppearanceMode.allCases.map { ($0.localizedTitle, $0) },
                             selection: settings.appearanceMode,
                             size: .compact
                         ) { selected in
@@ -198,8 +217,8 @@ struct SettingsView: View {
                     rowDivider
 
                     settingRow(
-                        title: "关闭主窗口后自动隐藏 Dock 图标",
-                        subtitle: "保持仅菜单栏常驻，减少视觉干扰与后台内存占用"
+                        title: L10n.t("关闭主窗口后自动隐藏 Dock 图标", "Hide Dock icon when main window closes"),
+                        subtitle: L10n.t("保持仅菜单栏常驻，减少视觉干扰与后台内存占用", "Stay in the menu bar only to reduce clutter and memory usage")
                     ) {
                         Toggle("", isOn: $settings.hideDockWhenMainWindowClosed)
                             .labelsHidden()
@@ -210,8 +229,8 @@ struct SettingsView: View {
                     rowDivider
 
                     settingRow(
-                        title: "登录 macOS 时自动启动",
-                        subtitle: "开机登录系统后自动启动"
+                        title: L10n.t("登录 macOS 时自动启动", "Launch at login"),
+                        subtitle: L10n.t("开机登录系统后自动启动", "Automatically open Tarsier when you log in to macOS")
                     ) {
                         Toggle("", isOn: $settings.launchAtLogin)
                             .labelsHidden()
@@ -222,14 +241,14 @@ struct SettingsView: View {
 
                 // MARK: - 3. 刷新频率与历史数据
                 settingsSection(
-                    title: "刷新与历史数据",
-                    subtitle: "调整数据刷新频率与本地历史记录的保留时长",
+                    title: L10n.t("刷新与历史数据", "Refresh & History"),
+                    subtitle: L10n.t("调整数据刷新频率与本地历史记录的保留时长", "Configure sampling interval and local history retention"),
                     icon: "gauge.with.dots.needle.67percent",
                     accent: TarsierPalette.disk
                 ) {
                     settingRow(
-                        title: "刷新频率",
-                        subtitle: "控制实时图表与菜单栏数据的更新间隔"
+                        title: L10n.t("刷新频率", "Refresh Interval"),
+                        subtitle: L10n.t("控制实时图表与菜单栏数据的更新间隔", "Controls update frequency for live charts and menu bar metrics")
                     ) {
                         TarsierSegmentedControl(
                             items: refreshOptions.map { ($0.label, $0.value) },
@@ -244,8 +263,8 @@ struct SettingsView: View {
                     rowDivider
 
                     settingRow(
-                        title: "历史记录保留时长",
-                        subtitle: "自动定期记录系统状态，超出周期后自动清理"
+                        title: L10n.t("历史记录保留时长", "History Retention"),
+                        subtitle: L10n.t("自动定期记录系统状态，超出周期后自动清理", "Automatically records snapshots locally and prunes older data")
                     ) {
                         TarsierSegmentedControl(
                             items: retentionOptions.map { ($0.label, $0.days) },
@@ -261,7 +280,7 @@ struct SettingsView: View {
                     HStack(spacing: 12) {
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 6) {
-                                Text("本地历史数据")
+                                Text(L10n.t("本地历史数据", "Local History Database"))
                                     .font(.system(size: 12.5, weight: .medium))
                                 Text(ByteFormat.memory(dbSizeBytes))
                                     .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
@@ -270,7 +289,7 @@ struct SettingsView: View {
                                     .padding(.vertical, 1.5)
                                     .background(TarsierPalette.subtleSurface, in: Capsule())
                             }
-                            Text("仅保存在本地设备，可随时定位查看或清空")
+                            Text(L10n.t("仅保存在本地设备，可随时定位查看或清空", "Stored locally on this Mac only; reveal or clear anytime"))
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
@@ -281,7 +300,7 @@ struct SettingsView: View {
                         Button {
                             NSWorkspace.shared.activateFileViewerSelecting([monitor.historyStore.dbURL])
                         } label: {
-                            Label("定位文件", systemImage: "folder")
+                            Label(L10n.t("定位文件", "Reveal"), systemImage: "folder")
                                 .font(.system(size: 11.5, weight: .medium))
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 5)
@@ -297,9 +316,9 @@ struct SettingsView: View {
                             monitor.historyStore.clearAll()
                             monitor.historySamples = []
                             dbSizeBytes = 0
-                            monitor.showToast("已清空本地历史记录")
+                            monitor.showToast(L10n.t("已清空本地历史记录", "Cleared local history database"))
                         } label: {
-                            Label("清空历史", systemImage: "trash")
+                            Label(L10n.t("清空历史", "Clear History"), systemImage: "trash")
                                 .font(.system(size: 11.5, weight: .medium))
                                 .foregroundStyle(.red)
                                 .padding(.horizontal, 10)
@@ -335,14 +354,17 @@ struct SettingsView: View {
                                     .padding(.horizontal, 7)
                                     .padding(.vertical, 2)
                                     .background(TarsierPalette.subtleSurface, in: Capsule())
-                                Text("macOS 原生系统监控")
+                                Text(L10n.t("macOS 原生系统监控", "Native macOS Monitor"))
                                     .font(.system(size: 10.5, weight: .medium))
                                     .foregroundStyle(.secondary)
                                     .padding(.horizontal, 7)
                                     .padding(.vertical, 2)
                                     .background(TarsierPalette.subtleSurface, in: Capsule())
                             }
-                            Text("轻量原生的 macOS 系统监控工具。监控数据仅在本地处理与保存，无广告、无遥测。")
+                            Text(L10n.t(
+                                "轻量原生的 macOS 系统监控工具。监控数据仅在本地处理与保存，无广告、无遥测。",
+                                "Lightweight native macOS system monitor. All telemetry stays strictly local — no ads, no tracking."
+                            ))
                                 .font(.system(size: 11.5))
                                 .foregroundStyle(.secondary)
                         }
@@ -357,7 +379,7 @@ struct SettingsView: View {
                         HStack(spacing: 12) {
                             VStack(alignment: .leading, spacing: 3) {
                                 HStack(spacing: 7) {
-                                    Text("版本更新")
+                                    Text(L10n.t("版本更新", "Software Updates"))
                                         .font(.system(size: 12.5, weight: .medium))
                                     updateStatusBadge
                                 }
@@ -378,7 +400,7 @@ struct SettingsView: View {
                                     Text(release.title)
                                         .font(.system(size: 11.5, weight: .semibold))
                                     if let publishedAt = release.publishedAt {
-                                        Text("· \(publishedAt.formatted(date: .abbreviated, time: .omitted))")
+                                        Text("· \(publishedAt.formatted(.dateTime.year().month().day().locale(settings.locale)))")
                                             .font(.system(size: 10.5))
                                             .foregroundStyle(.secondary)
                                     }
@@ -386,7 +408,7 @@ struct SettingsView: View {
                                     Button {
                                         updateManager.openReleasePage(for: release)
                                     } label: {
-                                        Text("查看发布说明 →")
+                                        Text(L10n.t("查看发布说明 →", "Release Notes →"))
                                             .font(.system(size: 11, weight: .medium))
                                             .foregroundStyle(TarsierPalette.cpu)
                                     }
@@ -416,8 +438,8 @@ struct SettingsView: View {
                     rowDivider
 
                     settingRow(
-                        title: "启动时自动检查更新",
-                        subtitle: "仅请求 GitHub Releases 公开接口比对版本号，不上传任何本地数据"
+                        title: L10n.t("启动时自动检查更新", "Check for updates automatically"),
+                        subtitle: L10n.t("仅请求 GitHub Releases 公开接口比对版本号，不上传任何本地数据", "Queries GitHub Releases API to compare versions; no local data is ever sent")
                     ) {
                         Toggle("", isOn: $settings.autoCheckUpdates)
                             .labelsHidden()
@@ -433,7 +455,7 @@ struct SettingsView: View {
                             HStack(spacing: 6) {
                                 GitHubMarkIcon(size: 13)
                                     .foregroundStyle(.primary)
-                                Text("开源仓库")
+                                Text(L10n.t("开源仓库", "Source Repository"))
                                     .font(.system(size: 12.5, weight: .medium))
                             }
                             Button {
@@ -453,13 +475,13 @@ struct SettingsView: View {
 
                         Spacer(minLength: 12)
 
-                        TarsierActionButton("复制地址", systemImage: "doc.on.doc", variant: .secondary, size: .compact) {
+                        TarsierActionButton(L10n.t("复制地址", "Copy URL"), systemImage: "doc.on.doc", variant: .secondary, size: .compact) {
                             NSPasteboard.general.clearContents()
                             NSPasteboard.general.setString(TarsierLinks.repositoryURLString, forType: .string)
-                            monitor.showToast("已复制 GitHub 仓库地址")
+                            monitor.showToast(L10n.t("已复制 GitHub 仓库地址", "Copied GitHub repository URL"))
                         }
 
-                        TarsierActionButton("打开仓库", systemImage: "arrow.up.right.square", variant: .secondary, size: .compact) {
+                        TarsierActionButton(L10n.t("打开仓库", "Open GitHub"), systemImage: "arrow.up.right.square", variant: .secondary, size: .compact) {
                             TarsierLinks.openRepository()
                         }
                     }
@@ -483,21 +505,21 @@ struct SettingsView: View {
     private var updateStatusBadge: some View {
         switch updateManager.status {
         case .updateAvailable(let release, _):
-            Text(verbatim: "发现新版本 v\(release.version)")
+            Text(verbatim: L10n.t("发现新版本 v\(release.version)", "New v\(release.version)"))
                 .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
                 .foregroundStyle(TarsierPalette.network)
                 .padding(.horizontal, 7)
                 .padding(.vertical, 1.5)
                 .background(TarsierPalette.network.opacity(0.14), in: Capsule())
         case .upToDate:
-            Text("已是最新")
+            Text(L10n.t("已是最新", "Up to Date"))
                 .font(.system(size: 10.5, weight: .semibold))
                 .foregroundStyle(TarsierPalette.network)
                 .padding(.horizontal, 7)
                 .padding(.vertical, 1.5)
                 .background(TarsierPalette.network.opacity(0.12), in: Capsule())
         case .failed:
-            Text("检测失败")
+            Text(L10n.t("检测失败", "Check Failed"))
                 .font(.system(size: 10.5, weight: .semibold))
                 .foregroundStyle(.orange)
                 .padding(.horizontal, 7)
@@ -512,22 +534,38 @@ struct SettingsView: View {
         switch updateManager.status {
         case .idle:
             if let last = updateManager.lastCheckedAt {
-                return "当前版本 v\(updateManager.currentVersion) · 上次检测 \(last.formatted(date: .abbreviated, time: .shortened))"
+                let lastStr = last.formatted(.dateTime.year().month().day().hour().minute().locale(settings.locale))
+                return L10n.t(
+                    "当前版本 v\(updateManager.currentVersion) · 上次检测 \(lastStr)",
+                    "Current v\(updateManager.currentVersion) · Last checked \(lastStr)"
+                )
             }
-            return "当前版本 v\(updateManager.currentVersion) · 点击右侧按钮从 GitHub 检测新版本"
+            return L10n.t(
+                "当前版本 v\(updateManager.currentVersion) · 点击右侧按钮从 GitHub 检测新版本",
+                "Current v\(updateManager.currentVersion) · Check GitHub for new releases"
+            )
         case .checking:
-            return "正在连接 GitHub 检测最新版本..."
+            return L10n.t("正在连接 GitHub 检测最新版本...", "Connecting to GitHub to check for updates...")
         case .upToDate(let latest, let checkedAt, let note):
-            let timeStr = checkedAt.formatted(date: .omitted, time: .shortened)
-            if let note, !note.isEmpty {
-                return "当前 v\(updateManager.currentVersion)（\(note)）· 检测于 \(timeStr)"
+            let timeStr = checkedAt.formatted(.dateTime.hour().minute().locale(settings.locale))
+            if let note {
+                return L10n.t(
+                    "当前 v\(updateManager.currentVersion)（\(note.localizedText)）· 检测于 \(timeStr)",
+                    "Current v\(updateManager.currentVersion) (\(note.localizedText)) · Checked at \(timeStr)"
+                )
             }
-            return "当前 v\(updateManager.currentVersion) 已是最新版本（最新 v\(latest)）· 检测于 \(timeStr)"
+            return L10n.t(
+                "当前 v\(updateManager.currentVersion) 已是最新版本（最新 v\(latest)）· 检测于 \(timeStr)",
+                "Current v\(updateManager.currentVersion) is up to date (latest v\(latest)) · Checked at \(timeStr)"
+            )
         case .updateAvailable(let release, let checkedAt):
-            let timeStr = checkedAt.formatted(date: .omitted, time: .shortened)
-            return "当前 v\(updateManager.currentVersion) → 最新 v\(release.version) · 检测于 \(timeStr)"
-        case .failed(let message, _):
-            return message
+            let timeStr = checkedAt.formatted(.dateTime.hour().minute().locale(settings.locale))
+            return L10n.t(
+                "当前 v\(updateManager.currentVersion) → 最新 v\(release.version) · 检测于 \(timeStr)",
+                "Current v\(updateManager.currentVersion) → Latest v\(release.version) · Checked at \(timeStr)"
+            )
+        case .failed(let error, _):
+            return error.localizedMessage
         }
     }
 
@@ -545,7 +583,7 @@ struct SettingsView: View {
             HStack(spacing: 6) {
                 ProgressView()
                     .controlSize(.small)
-                Text("检测中...")
+                Text(L10n.t("检测中...", "Checking..."))
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
             }
@@ -562,10 +600,10 @@ struct SettingsView: View {
                 TarsierIconButton(systemImage: "arrow.clockwise", size: 26) {
                     updateManager.checkForUpdates(userInitiated: true)
                 }
-                .help("重新检查更新")
+                .help(L10n.t("重新检查更新", "Check Again"))
 
                 TarsierActionButton(
-                    "前往下载",
+                    L10n.t("前往下载", "Download"),
                     systemImage: "arrow.down.circle",
                     variant: .primary(accent: TarsierPalette.network),
                     size: .compact
@@ -576,7 +614,7 @@ struct SettingsView: View {
 
         default:
             TarsierActionButton(
-                "检查更新",
+                L10n.t("检查更新", "Check for Updates"),
                 systemImage: "arrow.triangle.2.circlepath",
                 variant: .secondary,
                 size: .compact

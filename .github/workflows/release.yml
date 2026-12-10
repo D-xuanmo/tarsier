@@ -128,11 +128,17 @@ jobs:
           SUMS_PATH="${DIST_DIR}/SHA256SUMS.txt"
           NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
 
-          GENERATED_NOTES="$(gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" -f tag_name="${TAG}" --jq '.body' 2>/dev/null || true)"
+          RELEASE_NOTES=""
+          if [[ "$(git cat-file -t "refs/tags/${TAG}" 2>/dev/null || true)" == "tag" ]]; then
+            RELEASE_NOTES="$(git tag -l --format='%(contents)' "${TAG}")"
+          fi
+          if [[ -z "${RELEASE_NOTES}" ]]; then
+            RELEASE_NOTES="$(gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" -f tag_name="${TAG}" --jq '.body' 2>/dev/null || true)"
+          fi
 
           {
-            if [[ -n "${GENERATED_NOTES}" ]]; then
-              echo "${GENERATED_NOTES}"
+            if [[ -n "${RELEASE_NOTES}" ]]; then
+              echo "${RELEASE_NOTES}"
               echo ""
               echo "---"
               echo ""

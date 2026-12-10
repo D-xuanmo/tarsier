@@ -13,14 +13,14 @@ struct FileLocksView: View {
                     Image(systemName: "lock.open.desktopcomputer")
                         .font(.system(size: 28))
                         .foregroundStyle(Color.accentColor)
-                    Text("将任意文件、文件夹或无法推出的外接硬盘拖放到这里")
+                    Text(L10n.t("将任意文件、文件夹或无法推出的外接硬盘拖放到这里", "Drop any file, folder, or un-ejectable external drive here"))
                         .font(.system(size: 14, weight: .semibold))
-                    Text("快速查找正在使用该文件或文件夹的进程，方便安全解除占用")
+                    Text(L10n.t("快速查找正在使用该文件或文件夹的进程，方便安全解除占用", "Quickly find processes holding a file or folder open so you can release them safely"))
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                     HStack(spacing: 10) {
                         TarsierActionButton(
-                            "选择文件 / 文件夹",
+                            L10n.t("选择文件 / 文件夹", "Choose File / Folder"),
                             systemImage: "folder.badge.plus",
                             variant: .primary(accent: TarsierPalette.cpu)
                         ) {
@@ -28,7 +28,7 @@ struct FileLocksView: View {
                         }
 
                         if !monitor.fileLockTargetPath.isEmpty {
-                            TarsierActionButton("重新扫描", systemImage: "arrow.clockwise", variant: .secondary) {
+                            TarsierActionButton(L10n.t("重新扫描", "Rescan"), systemImage: "arrow.clockwise", variant: .secondary) {
                                 monitor.scanFileLocks(for: monitor.fileLockTargetPath)
                             }
                         }
@@ -56,7 +56,7 @@ struct FileLocksView: View {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("扫描目标路径").font(.system(size: 11)).foregroundStyle(.secondary)
+                                Text(L10n.t("扫描目标路径", "Target Path")).font(.system(size: 11)).foregroundStyle(.secondary)
                                 Text(monitor.fileLockTargetPath)
                                     .font(.system(size: 12, weight: .semibold, design: .monospaced))
                                     .textSelection(.enabled)
@@ -64,7 +64,7 @@ struct FileLocksView: View {
                             Spacer()
                             if !monitor.fileLocks.isEmpty {
                                 TarsierActionButton(
-                                    "一键解除全部占用",
+                                    L10n.t("一键解除全部占用", "Release All Locks"),
                                     systemImage: "xmark.octagon",
                                     variant: .destructiveProminent,
                                     size: .compact
@@ -84,11 +84,11 @@ struct FileLocksView: View {
                         if monitor.isScanningFileLocks {
                             HStack(spacing: 8) {
                                 ProgressView().controlSize(.small)
-                                Text("正在扫描占用进程...").font(.system(size: 12)).foregroundStyle(.secondary)
+                                Text(L10n.t("正在扫描占用进程...", "Scanning locking processes...")).font(.system(size: 12)).foregroundStyle(.secondary)
                             }
                             .padding(.vertical, 12)
                         } else if monitor.fileLocks.isEmpty {
-                            Label("未发现占用进程，可安全删除或推出磁盘", systemImage: "checkmark.circle.fill")
+                            Label(L10n.t("未发现占用进程，可安全删除或推出磁盘", "No locking processes found — safe to delete or eject"), systemImage: "checkmark.circle.fill")
                                 .foregroundStyle(.green)
                                 .font(.system(size: 13, weight: .medium))
                                 .padding(.vertical, 12)
@@ -101,14 +101,14 @@ struct FileLocksView: View {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(verbatim: "\(lock.processName) (PID \(lock.pid))")
                                             .font(.system(size: 12, weight: .semibold))
-                                        Text("\(lock.accessMode) · \(lock.path)")
+                                        Text("\(lock.accessMode.localizedTitle) · \(lock.path)")
                                             .font(.system(size: 11, design: .monospaced))
                                             .foregroundStyle(.secondary)
                                             .lineLimit(1)
                                             .truncationMode(.middle)
                                     }
                                     Spacer()
-                                    TarsierActionButton("结束进程", variant: .destructive, size: .compact) {
+                                    TarsierActionButton(L10n.t("结束进程", "Quit"), variant: .destructive, size: .compact) {
                                         monitor.terminateProcess(pid: lock.pid, name: lock.processName, force: false)
                                     }
                                 }

@@ -5,11 +5,28 @@ enum PopoverTab: String, CaseIterable {
     case procs = "Top 进程"
     case ports = "监听端口"
     case locks = "文件查占用"
+
+    @MainActor
+    var localizedTitle: String {
+        switch self {
+        case .procs: return L10n.t("Top 进程", "Processes")
+        case .ports: return L10n.t("监听端口", "Ports")
+        case .locks: return L10n.t("文件查占用", "File Locks")
+        }
+    }
 }
 
 enum PopoverProcSort: String, CaseIterable {
     case cpu = "CPU"
     case mem = "内存"
+
+    @MainActor
+    var localizedTitle: String {
+        switch self {
+        case .cpu: return "CPU"
+        case .mem: return L10n.t("内存", "Mem")
+        }
+    }
 }
 
 struct MenuBarPopoverView: View {
@@ -39,6 +56,7 @@ struct MenuBarPopoverView: View {
             footerBar
         }
         .frame(width: 416, height: 610)
+        .environment(\.locale, settings.locale)
         .onAppear {
             monitor.setPopoverShowingPorts(selectedTab == .ports)
         }
@@ -50,17 +68,26 @@ struct MenuBarPopoverView: View {
             switch newStatus {
             case .upToDate(let latest, _, let note):
                 awaitingManualUpdateCheck = false
-                if let note, !note.isEmpty {
-                    monitor.showToast("已是最新版本 v\(updateManager.currentVersion)（\(note)）")
+                if let note {
+                    monitor.showToast(L10n.t(
+                        "已是最新版本 v\(updateManager.currentVersion)（\(note.localizedText)）",
+                        "Up to date: v\(updateManager.currentVersion) (\(note.localizedText))"
+                    ))
                 } else {
-                    monitor.showToast("已是最新版本 v\(latest)")
+                    monitor.showToast(L10n.t("已是最新版本 v\(latest)", "Up to date: v\(latest)"))
                 }
             case .updateAvailable(let release, _):
                 awaitingManualUpdateCheck = false
-                monitor.showToast("发现新版本 v\(release.version)，再点更新图标前往下载")
-            case .failed(let message, _):
+                monitor.showToast(L10n.t(
+                    "发现新版本 v\(release.version)，再点更新图标前往下载",
+                    "Update v\(release.version) available — click the update icon to download"
+                ))
+            case .failed(let error, _):
                 awaitingManualUpdateCheck = false
-                monitor.showToast("检查更新失败：\(message)")
+                monitor.showToast(L10n.t(
+                    "检查更新失败：\(error.localizedMessage)",
+                    "Update check failed: \(error.localizedMessage)"
+                ))
             case .idle, .checking:
                 break
             }
@@ -75,7 +102,7 @@ struct MenuBarPopoverView: View {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
-                TextField("搜进程、PID 或 :端口", text: $searchText)
+                TextField(L10n.t("搜进程、PID 或 :端口", "Search process, PID, or :port"), text: $searchText)
                     .textFieldStyle(.plain)
                     .font(.system(size: 12))
                     .onChange(of: searchText) { _, newValue in
@@ -108,7 +135,7 @@ struct MenuBarPopoverView: View {
                     )
             }
             .buttonStyle(.plain)
-            .help(isPinned ? "取消置顶" : "置顶浮窗")
+            .help(isPinned ? L10n.t("取消置顶", "Unpin Popover") : L10n.t("置顶浮窗", "Pin Popover"))
 
             Button {
                 onOpenMainWindow(.processes, nil)
@@ -120,14 +147,14 @@ struct MenuBarPopoverView: View {
                     .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
             }
             .buttonStyle(.plain)
-            .help("展开完整主窗口")
+            .help(L10n.t("展开完整主窗口", "Open Main Window"))
 
             Button {
                 if updateManager.hasUpdateAvailable {
                     onOpenMainWindow(.settings, nil)
                 } else if !updateManager.isChecking {
                     awaitingManualUpdateCheck = true
-                    monitor.showToast("正在检查更新...")
+                    monitor.showToast(L10n.t("正在检查更新...", "Checking for updates..."))
                     updateManager.checkForUpdates(userInitiated: true)
                 }
             } label: {
@@ -166,7 +193,7 @@ struct MenuBarPopoverView: View {
                     .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
             }
             .buttonStyle(.plain)
-            .help("偏好设置")
+            .help(L10n.t("偏好设置", "Settings"))
 
             Button {
                 TarsierLinks.openRepository()
@@ -177,7 +204,7 @@ struct MenuBarPopoverView: View {
                     .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
             }
             .buttonStyle(.plain)
-            .help("打开 GitHub 仓库")
+            .help(L10n.t("打开 GitHub 仓库", "Open GitHub Repository"))
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
@@ -215,7 +242,7 @@ struct MenuBarPopoverView: View {
             // 2. Memory
             miniCard(tab: .memory) {
                 HStack {
-                    Label("内存", systemImage: "memorychip")
+                    Label(L10n.t("内存", "Memory"), systemImage: "memorychip")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -226,7 +253,7 @@ struct MenuBarPopoverView: View {
                     .frame(height: 8)
                     .padding(.vertical, 10)
                 HStack {
-                    Text("压力\(monitor.memory.pressure.rawValue)")
+                    Text(L10n.t("压力\(monitor.memory.pressure.localizedTitle)", monitor.memory.pressure.localizedTitle))
                         .foregroundStyle(pressureColor)
                     Spacer()
                     Text("Swap \(ByteFormat.memoryCompact(monitor.memory.swapUsedBytes))")
@@ -238,7 +265,7 @@ struct MenuBarPopoverView: View {
             // 3. Network
             miniCard(tab: .network) {
                 HStack {
-                    Label("网络", systemImage: "wifi")
+                    Label(L10n.t("网络", "Network"), systemImage: "wifi")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -254,7 +281,7 @@ struct MenuBarPopoverView: View {
                     maxValue: 0
                 )
                 .frame(height: 28)
-                Text("↑ \(ByteFormat.speed(monitor.network.upBytesPerSec)) · \(monitor.network.primaryInterface)")
+                Text("↑ \(ByteFormat.speed(monitor.network.upBytesPerSec)) · \(monitor.network.localizedPrimaryInterface)")
                     .font(.system(size: 11).monospacedDigit())
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -263,7 +290,7 @@ struct MenuBarPopoverView: View {
             // 4. Disk
             miniCard(tab: .disk) {
                 HStack {
-                    Label("磁盘", systemImage: "internaldrive")
+                    Label(L10n.t("磁盘", "Disk"), systemImage: "internaldrive")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -278,7 +305,10 @@ struct MenuBarPopoverView: View {
                     maxValue: 0
                 )
                 .frame(height: 28)
-                Text("可用 \(ByteFormat.memoryCompact(monitor.disk.availableSpaceBytes)) · \(monitor.disk.volumeName)")
+                Text(L10n.t(
+                    "可用 \(ByteFormat.memoryCompact(monitor.disk.availableSpaceBytes)) · \(monitor.disk.volumeName)",
+                    "\(ByteFormat.memoryCompact(monitor.disk.availableSpaceBytes)) free · \(monitor.disk.volumeName)"
+                ))
                     .font(.system(size: 11).monospacedDigit())
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -311,11 +341,11 @@ struct MenuBarPopoverView: View {
             // 6. Battery
             miniCard(tab: .battery) {
                 HStack {
-                    Label("电池", systemImage: monitor.battery.isCharging ? "battery.100percent.bolt" : "battery.75percent")
+                    Label(L10n.t("电池", "Battery"), systemImage: monitor.battery.isCharging ? "battery.100percent.bolt" : "battery.75percent")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Text(monitor.battery.isPresent ? "\(monitor.battery.percentage)%" : "交流电")
+                    Text(monitor.battery.isPresent ? "\(monitor.battery.percentage)%" : L10n.t("交流电", "AC Power"))
                         .font(.system(size: 13, weight: .bold).monospacedDigit())
                         .foregroundStyle(.green)
                 }
@@ -392,7 +422,7 @@ struct MenuBarPopoverView: View {
                 TarsierSegmentedControl(
                     options: PopoverTab.allCases,
                     selection: $selectedTab,
-                    title: \.rawValue,
+                    title: \.localizedTitle,
                     size: .compact,
                     surface: .popover
                 )
@@ -403,7 +433,7 @@ struct MenuBarPopoverView: View {
                     TarsierSegmentedControl(
                         options: PopoverProcSort.allCases,
                         selection: $procSort,
-                        title: \.rawValue,
+                        title: \.localizedTitle,
                         size: .compact,
                         surface: .popover
                     )
@@ -443,7 +473,7 @@ struct MenuBarPopoverView: View {
 
         return Group {
             if top.isEmpty {
-                Text("未找到匹配进程")
+                Text(L10n.t("未找到匹配进程", "No matching processes"))
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 28)
@@ -460,7 +490,7 @@ struct MenuBarPopoverView: View {
                             Text(proc.name)
                                 .font(.system(size: 12, weight: .medium))
                                 .lineLimit(1)
-                            Text(verbatim: "PID \(proc.pid) · \(proc.architecture.rawValue)")
+                            Text(verbatim: "PID \(proc.pid) · \(proc.architecture.localizedTitle)")
                                 .font(.system(size: 10).monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
@@ -470,7 +500,7 @@ struct MenuBarPopoverView: View {
                         Button {
                             monitor.terminateProcess(pid: proc.pid, name: proc.name, force: false)
                         } label: {
-                            Text("结束")
+                            Text(L10n.t("结束", "Quit"))
                                 .font(.system(size: 11))
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 3)
@@ -506,7 +536,7 @@ struct MenuBarPopoverView: View {
         }
         return Group {
             if listening.isEmpty {
-                Text("当前没有匹配的监听端口")
+                Text(L10n.t("当前没有匹配的监听端口", "No matching listening ports"))
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 28)
@@ -532,7 +562,7 @@ struct MenuBarPopoverView: View {
                         Button {
                             monitor.terminateProcess(pid: conn.pid, name: conn.processName, force: false)
                         } label: {
-                            Text("释放")
+                            Text(L10n.t("释放", "Free"))
                                 .font(.system(size: 11))
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 3)
@@ -555,10 +585,10 @@ struct MenuBarPopoverView: View {
                 Image(systemName: "arrow.down.doc")
                     .font(.system(size: 18))
                     .foregroundStyle(Color.accentColor)
-                Text("把文件、文件夹或外接硬盘拖到这里")
+                Text(L10n.t("把文件、文件夹或外接硬盘拖到这里", "Drop a file, folder, or external drive here"))
                     .font(.system(size: 12, weight: .medium))
                 TarsierActionButton(
-                    "选择文件 / 目录扫描",
+                    L10n.t("选择文件 / 目录扫描", "Choose File / Folder"),
                     systemImage: "folder",
                     variant: .primary(accent: TarsierPalette.cpu),
                     size: .compact
@@ -591,7 +621,7 @@ struct MenuBarPopoverView: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Spacer()
-                    Text("\(monitor.fileLocks.count) 个占用")
+                    Text(L10n.t("\(monitor.fileLocks.count) 个占用", "\(monitor.fileLocks.count) \(monitor.fileLocks.count == 1 ? "lock" : "locks")"))
                         .font(.system(size: 11).monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
@@ -600,7 +630,7 @@ struct MenuBarPopoverView: View {
                 if monitor.isScanningFileLocks {
                     ProgressView().controlSize(.small).padding(10)
                 } else if monitor.fileLocks.isEmpty {
-                    Text("✓ 当前没有进程占用该路径")
+                    Text(L10n.t("✓ 当前没有进程占用该路径", "✓ No processes are using this path"))
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(.green)
                         .padding(.vertical, 8)
@@ -610,12 +640,12 @@ struct MenuBarPopoverView: View {
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(verbatim: "\(lock.processName) (PID \(lock.pid))")
                                     .font(.system(size: 12, weight: .medium))
-                                Text("\(lock.accessMode) · \((lock.path as NSString).lastPathComponent)")
+                                Text("\(lock.accessMode.localizedTitle) · \((lock.path as NSString).lastPathComponent)")
                                     .font(.system(size: 10))
                                     .foregroundStyle(.secondary)
                             }
                             Spacer()
-                            TarsierActionButton("结束", variant: .destructive, size: .compact) {
+                            TarsierActionButton(L10n.t("结束", "Quit"), variant: .destructive, size: .compact) {
                                 monitor.terminateProcess(pid: lock.pid, name: lock.processName, force: false)
                             }
                         }
@@ -638,12 +668,15 @@ struct MenuBarPopoverView: View {
                     .foregroundStyle(Color.accentColor)
                     .lineLimit(1)
             } else {
-                Text(verbatim: "\(monitor.runningAppCount) 个应用 · \(monitor.processes.count) 个进程")
+                Text(verbatim: L10n.t(
+                    "\(monitor.runningAppCount) 个应用 · \(monitor.processes.count) 个进程",
+                    "\(monitor.runningAppCount) apps · \(monitor.processes.count) processes"
+                ))
                     .font(.system(size: 11).monospacedDigit())
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            Button("查看历史回放 →") {
+            Button(L10n.t("查看历史回放 →", "History →")) {
                 onOpenMainWindow(.history, nil)
             }
             .buttonStyle(.plain)
@@ -658,24 +691,39 @@ struct MenuBarPopoverView: View {
 
     private var updateButtonTooltip: String {
         if updateManager.isChecking {
-            return "正在检查更新..."
+            return L10n.t("正在检查更新...", "Checking for updates...")
         }
         if let release = updateManager.availableRelease {
-            return "发现新版本 v\(release.version)，点击查看更新"
+            return L10n.t("发现新版本 v\(release.version)，点击查看更新", "Update v\(release.version) available — click to view")
         }
-        return "检查更新"
+        return L10n.t("检查更新", "Check for Updates")
     }
 
     private var cpuSubtitle: String {
         let tempPart = monitor.cpu.temperatureC.map { String(format: " · %.0f°C", $0) } ?? ""
         if monitor.cpu.efficiencyCoreCount > 0 {
-            return String(format: "P核 %.0f%% · E核 %.0f%%%@", monitor.cpu.pCoreAverage, monitor.cpu.eCoreAverage, tempPart)
+            return L10n.format(
+                "P核 %.0f%% · E核 %.0f%%%@",
+                "P %.0f%% · E %.0f%%%@",
+                monitor.cpu.pCoreAverage,
+                monitor.cpu.eCoreAverage,
+                tempPart
+            )
         }
-        return String(format: "用户 %.0f%% · 系统 %.0f%%%@", monitor.cpu.userUsage, monitor.cpu.systemUsage, tempPart)
+        return L10n.format(
+            "用户 %.0f%% · 系统 %.0f%%%@",
+            "User %.0f%% · Sys %.0f%%%@",
+            monitor.cpu.userUsage,
+            monitor.cpu.systemUsage,
+            tempPart
+        )
     }
 
     private var gpuSubtitle: String {
-        let mem = "显存 \(ByteFormat.memoryCompact(monitor.gpu.inUseMemoryBytes))"
+        let mem = L10n.t(
+            "显存 \(ByteFormat.memoryCompact(monitor.gpu.inUseMemoryBytes))",
+            "VRAM \(ByteFormat.memoryCompact(monitor.gpu.inUseMemoryBytes))"
+        )
         if let temp = monitor.gpu.temperatureC {
             return "\(mem) · \(String(format: "%.0f°C", temp))"
         }
@@ -691,9 +739,14 @@ struct MenuBarPopoverView: View {
     }
 
     private var batterySubtitle: String {
-        guard monitor.battery.isPresent else { return "台式 Mac · 持续供电" }
+        guard monitor.battery.isPresent else {
+            return L10n.t("台式 Mac · 持续供电", "Desktop Mac · AC Power")
+        }
         let pwr = String(format: "%.1fW", monitor.battery.powerWatts)
-        return "\(pwr) · 健康 \(monitor.battery.healthPercentage)% · \(monitor.battery.cycleCount)次"
+        return L10n.t(
+            "\(pwr) · 健康 \(monitor.battery.healthPercentage)% · \(monitor.battery.cycleCount)次",
+            "\(pwr) · Health \(monitor.battery.healthPercentage)% · \(monitor.battery.cycleCount) cyc"
+        )
     }
 
     private func chooseFileToScan() {

@@ -9,6 +9,15 @@ enum AppAppearanceMode: String, CaseIterable, Identifiable {
     case dark = "深色"
 
     var id: String { rawValue }
+
+    @MainActor
+    var localizedTitle: String {
+        switch self {
+        case .system: return L10n.t("跟随系统", "System")
+        case .light: return L10n.t("浅色", "Light")
+        case .dark: return L10n.t("深色", "Dark")
+        }
+    }
 }
 
 @MainActor
@@ -30,6 +39,20 @@ final class AppSettings {
             defaults.set(appearanceMode.rawValue, forKey: "appearance_mode")
             applyAppearance()
         }
+    }
+
+    var language: AppLanguage {
+        didSet {
+            defaults.set(language.rawValue, forKey: "app_language")
+        }
+    }
+
+    var resolvedLanguage: ResolvedLanguage {
+        language.resolved
+    }
+
+    var locale: Locale {
+        resolvedLanguage.locale
     }
 
     var refreshInterval: Double { didSet { defaults.set(refreshInterval, forKey: "refresh_interval") } }
@@ -59,6 +82,12 @@ final class AppSettings {
             self.appearanceMode = mode
         } else {
             self.appearanceMode = .system
+        }
+        if let rawLang = defaults.string(forKey: "app_language"),
+           let lang = AppLanguage(rawValue: rawLang) {
+            self.language = lang
+        } else {
+            self.language = .system
         }
         self.refreshInterval = defaults.object(forKey: "refresh_interval") as? Double ?? 1.0
         self.historyRetentionDays = defaults.object(forKey: "history_days") as? Int ?? 7

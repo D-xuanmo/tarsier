@@ -1,5 +1,47 @@
 import Foundation
 
+enum PlistPreviewResult: Sendable {
+    case content(String)
+    case unreadable(String)
+    case unparseable
+
+    @MainActor
+    var localizedText: String {
+        switch self {
+        case .content(let str): return str
+        case .unreadable(let path): return L10n.t("无法读取文件：\(path)", "Unable to read file: \(path)")
+        case .unparseable: return L10n.t("无法解析配置内容", "Unable to parse plist contents")
+        }
+    }
+}
+
+enum StartupActionResult: Sendable {
+    case requiresAdmin
+    case started(String)
+    case stopped(String)
+    case commandFailed(String)
+    case launchError(String)
+
+    @MainActor
+    var localizedMessage: String {
+        switch self {
+        case .requiresAdmin:
+            return L10n.t(
+                "修改系统级服务需要管理员权限，当前暂不支持直接操作",
+                "Modifying system-level services requires administrator privileges and is not supported directly"
+            )
+        case .started(let name):
+            return L10n.t("已启动 \(name)", "Started \(name)")
+        case .stopped(let name):
+            return L10n.t("已停止 \(name)", "Stopped \(name)")
+        case .commandFailed(let err):
+            return L10n.t("操作失败：\(err)", "Operation failed: \(err)")
+        case .launchError(let err):
+            return err
+        }
+    }
+}
+
 final class StartupManager {
 
     func scanStartupItems() -> [StartupItem] {
@@ -38,12 +80,6 @@ final class StartupManager {
                 let keepAlive = plist["KeepAlive"] != nil
                 let startInterval = plist["StartInterval"] as? Int
 
-                var triggers: [String] = []
-                if runAtLoad { triggers.append("登录时启动") }
-                if keepAlive { triggers.append("常驻后台") }
-                if let sec = startInterval { triggers.append("每 \(sec) 秒") }
-                if triggers.isEmpty { triggers.append("按需触发") }
-
                 let runningPid = runningMap[label]
                 let display = label.components(separatedBy: ".").last ?? label
 
@@ -56,7 +92,9 @@ final class StartupManager {
                     isEnabled: !disabledFlag,
                     isRunning: runningPid != nil,
                     pid: runningPid,
-                    triggerDescription: triggers.joined(separator: " · ")
+                    runAtLoad: runAtLoad,
+                    keepAlive: keepAlive,
+                    startInterval: startInterval
                 ))
             }
         }
@@ -67,26 +105,26 @@ final class StartupManager {
         }
     }
 
-    func readPlistPreview(path: String) -> String {
+    func readPlistPreview(path: String) -> PlistPreviewResult {
         guard let data = FileManager.default.contents(atPath: path) else {
-            return "无法读取文件：\(path)"
+            return .unreadable(path)
         }
         if let str = String(data: data, encoding: .utf8), str.contains("<plist") {
-            return str
+            return .content(str)
         }
         // 二进制 plist 转 XML 展示
         if let obj = try? PropertyListSerialization.propertyList(from: data, format: nil),
            let xmlData = try? PropertyListSerialization.data(fromPropertyList: obj, format: .xml, options: 0),
            let xmlStr = String(data: xmlData, encoding: .utf8) {
-            return xmlStr
+            return .content(xmlStr)
         }
-        return "无法解析配置内容"
+        return .unparseable
     }
 
     /// 对用户级 LaunchAgent 执行启停（系统级 LaunchDaemons 提示需要管理员授权）
-    func setUserAgentEnabled(item: StartupItem, enabled: Bool) -> (ok: Bool, message: String) {
+    func setUserAgentEnabled(item: StartupItem, enabled: Bool) -> StartupActionResult {
         guard item.scope == .userAgent else {
-            return (false, "修改系统级服务需要管理员权限，当前暂不支持直接操作")
+            return .requiresAdmin
         }
         let uid = getuid()
         let proc = Process()
@@ -100,13 +138,13 @@ final class StartupManager {
             try proc.run()
             proc.waitUntilExit()
             if proc.terminationStatus == 0 {
-                return (true, enabled ? "已启动 \(item.displayName)" : "已停止 \(item.displayName)")
+                return enabled ? .started(item.displayName) : .stopped(item.displayName)
             } else {
                 let err = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-                return (false, "操作失败：\(err.trimmingCharacters(in: .whitespacesAndNewlines))")
+                return .commandFailed(err.trimmingCharacters(in: .whitespacesAndNewlines))
             }
         } catch {
-            return (false, error.localizedDescription)
+            return .launchError(error.localizedDescription)
         }
     }
 

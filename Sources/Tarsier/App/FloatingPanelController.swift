@@ -88,7 +88,7 @@ final class FloatingPanelController: NSObject, NSPopoverDelegate {
                 } else if self.popover.isShown {
                     self.installMonitors()
                 }
-                SystemMonitor.shared.showToast(self.isPinned ? "浮窗已置顶 (Pin)" : "已取消置顶")
+                SystemMonitor.shared.showToast(self.isPinned ? L10n.t("浮窗已置顶 (Pin)", "Popover pinned") : L10n.t("已取消置顶", "Popover unpinned"))
             },
             onOpenMainWindow: { [weak self] tab, perfTab in
                 guard let self else { return }

@@ -60,12 +60,12 @@ final class MenuBarController: NSObject {
 
     private func showContextMenu(from button: NSStatusBarButton) {
         let menu = NSMenu()
-        menu.addItem(withTitle: "打开 / 收起浮窗", action: #selector(menuTogglePopover), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "展开完整主窗口", action: #selector(menuOpenMain), keyEquivalent: "").target = self
+        menu.addItem(withTitle: L10n.t("打开 / 收起浮窗", "Toggle Popover"), action: #selector(menuTogglePopover), keyEquivalent: "").target = self
+        menu.addItem(withTitle: L10n.t("展开完整主窗口", "Open Main Window"), action: #selector(menuOpenMain), keyEquivalent: "").target = self
         menu.addItem(.separator())
-        menu.addItem(withTitle: "立即刷新数据", action: #selector(menuRefresh), keyEquivalent: "r").target = self
+        menu.addItem(withTitle: L10n.t("立即刷新数据", "Refresh Now"), action: #selector(menuRefresh), keyEquivalent: "r").target = self
         menu.addItem(.separator())
-        menu.addItem(withTitle: "退出 Tarsier", action: #selector(menuQuit), keyEquivalent: "q").target = self
+        menu.addItem(withTitle: L10n.t("退出 Tarsier", "Quit Tarsier"), action: #selector(menuQuit), keyEquivalent: "q").target = self
         statusItem.menu = menu
         button.performClick(nil)
         statusItem.menu = nil

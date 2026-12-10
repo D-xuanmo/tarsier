@@ -5,6 +5,15 @@ enum ProcessViewMode: String, CaseIterable {
     case app = "应用视图"
     case tree = "进程树"
     case flat = "平铺列表"
+
+    @MainActor
+    var localizedTitle: String {
+        switch self {
+        case .app: return L10n.t("应用视图", "Apps")
+        case .tree: return L10n.t("进程树", "Tree")
+        case .flat: return L10n.t("平铺列表", "List")
+        }
+    }
 }
 
 enum ProcessSortColumn: String, CaseIterable {
@@ -16,15 +25,29 @@ enum ProcessSortColumn: String, CaseIterable {
     case diskWrite = "磁盘写入"
     case threads = "线程"
     case handles = "句柄"
+
+    @MainActor
+    var localizedTitle: String {
+        switch self {
+        case .name: return L10n.t("名称", "Name")
+        case .pid: return "PID"
+        case .cpu: return "CPU"
+        case .memory: return L10n.t("内存", "Memory")
+        case .diskRead: return L10n.t("磁盘读取", "Disk R")
+        case .diskWrite: return L10n.t("磁盘写入", "Disk W")
+        case .threads: return L10n.t("线程", "Threads")
+        case .handles: return L10n.t("句柄", "Handles")
+        }
+    }
 }
 
 private enum ProcessTableCol {
     static let pid: CGFloat = 50
     static let cpu: CGFloat = 66
     static let memory: CGFloat = 76
-    static let diskRead: CGFloat = 70
-    static let diskWrite: CGFloat = 70
-    static let threads: CGFloat = 52
+    static let diskRead: CGFloat = 66
+    static let diskWrite: CGFloat = 66
+    static let threads: CGFloat = 60
     static let handles: CGFloat = 62
 }
 
@@ -129,12 +152,12 @@ struct ProcessesView: View {
             // 2. 内存
             overviewMetricCard(
                 tab: .memory,
-                title: "内存",
+                title: L10n.t("内存", "Memory"),
                 icon: "memorychip",
                 accent: TarsierPalette.memory,
                 valueText: String(format: "%.0f%%", monitor.memory.usedPercentage),
                 footerLeft: "\(ByteFormat.memoryCompact(monitor.memory.usedBytes))/\(ByteFormat.memoryCompact(monitor.memory.totalBytes))",
-                footerRight: "压力\(monitor.memory.pressure.rawValue)",
+                footerRight: L10n.t("压力\(monitor.memory.pressure.localizedTitle)", monitor.memory.pressure.localizedTitle),
                 footerRightColor: memoryPressureColor
             ) {
                 SmoothWaveChart(
@@ -147,12 +170,16 @@ struct ProcessesView: View {
             // 3. 磁盘
             overviewMetricCard(
                 tab: .disk,
-                title: "磁盘",
+                title: L10n.t("磁盘", "Disk"),
                 icon: "internaldrive",
                 accent: TarsierPalette.disk,
                 valueText: ByteFormat.speedCompact(monitor.disk.readBytesPerSec + monitor.disk.writeBytesPerSec),
-                footerLeft: "读 \(ByteFormat.speedCompact(monitor.disk.readBytesPerSec)) · 写 \(ByteFormat.speedCompact(monitor.disk.writeBytesPerSec))",
-                footerRight: monitor.disk.smartTemperatureC.map { String(format: "%.0f°C", $0) } ?? "余\(ByteFormat.memoryCompact(monitor.disk.availableSpaceBytes))",
+                footerLeft: L10n.t(
+                    "读 \(ByteFormat.speedCompact(monitor.disk.readBytesPerSec)) · 写 \(ByteFormat.speedCompact(monitor.disk.writeBytesPerSec))",
+                    "R \(ByteFormat.speedCompact(monitor.disk.readBytesPerSec)) · W \(ByteFormat.speedCompact(monitor.disk.writeBytesPerSec))"
+                ),
+                footerRight: monitor.disk.smartTemperatureC.map { String(format: "%.0f°C", $0) }
+                    ?? L10n.t("余\(ByteFormat.memoryCompact(monitor.disk.availableSpaceBytes))", "\(ByteFormat.memoryCompact(monitor.disk.availableSpaceBytes)) free"),
                 footerRightColor: monitor.disk.smartTemperatureC != nil ? temperatureColor(monitor.disk.smartTemperatureC) : .secondary
             ) {
                 SmoothWaveChart(
@@ -167,7 +194,7 @@ struct ProcessesView: View {
             // 4. 网络
             overviewMetricCard(
                 tab: .network,
-                title: "网络",
+                title: L10n.t("网络", "Network"),
                 icon: "wifi",
                 accent: TarsierPalette.network,
                 valueText: "↓\(ByteFormat.speedCompact(monitor.network.downBytesPerSec))",
@@ -191,8 +218,9 @@ struct ProcessesView: View {
                 icon: "display",
                 accent: TarsierPalette.gpu,
                 valueText: String(format: "%.0f%%", monitor.gpu.utilizationPercent),
-                footerLeft: "显存 \(ByteFormat.memoryCompact(monitor.gpu.inUseMemoryBytes))",
-                footerRight: monitor.gpu.temperatureC.map { String(format: "%.1f°C", $0) } ?? String(format: "渲染 %.0f%%", monitor.gpu.rendererPercent),
+                footerLeft: L10n.t("显存 \(ByteFormat.memoryCompact(monitor.gpu.inUseMemoryBytes))", "VRAM \(ByteFormat.memoryCompact(monitor.gpu.inUseMemoryBytes))"),
+                footerRight: monitor.gpu.temperatureC.map { String(format: "%.1f°C", $0) }
+                    ?? L10n.format("渲染 %.0f%%", "Rend %.0f%%", monitor.gpu.rendererPercent),
                 footerRightColor: monitor.gpu.temperatureC != nil ? temperatureColor(monitor.gpu.temperatureC) : .secondary
             ) {
                 SmoothWaveChart(
@@ -272,14 +300,14 @@ struct ProcessesView: View {
         .onHover { hovering in
             hoveredMetricTab = hovering ? tab : (hoveredMetricTab == tab ? nil : hoveredMetricTab)
         }
-        .help("点击查看 \(title) 详细性能监控")
+        .help(L10n.t("点击查看 \(title) 详细性能监控", "View detailed \(title) performance metrics"))
     }
 
     private var cpuFooterLeft: String {
         if monitor.cpu.efficiencyCoreCount > 0 {
             return String(format: "P %.0f%% · E %.0f%%", monitor.cpu.pCoreAverage, monitor.cpu.eCoreAverage)
         }
-        return String(format: "用户 %.0f%% · 内核 %.0f%%", monitor.cpu.userUsage, monitor.cpu.systemUsage)
+        return L10n.format("用户 %.0f%% · 内核 %.0f%%", "User %.0f%% · Sys %.0f%%", monitor.cpu.userUsage, monitor.cpu.systemUsage)
     }
 
     private var shortNetworkInterface: String {
@@ -311,18 +339,18 @@ struct ProcessesView: View {
             TarsierSegmentedControl(
                 options: ProcessViewMode.allCases,
                 selection: $viewMode,
-                title: \.rawValue
+                title: \.localizedTitle
             )
 
             TarsierSegmentedControl(
                 options: ProcessArchitecture.allCases,
                 selection: $archFilter,
-                title: \.rawValue
+                title: \.localizedTitle
             )
 
             Text(verbatim: viewMode == .app && searchText.isEmpty && archFilter == .all && !onlyHighLoad
-                 ? "\(monitor.runningAppCount) 个应用 · \(filteredProcesses.count) 个进程"
-                 : "\(filteredProcesses.count) 个进程")
+                 ? L10n.t("\(monitor.runningAppCount) 个应用 · \(filteredProcesses.count) 个进程", "\(monitor.runningAppCount) apps · \(filteredProcesses.count) procs")
+                 : L10n.t("\(filteredProcesses.count) 个进程", "\(filteredProcesses.count) procs"))
                 .font(.system(size: 11.5, weight: .medium).monospacedDigit())
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
@@ -334,7 +362,9 @@ struct ProcessesView: View {
                     HStack(spacing: 3.5) {
                         Image(systemName: onlyHighLoad ? "exclamationmark.triangle.fill" : "exclamationmark.triangle")
                             .font(.system(size: 9.5, weight: .semibold))
-                        Text(verbatim: onlyHighLoad ? "仅看高负载 (\(warningProcessCount))" : "\(warningProcessCount)")
+                        Text(verbatim: onlyHighLoad
+                             ? L10n.t("仅看高负载 (\(warningProcessCount))", "High Load (\(warningProcessCount))")
+                             : "\(warningProcessCount)")
                             .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
                         if onlyHighLoad {
                             Image(systemName: "xmark")
@@ -354,7 +384,12 @@ struct ProcessesView: View {
                     )
                 }
                 .buttonStyle(.plain)
-                .help(onlyHighLoad ? "点击恢复显示全部进程" : "发现 \(warningProcessCount) 个高负载进程（CPU ≥ 80% 或内存 ≥ 20%），点击仅看高负载")
+                .help(onlyHighLoad
+                      ? L10n.t("点击恢复显示全部进程", "Click to show all processes")
+                      : L10n.t(
+                        "发现 \(warningProcessCount) 个高负载进程（CPU ≥ 80% 或内存 ≥ 20%），点击仅看高负载",
+                        "\(warningProcessCount) high-load \(warningProcessCount == 1 ? "process" : "processes") (CPU ≥ 80% or Mem ≥ 20%). Click to filter."
+                      ))
             }
 
             Spacer()
@@ -363,7 +398,7 @@ struct ProcessesView: View {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
-                TextField("过滤进程 / PID / 用户", text: $searchText)
+                TextField(L10n.t("过滤进程 / PID / 用户", "Filter process / PID / user"), text: $searchText)
                     .textFieldStyle(.plain)
                     .font(.system(size: 12))
                     .frame(width: 175)
@@ -447,7 +482,7 @@ struct ProcessesView: View {
             toggleSort(column)
         } label: {
             HStack(spacing: 3) {
-                Text(column.rawValue)
+                Text(column.localizedTitle)
                     .font(.system(size: 11, weight: isSorted ? .semibold : .medium))
                     .foregroundStyle(isSorted ? .primary : .secondary)
                     .lineLimit(1)
@@ -819,29 +854,31 @@ struct ProcessesView: View {
 
                     // 精致操作块（按安全 -> 温和控制 -> 危险终止分层，红色操作置底）
                     LazyVGrid(columns: [GridItem(.flexible(), spacing: 7), GridItem(.flexible(), spacing: 7)], spacing: 7) {
-                        inspectorActionButton(title: "Finder 定位", icon: "folder", destructive: false) {
+                        inspectorActionButton(title: L10n.t("Finder 定位", "In Finder"), icon: "folder", destructive: false) {
                             let target = proc.bundlePath ?? proc.executablePath
                             NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: target)])
                         }
-                        inspectorActionButton(title: "复制路径", icon: "doc.on.doc", destructive: false) {
+                        inspectorActionButton(title: L10n.t("复制路径", "Copy Path"), icon: "doc.on.doc", destructive: false) {
                             NSPasteboard.general.clearContents()
                             NSPasteboard.general.setString(proc.executablePath, forType: .string)
-                            monitor.showToast("已复制可执行文件路径")
+                            monitor.showToast(L10n.t("已复制可执行文件路径", "Copied executable path"))
                         }
                         inspectorActionButton(
-                            title: proc.isEfficiencyMode ? "恢复默认核" : "后台能效核",
+                            title: proc.isEfficiencyMode
+                                ? L10n.t("恢复默认核", "Default Cores")
+                                : L10n.t("后台能效核", "E-Core Mode"),
                             icon: "leaf",
                             destructive: false
                         ) {
                             monitor.toggleEfficiencyMode(for: proc)
                         }
-                        inspectorActionButton(title: "优雅退出", icon: "power", destructive: false) {
+                        inspectorActionButton(title: L10n.t("优雅退出", "Quit"), icon: "power", destructive: false) {
                             monitor.terminateProcess(pid: proc.pid, name: proc.name, force: false)
                         }
-                        inspectorActionButton(title: "强制结束", icon: "xmark.octagon", destructive: true) {
+                        inspectorActionButton(title: L10n.t("强制结束", "Force Quit"), icon: "xmark.octagon", destructive: true) {
                             monitor.terminateProcess(pid: proc.pid, name: proc.name, force: true)
                         }
-                        inspectorActionButton(title: "结束进程树", icon: "trash", destructive: true) {
+                        inspectorActionButton(title: L10n.t("结束进程树", "Kill Tree"), icon: "trash", destructive: true) {
                             monitor.terminateProcessTree(pid: proc.pid, name: proc.name, force: false)
                         }
                     }
@@ -851,20 +888,20 @@ struct ProcessesView: View {
                     // 实时指标 2x2
                     LazyVGrid(columns: [GridItem(.flexible(), spacing: 7), GridItem(.flexible(), spacing: 7)], spacing: 7) {
                         metricBox(title: "CPU", value: proc.isSystemRestricted ? "—" : String(format: "%.1f%%", proc.cpuPercent), tint: TarsierPalette.cpu)
-                        metricBox(title: "物理内存", value: proc.isSystemRestricted ? "—" : ByteFormat.memoryCompact(proc.memoryBytes), tint: TarsierPalette.memory)
-                        metricBox(title: "线程", value: proc.isSystemRestricted ? "—" : formatCount(Int(proc.threadCount)), tint: .primary)
-                        metricBox(title: "句柄", value: proc.isSystemRestricted ? "—" : formatCount(Int(proc.handleCount)), tint: .primary)
+                        metricBox(title: L10n.t("物理内存", "Memory"), value: proc.isSystemRestricted ? "—" : ByteFormat.memoryCompact(proc.memoryBytes), tint: TarsierPalette.memory)
+                        metricBox(title: L10n.t("线程", "Threads"), value: proc.isSystemRestricted ? "—" : formatCount(Int(proc.threadCount)), tint: .primary)
+                        metricBox(title: L10n.t("句柄", "Handles"), value: proc.isSystemRestricted ? "—" : formatCount(Int(proc.handleCount)), tint: .primary)
                     }
 
                     if proc.isSystemRestricted {
-                        Text("受系统保护的进程，当前权限仅可查看基本信息")
+                        Text(L10n.t("受系统保护的进程，当前权限仅可查看基本信息", "System-protected process; only basic info is accessible with current privileges"))
                             .font(.system(size: 10.5))
                             .foregroundStyle(.secondary)
                     }
 
                     // 调度属性标签
                     HStack(spacing: 6) {
-                        inspectorChip("架构 \(proc.architecture.rawValue)", accent: proc.architecture == .rosetta ? .orange : .secondary)
+                        inspectorChip(L10n.t("架构 \(proc.architecture.localizedTitle)", "Arch \(proc.architecture.localizedTitle)"), accent: proc.architecture == .rosetta ? .orange : .secondary)
                         inspectorChip("Nice \(proc.niceValue)", accent: .secondary)
                         if proc.isEfficiencyMode {
                             inspectorChip("E-Core", accent: TarsierPalette.battery)
@@ -872,7 +909,7 @@ struct ProcessesView: View {
                     }
 
                     VStack(alignment: .leading, spacing: 5) {
-                        Text("可执行文件路径")
+                        Text(L10n.t("可执行文件路径", "Executable Path"))
                             .font(.system(size: 10.5, weight: .semibold))
                             .foregroundStyle(.secondary)
                         Text(proc.executablePath)
@@ -886,7 +923,7 @@ struct ProcessesView: View {
 
                     if !cachedCommandLine.isEmpty {
                         VStack(alignment: .leading, spacing: 5) {
-                            Text("启动命令行")
+                            Text(L10n.t("启动命令行", "Command Line"))
                                 .font(.system(size: 10.5, weight: .semibold))
                                 .foregroundStyle(.secondary)
                             Text(cachedCommandLine)
@@ -901,11 +938,11 @@ struct ProcessesView: View {
 
                     let procPorts = monitor.selectedProcessConnections
                     VStack(alignment: .leading, spacing: 5) {
-                        Text("关联端口与连接 (\(procPorts.count))")
+                        Text(L10n.t("关联端口与连接 (\(procPorts.count))", "Ports & Connections (\(procPorts.count))"))
                             .font(.system(size: 10.5, weight: .semibold))
                             .foregroundStyle(.secondary)
                         if procPorts.isEmpty {
-                            Text("暂无网络连接")
+                            Text(L10n.t("暂无网络连接", "No active network connections"))
                                 .font(.system(size: 11))
                                 .foregroundStyle(.tertiary)
                         } else {
@@ -932,7 +969,7 @@ struct ProcessesView: View {
                     Image(systemName: "sidebar.right")
                         .font(.system(size: 22))
                         .foregroundStyle(.tertiary)
-                    Text("选择一个进程查看详情")
+                    Text(L10n.t("选择一个进程查看详情", "Select a process to view details"))
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                 }

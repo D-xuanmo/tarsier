@@ -25,9 +25,9 @@ struct RulesView: View {
                                 .foregroundStyle(TarsierPalette.gpu)
                         }
                         VStack(alignment: .leading, spacing: 1.5) {
-                            Text("新增进程自动化规则")
+                            Text(L10n.t("新增进程自动化规则", "New Process Automation Rule"))
                                 .font(.system(size: 14, weight: .semibold))
-                            Text("当匹配的进程启动时，自动将其限制在能效核运行或调整优先级")
+                            Text(L10n.t("当匹配的进程启动时，自动将其限制在能效核运行或调整优先级", "Automatically move matching processes to Efficiency cores or adjust priority on launch"))
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
                         }
@@ -39,7 +39,7 @@ struct RulesView: View {
                             Image(systemName: "text.magnifyingglass")
                                 .font(.system(size: 11.5))
                                 .foregroundStyle(.secondary)
-                            TextField("进程名或路径关键字（如 swift-frontend / backupd）", text: $newPattern)
+                            TextField(L10n.t("进程名或路径关键字（如 swift-frontend / backupd）", "Process name or path keyword (e.g. swift-frontend / backupd)"), text: $newPattern)
                                 .textFieldStyle(.plain)
                                 .font(.system(size: 12))
                                 .onSubmit { addRule() }
@@ -66,7 +66,7 @@ struct RulesView: View {
                         )
 
                         TarsierActionButton(
-                            "添加规则",
+                            L10n.t("添加规则", "Add Rule"),
                             systemImage: "plus",
                             variant: .primary(accent: TarsierPalette.cpu)
                         ) {
@@ -76,7 +76,7 @@ struct RulesView: View {
                     }
 
                     HStack(spacing: 10) {
-                        Text("执行动作")
+                        Text(L10n.t("执行动作", "Action"))
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(.secondary)
                         TarsierSegmentedControl(
@@ -93,10 +93,10 @@ struct RulesView: View {
 
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
-                        Text("规则列表 (\(settings.automationRules.count))")
+                        Text(L10n.t("规则列表 (\(settings.automationRules.count))", "Rules (\(settings.automationRules.count))"))
                             .font(.system(size: 13, weight: .semibold))
                         Spacer()
-                        Text("开启后自动生效 · 每个进程实例仅应用一次")
+                        Text(L10n.t("开启后自动生效 · 每个进程实例仅应用一次", "Active when enabled · Applied once per process instance"))
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     }
@@ -106,10 +106,13 @@ struct RulesView: View {
                             Image(systemName: "slider.horizontal.3")
                                 .font(.system(size: 22))
                                 .foregroundStyle(.tertiary)
-                            Text("暂无自动化规则")
+                            Text(L10n.t("暂无自动化规则", "No Automation Rules"))
                                 .font(.system(size: 12.5, weight: .medium))
                                 .foregroundStyle(.secondary)
-                            Text("可在上方输入编译、备份或索引进程关键字，自动限制其后台资源占用")
+                            Text(L10n.t(
+                                "可在上方输入编译、备份或索引进程关键字，自动限制其后台资源占用",
+                                "Add keywords for compiler, backup, or indexing processes above to automatically limit background usage"
+                            ))
                                 .font(.system(size: 11))
                                 .foregroundStyle(.tertiary)
                         }
@@ -137,7 +140,13 @@ struct RulesView: View {
                                             .padding(.vertical, 2)
                                             .background(accent.opacity(0.11), in: Capsule())
                                     }
-                                    Text("已自动触发 \(rule.hitCount) 次" + (rule.lastHitDate.map { " · 最近：\($0.formatted(date: .omitted, time: .shortened))" } ?? ""))
+                                    Text(
+                                        L10n.t("已自动触发 \(rule.hitCount) 次", "Triggered \(rule.hitCount) \(rule.hitCount == 1 ? "time" : "times")")
+                                        + (rule.lastHitDate.map { date in
+                                            let formatted = date.formatted(.dateTime.hour().minute().locale(settings.locale))
+                                            return L10n.t(" · 最近：\(formatted)", " · Last: \(formatted)")
+                                        } ?? "")
+                                    )
                                         .font(.system(size: 11).monospacedDigit())
                                         .foregroundStyle(.secondary)
                                 }
@@ -147,9 +156,9 @@ struct RulesView: View {
                                 TarsierIconButton(systemImage: "trash", destructive: true) {
                                     let removed = rule.matchPattern
                                     settings.automationRules.removeAll { $0.id == rule.id }
-                                    monitor.showToast("已删除规则：\(removed)")
+                                    monitor.showToast(L10n.t("已删除规则：\(removed)", "Deleted rule: \(removed)"))
                                 }
-                                .help("删除此规则")
+                                .help(L10n.t("删除此规则", "Delete Rule"))
                             }
                             .padding(.horizontal, 14)
                             .padding(.vertical, 11)
@@ -170,7 +179,7 @@ struct RulesView: View {
             at: 0
         )
         newPattern = ""
-        monitor.showToast("已添加规则：\(clean)")
+        monitor.showToast(L10n.t("已添加规则：\(clean)", "Added rule: \(clean)"))
     }
 
     private func actionTint(_ action: RuleActionType) -> Color {

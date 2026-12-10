@@ -3,6 +3,14 @@ import SwiftUI
 private enum CPUChartDisplayMode: String, CaseIterable {
     case combined = "综合视图"
     case logicalCores = "逻辑处理器"
+
+    @MainActor
+    var localizedTitle: String {
+        switch self {
+        case .combined: return L10n.t("综合视图", "Overall")
+        case .logicalCores: return L10n.t("逻辑处理器", "Logical Cores")
+        }
+    }
 }
 
 struct PerformanceView: View {
@@ -12,7 +20,7 @@ struct PerformanceView: View {
 
     private var timeWindowLabel: String {
         let secs = Int(round(Double(monitor.ringCapacity) * max(0.5, AppSettings.shared.refreshInterval)))
-        return "\(secs) 秒"
+        return L10n.t("\(secs) 秒", "\(secs)s")
     }
 
     var body: some View {
@@ -66,7 +74,7 @@ struct PerformanceView: View {
 
                 VStack(alignment: .leading, spacing: 2.5) {
                     HStack(spacing: 5) {
-                        Text(tab.rawValue)
+                        Text(tab.localizedTitle)
                             .font(.system(size: 12.5, weight: .semibold))
                             .foregroundStyle(.primary)
                         Spacer(minLength: 4)
@@ -197,9 +205,9 @@ struct PerformanceView: View {
                     }
                     HStack(spacing: 8) {
                         if hasHybrid {
-                            infoChip("\(pCount) 性能核 (P) + \(eCount) 能效核 (E)", accent: TarsierPalette.cpu)
+                            infoChip(L10n.t("\(pCount) 性能核 (P) + \(eCount) 能效核 (E)", "\(pCount) Performance + \(eCount) Efficiency"), accent: TarsierPalette.cpu)
                         } else {
-                            infoChip("\(max(1, cpu.coreUsages.count)) 逻辑核心", accent: TarsierPalette.cpu)
+                            infoChip(L10n.t("\(max(1, cpu.coreUsages.count)) 逻辑核心", "\(max(1, cpu.coreUsages.count)) Logical Cores"), accent: TarsierPalette.cpu)
                         }
                         if let temp = cpu.temperatureC {
                             infoChip(String(format: "%.1f°C", temp), accent: tempTint(temp))
@@ -214,7 +222,7 @@ struct PerformanceView: View {
                 TarsierSegmentedControl(
                     options: CPUChartDisplayMode.allCases,
                     selection: $cpuChartMode,
-                    title: \.rawValue,
+                    title: \.localizedTitle,
                     size: .compact
                 )
 
@@ -228,15 +236,15 @@ struct PerformanceView: View {
                 // 主总体利用率折线图（带网格、刻度、虚线内核态、末端点）
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
-                        Text("总利用率")
+                        Text(L10n.t("总利用率", "Total Utilization"))
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(.secondary)
                         Spacer()
                         HStack(spacing: 14) {
-                            legendItem(color: TarsierPalette.cpu, label: String(format: "总计 %.1f%%", cpu.totalUsage))
-                            legendItem(color: TarsierPalette.cpuSystem, label: String(format: "系统内核 %.1f%%", cpu.systemUsage), dashed: true)
-                            legendItem(color: .secondary, label: String(format: "用户态 %.1f%%", cpu.userUsage))
-                            legendItem(color: .secondary.opacity(0.45), label: String(format: "空闲 %.1f%%", cpu.idleUsage))
+                            legendItem(color: TarsierPalette.cpu, label: L10n.format("总计 %.1f%%", "Total %.1f%%", cpu.totalUsage))
+                            legendItem(color: TarsierPalette.cpuSystem, label: L10n.format("系统内核 %.1f%%", "System %.1f%%", cpu.systemUsage), dashed: true)
+                            legendItem(color: .secondary, label: L10n.format("用户态 %.1f%%", "User %.1f%%", cpu.userUsage))
+                            legendItem(color: .secondary.opacity(0.45), label: L10n.format("空闲 %.1f%%", "Idle %.1f%%", cpu.idleUsage))
                         }
                         .font(.system(size: 11).monospacedDigit())
                     }
@@ -266,13 +274,13 @@ struct PerformanceView: View {
                 if hasHybrid {
                     HStack(spacing: 12) {
                         clusterCurveCard(
-                            title: "性能核集群 P-Core (\(pCount) 核)",
+                            title: L10n.t("性能核集群 P-Core (\(pCount) 核)", "Performance Cluster (\(pCount) P-Cores)"),
                             valueText: String(format: "%.1f%%", cpu.pCoreAverage),
                             history: monitor.pCoreHistory,
                             color: TarsierPalette.cpu
                         )
                         clusterCurveCard(
-                            title: "能效核集群 E-Core (\(eCount) 核)",
+                            title: L10n.t("能效核集群 E-Core (\(eCount) 核)", "Efficiency Cluster (\(eCount) E-Cores)"),
                             valueText: String(format: "%.1f%%", cpu.eCoreAverage),
                             history: monitor.eCoreHistory,
                             color: TarsierPalette.battery
@@ -294,18 +302,18 @@ struct PerformanceView: View {
             // 下方左右分栏：左侧实时指标 KPI + 右侧硬件规格键值表
             HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("实时运行指标")
+                    Text(L10n.t("实时运行指标", "Live Metrics"))
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(.secondary)
                     LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
-                        statTile("利用率", String(format: "%.1f%%", cpu.totalUsage), TarsierPalette.cpu)
-                        statTile("CPU 温度", cpu.temperatureC.map { String(format: "%.1f°C", $0) } ?? "--", tempTint(cpu.temperatureC))
-                        statTile("进程数", monitor.processes.isEmpty ? "--" : formatCount(monitor.processes.count), .primary)
-                        statTile("线程总数", totalThreads > 0 ? formatCount(totalThreads) : "--", .primary)
-                        statTile("句柄总数", totalHandles > 0 ? formatCount(totalHandles) : "--", .primary)
-                        statTile("正常运行时间", formatUptime(cpu.uptimeSeconds), .primary)
-                        statTile("负载均值 (1/5/15m)", String(format: "%.2f / %.2f / %.2f", cpu.loadAverage.0, cpu.loadAverage.1, cpu.loadAverage.2), .secondary)
-                        statTile("用户态 / 内核态", String(format: "%.1f%% / %.1f%%", cpu.userUsage, cpu.systemUsage), TarsierPalette.cpuSystem)
+                        statTile(L10n.t("利用率", "Utilization"), String(format: "%.1f%%", cpu.totalUsage), TarsierPalette.cpu)
+                        statTile(L10n.t("CPU 温度", "CPU Temp"), cpu.temperatureC.map { String(format: "%.1f°C", $0) } ?? "--", tempTint(cpu.temperatureC))
+                        statTile(L10n.t("进程数", "Processes"), monitor.processes.isEmpty ? "--" : formatCount(monitor.processes.count), .primary)
+                        statTile(L10n.t("线程总数", "Threads"), totalThreads > 0 ? formatCount(totalThreads) : "--", .primary)
+                        statTile(L10n.t("句柄总数", "Handles"), totalHandles > 0 ? formatCount(totalHandles) : "--", .primary)
+                        statTile(L10n.t("正常运行时间", "Uptime"), formatUptime(cpu.uptimeSeconds), .primary)
+                        statTile(L10n.t("负载均值 (1/5/15m)", "Load Avg (1/5/15m)"), String(format: "%.2f / %.2f / %.2f", cpu.loadAverage.0, cpu.loadAverage.1, cpu.loadAverage.2), .secondary)
+                        statTile(L10n.t("用户态 / 内核态", "User / System"), String(format: "%.1f%% / %.1f%%", cpu.userUsage, cpu.systemUsage), TarsierPalette.cpuSystem)
                     }
                 }
                 .padding(14)
@@ -313,31 +321,42 @@ struct PerformanceView: View {
                 .tarsierGlassCard(cornerRadius: 12)
 
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("处理器硬件规格")
+                    Text(L10n.t("处理器硬件规格", "Processor Specs"))
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(.secondary)
-                    specRow("型号", cpu.brandName)
-                    specRow("指令架构", cpu.architecture)
-                    specRow("核心拓扑", hasHybrid ? "\(pCount)P + \(eCount)E（共 \(pCount + eCount) 核）" : "\(max(1, cpu.coreUsages.count)) 核")
+                    specRow(L10n.t("型号", "Model"), cpu.brandName)
+                    specRow(L10n.t("指令架构", "Architecture"), cpu.architecture)
+                    specRow(
+                        L10n.t("核心拓扑", "Core Topology"),
+                        hasHybrid
+                            ? L10n.t("\(pCount)P + \(eCount)E（共 \(pCount + eCount) 核）", "\(pCount)P + \(eCount)E (\(pCount + eCount) Cores)")
+                            : L10n.t("\(max(1, cpu.coreUsages.count)) 核", "\(max(1, cpu.coreUsages.count)) Cores")
+                    )
                     if cpu.pCoreL1ICacheBytes > 0 || cpu.pCoreL1DCacheBytes > 0 {
                         specRow(
-                            hasHybrid ? "P-Core L1 缓存" : "L1 缓存",
-                            "指令 \(formatCache(cpu.pCoreL1ICacheBytes)) / 数据 \(formatCache(cpu.pCoreL1DCacheBytes))"
+                            hasHybrid ? L10n.t("P-Core L1 缓存", "P-Core L1 Cache") : L10n.t("L1 缓存", "L1 Cache"),
+                            L10n.t(
+                                "指令 \(formatCache(cpu.pCoreL1ICacheBytes)) / 数据 \(formatCache(cpu.pCoreL1DCacheBytes))",
+                                "I \(formatCache(cpu.pCoreL1ICacheBytes)) / D \(formatCache(cpu.pCoreL1DCacheBytes))"
+                            )
                         )
                     }
                     if cpu.pCoreL2CacheBytes > 0 {
-                        specRow(hasHybrid ? "P-Core L2 缓存" : "L2 缓存", formatCache(cpu.pCoreL2CacheBytes))
+                        specRow(hasHybrid ? L10n.t("P-Core L2 缓存", "P-Core L2 Cache") : L10n.t("L2 缓存", "L2 Cache"), formatCache(cpu.pCoreL2CacheBytes))
                     }
                     if hasHybrid && (cpu.eCoreL1ICacheBytes > 0 || cpu.eCoreL1DCacheBytes > 0) {
                         specRow(
-                            "E-Core L1 缓存",
-                            "指令 \(formatCache(cpu.eCoreL1ICacheBytes)) / 数据 \(formatCache(cpu.eCoreL1DCacheBytes))"
+                            L10n.t("E-Core L1 缓存", "E-Core L1 Cache"),
+                            L10n.t(
+                                "指令 \(formatCache(cpu.eCoreL1ICacheBytes)) / 数据 \(formatCache(cpu.eCoreL1DCacheBytes))",
+                                "I \(formatCache(cpu.eCoreL1ICacheBytes)) / D \(formatCache(cpu.eCoreL1DCacheBytes))"
+                            )
                         )
                     }
                     if hasHybrid && cpu.eCoreL2CacheBytes > 0 {
-                        specRow("E-Core L2 缓存", formatCache(cpu.eCoreL2CacheBytes))
+                        specRow(L10n.t("E-Core L2 缓存", "E-Core L2 Cache"), formatCache(cpu.eCoreL2CacheBytes))
                     }
-                    specRow("内核页大小", formatCache(monitor.memory.pageSizeBytes))
+                    specRow(L10n.t("内核页大小", "Kernel Page Size"), formatCache(monitor.memory.pageSizeBytes))
                 }
                 .padding(14)
                 .frame(width: 310, alignment: .leading)
@@ -381,14 +400,16 @@ struct PerformanceView: View {
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text(largeMode ? "所有逻辑处理器实时折线 (\(total) 核)" : "各核心实时折线")
+                Text(largeMode
+                     ? L10n.t("所有逻辑处理器实时折线 (\(total) 核)", "All Logical Processors (\(total) Cores)")
+                     : L10n.t("各核心实时折线", "Per-Core Activity"))
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
                 if hasHybrid {
                     HStack(spacing: 12) {
-                        legendItem(color: TarsierPalette.cpu, label: "性能核 P-Core")
-                        legendItem(color: TarsierPalette.battery, label: "能效核 E-Core")
+                        legendItem(color: TarsierPalette.cpu, label: L10n.t("性能核 P-Core", "P-Core"))
+                        legendItem(color: TarsierPalette.battery, label: L10n.t("能效核 E-Core", "E-Core"))
                     }
                     .font(.system(size: 10.5))
                 }
@@ -401,7 +422,7 @@ struct PerformanceView: View {
                         let idx = eCount + offset
                         coreLineChartTile(
                             label: "P\(offset + 1)",
-                            badge: "性能核",
+                            badge: L10n.t("性能核", "Perf"),
                             usage: idx < monitor.cpu.coreUsages.count ? monitor.cpu.coreUsages[idx] : 0,
                             history: idx < monitor.coreHistories.count ? monitor.coreHistories[idx] : [],
                             color: TarsierPalette.cpu,
@@ -413,7 +434,7 @@ struct PerformanceView: View {
                         let idx = offset
                         coreLineChartTile(
                             label: "E\(offset + 1)",
-                            badge: "能效核",
+                            badge: L10n.t("能效核", "Eff"),
                             usage: idx < monitor.cpu.coreUsages.count ? monitor.cpu.coreUsages[idx] : 0,
                             history: idx < monitor.coreHistories.count ? monitor.coreHistories[idx] : [],
                             color: TarsierPalette.battery,
@@ -494,14 +515,14 @@ struct PerformanceView: View {
             HStack(alignment: .center) {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 8) {
-                        Text("内存")
+                        Text(L10n.t("内存", "Memory"))
                             .font(.system(size: 20, weight: .bold))
-                        Text("统一内存 \(ByteFormat.memory(mem.totalBytes))")
+                        Text(L10n.t("统一内存 \(ByteFormat.memory(mem.totalBytes))", "Unified Memory \(ByteFormat.memory(mem.totalBytes))"))
                             .font(.system(size: 13.5, weight: .medium))
                             .foregroundStyle(.secondary)
                     }
                     HStack(spacing: 8) {
-                        infoChip("内存压力 \(mem.pressure.rawValue)", accent: pressureTint(mem.pressure))
+                        infoChip(L10n.t("内存压力 \(mem.pressure.localizedTitle)", "Pressure: \(mem.pressure.localizedTitle)"), accent: pressureTint(mem.pressure))
                         infoChip("Swap \(ByteFormat.memory(mem.swapUsedBytes)) / \(ByteFormat.memory(mem.swapTotalBytes))", accent: mem.swapUsedBytes > 0 ? .orange : .secondary)
                     }
                 }
@@ -514,11 +535,14 @@ struct PerformanceView: View {
             // 内存使用趋势折线图 + 内存构成条
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    Text("内存使用率趋势")
+                    Text(L10n.t("内存使用率趋势", "Memory Usage Trend"))
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Text("已用 \(ByteFormat.memory(mem.usedBytes)) · 可用 \(ByteFormat.memory(mem.availableBytes))")
+                    Text(L10n.t(
+                        "已用 \(ByteFormat.memory(mem.usedBytes)) · 可用 \(ByteFormat.memory(mem.availableBytes))",
+                        "Used \(ByteFormat.memory(mem.usedBytes)) · Available \(ByteFormat.memory(mem.availableBytes))"
+                    ))
                         .font(.system(size: 11).monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
@@ -540,7 +564,7 @@ struct PerformanceView: View {
 
                 // 多段内存构成条（零 GeometryReader）
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("物理内存构成")
+                    Text(L10n.t("物理内存构成", "Physical Memory Composition"))
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(.secondary)
 
@@ -555,10 +579,10 @@ struct PerformanceView: View {
 
                     HStack(spacing: 14) {
                         legendItem(color: TarsierPalette.cpu, label: "App \(ByteFormat.memory(mem.appBytes))")
-                        legendItem(color: TarsierPalette.memory, label: "联动 \(ByteFormat.memory(mem.wiredBytes))")
-                        legendItem(color: TarsierPalette.disk, label: "压缩 \(ByteFormat.memory(mem.compressedBytes))")
-                        legendItem(color: TarsierPalette.battery, label: "缓存 \(ByteFormat.memory(mem.cachedBytes))")
-                        legendItem(color: .secondary.opacity(0.45), label: "空闲 \(ByteFormat.memory(mem.freeBytes))")
+                        legendItem(color: TarsierPalette.memory, label: L10n.t("联动 \(ByteFormat.memory(mem.wiredBytes))", "Wired \(ByteFormat.memory(mem.wiredBytes))"))
+                        legendItem(color: TarsierPalette.disk, label: L10n.t("压缩 \(ByteFormat.memory(mem.compressedBytes))", "Compressed \(ByteFormat.memory(mem.compressedBytes))"))
+                        legendItem(color: TarsierPalette.battery, label: L10n.t("缓存 \(ByteFormat.memory(mem.cachedBytes))", "Cached \(ByteFormat.memory(mem.cachedBytes))"))
+                        legendItem(color: .secondary.opacity(0.45), label: L10n.t("空闲 \(ByteFormat.memory(mem.freeBytes))", "Free \(ByteFormat.memory(mem.freeBytes))"))
                         Spacer()
                     }
                     .font(.system(size: 10.5).monospacedDigit())
@@ -570,18 +594,18 @@ struct PerformanceView: View {
             // 下方左右分栏：详细统计 + 虚拟内存/Swap 规格
             HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("内存明细")
+                    Text(L10n.t("内存明细", "Memory Breakdown"))
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(.secondary)
                     LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
-                        statTile("使用中", ByteFormat.memory(mem.usedBytes), TarsierPalette.memory)
-                        statTile("可用内存", ByteFormat.memory(mem.availableBytes), TarsierPalette.battery)
-                        statTile("App 内存", ByteFormat.memory(mem.appBytes), TarsierPalette.cpu)
-                        statTile("联动内存", ByteFormat.memory(mem.wiredBytes), TarsierPalette.memory)
-                        statTile("已压缩", ByteFormat.memory(mem.compressedBytes), TarsierPalette.disk)
-                        statTile("文件缓存", ByteFormat.memory(mem.cachedBytes), TarsierPalette.battery)
-                        statTile("可清除", ByteFormat.memory(mem.purgeableBytes), .secondary)
-                        statTile("Swap 已用", ByteFormat.memory(mem.swapUsedBytes), mem.swapUsedBytes > 0 ? .orange : .secondary)
+                        statTile(L10n.t("使用中", "Used"), ByteFormat.memory(mem.usedBytes), TarsierPalette.memory)
+                        statTile(L10n.t("可用内存", "Available"), ByteFormat.memory(mem.availableBytes), TarsierPalette.battery)
+                        statTile(L10n.t("App 内存", "App Memory"), ByteFormat.memory(mem.appBytes), TarsierPalette.cpu)
+                        statTile(L10n.t("联动内存", "Wired"), ByteFormat.memory(mem.wiredBytes), TarsierPalette.memory)
+                        statTile(L10n.t("已压缩", "Compressed"), ByteFormat.memory(mem.compressedBytes), TarsierPalette.disk)
+                        statTile(L10n.t("文件缓存", "Cached Files"), ByteFormat.memory(mem.cachedBytes), TarsierPalette.battery)
+                        statTile(L10n.t("可清除", "Purgeable"), ByteFormat.memory(mem.purgeableBytes), .secondary)
+                        statTile(L10n.t("Swap 已用", "Swap Used"), ByteFormat.memory(mem.swapUsedBytes), mem.swapUsedBytes > 0 ? .orange : .secondary)
                     }
                 }
                 .padding(14)
@@ -589,17 +613,17 @@ struct PerformanceView: View {
                 .tarsierGlassCard(cornerRadius: 12)
 
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("虚拟内存与分页统计")
+                    Text(L10n.t("虚拟内存与分页统计", "Virtual Memory & Paging"))
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(.secondary)
-                    specRow("总物理内存", ByteFormat.memory(mem.totalBytes))
-                    specRow("内核页大小", formatCache(mem.pageSizeBytes))
-                    specRow("活跃内存", ByteFormat.memory(mem.activeBytes))
-                    specRow("非活跃内存", ByteFormat.memory(mem.inactiveBytes))
-                    specRow("Swap 总容量", ByteFormat.memory(mem.swapTotalBytes))
-                    specRow("页面换入", formatCount(Int(min(mem.pageIns, UInt64(Int.max)))))
-                    specRow("页面换出", formatCount(Int(min(mem.pageOuts, UInt64(Int.max)))))
-                    specRow("累计压缩 / 解压", "\(formatCompactInt(mem.compressions)) / \(formatCompactInt(mem.decompressions))")
+                    specRow(L10n.t("总物理内存", "Total Physical"), ByteFormat.memory(mem.totalBytes))
+                    specRow(L10n.t("内核页大小", "Kernel Page Size"), formatCache(mem.pageSizeBytes))
+                    specRow(L10n.t("活跃内存", "Active"), ByteFormat.memory(mem.activeBytes))
+                    specRow(L10n.t("非活跃内存", "Inactive"), ByteFormat.memory(mem.inactiveBytes))
+                    specRow(L10n.t("Swap 总容量", "Swap Capacity"), ByteFormat.memory(mem.swapTotalBytes))
+                    specRow(L10n.t("页面换入", "Page Ins"), formatCount(Int(min(mem.pageIns, UInt64(Int.max)))))
+                    specRow(L10n.t("页面换出", "Page Outs"), formatCount(Int(min(mem.pageOuts, UInt64(Int.max)))))
+                    specRow(L10n.t("累计压缩 / 解压", "Compress / Decompress"), "\(formatCompactInt(mem.compressions)) / \(formatCompactInt(mem.decompressions))")
                 }
                 .padding(14)
                 .frame(width: 310, alignment: .leading)
@@ -608,7 +632,7 @@ struct PerformanceView: View {
 
             if !topMemProcs.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("内存占用 Top 5 进程")
+                    Text(L10n.t("内存占用 Top 5 进程", "Top 5 Processes by Memory"))
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(.secondary)
                     ForEach(topMemProcs) { proc in
@@ -653,24 +677,27 @@ struct PerformanceView: View {
             HStack(alignment: .center) {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 8) {
-                        Text("磁盘")
+                        Text(L10n.t("磁盘", "Disk"))
                             .font(.system(size: 20, weight: .bold))
-                        Text("\(disk.volumeName) · \(disk.smartStatus)")
+                        Text("\(disk.volumeName) · \(disk.localizedSmartStatus)")
                             .font(.system(size: 13.5, weight: .medium))
                             .foregroundStyle(.secondary)
                     }
                     HStack(spacing: 8) {
-                        infoChip(String(format: "已用 %.1f%%", disk.spaceUsedPercentage), accent: disk.spaceUsedPercentage > 85 ? .orange : TarsierPalette.disk)
+                        infoChip(L10n.format("已用 %.1f%%", "Used %.1f%%", disk.spaceUsedPercentage), accent: disk.spaceUsedPercentage > 85 ? .orange : TarsierPalette.disk)
                         if let temp = disk.smartTemperatureC {
                             infoChip(String(format: "SSD %.0f°C", temp), accent: tempTint(temp))
                         }
                         if let pct = disk.smartPercentageUsed {
-                            infoChip("SMART 磨损 \(pct)%", accent: pct > 80 ? .red : TarsierPalette.battery)
+                            infoChip(L10n.t("SMART 磨损 \(pct)%", "SMART Wear \(pct)%"), accent: pct > 80 ? .red : TarsierPalette.battery)
                         }
                     }
                 }
                 Spacer()
-                Text("读 \(ByteFormat.speedCompact(disk.readBytesPerSec)) · 写 \(ByteFormat.speedCompact(disk.writeBytesPerSec))")
+                Text(L10n.t(
+                    "读 \(ByteFormat.speedCompact(disk.readBytesPerSec)) · 写 \(ByteFormat.speedCompact(disk.writeBytesPerSec))",
+                    "R \(ByteFormat.speedCompact(disk.readBytesPerSec)) · W \(ByteFormat.speedCompact(disk.writeBytesPerSec))"
+                ))
                     .font(.system(size: 18, weight: .bold).monospacedDigit())
                     .foregroundStyle(TarsierPalette.disk)
             }
@@ -678,13 +705,13 @@ struct PerformanceView: View {
             // 磁盘吞吐量折线图
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Text("磁盘传输速率 (MB/s)")
+                    Text(L10n.t("磁盘传输速率 (MB/s)", "Disk Transfer Rate (MB/s)"))
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.secondary)
                     Spacer()
                     HStack(spacing: 14) {
-                        legendItem(color: TarsierPalette.disk, label: "读取 \(ByteFormat.speed(disk.readBytesPerSec))")
-                        legendItem(color: TarsierPalette.memory, label: "写入 \(ByteFormat.speed(disk.writeBytesPerSec))", dashed: true)
+                        legendItem(color: TarsierPalette.disk, label: L10n.t("读取 \(ByteFormat.speed(disk.readBytesPerSec))", "Read \(ByteFormat.speed(disk.readBytesPerSec))"))
+                        legendItem(color: TarsierPalette.memory, label: L10n.t("写入 \(ByteFormat.speed(disk.writeBytesPerSec))", "Write \(ByteFormat.speed(disk.writeBytesPerSec))"), dashed: true)
                     }
                     .font(.system(size: 11).monospacedDigit())
                 }
@@ -714,11 +741,11 @@ struct PerformanceView: View {
             HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
-                        Text("I/O 吞吐操作 (IOPS)")
+                        Text(L10n.t("I/O 吞吐操作 (IOPS)", "I/O Operations (IOPS)"))
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(.secondary)
                         Spacer()
-                        Text(String(format: "%.0f ops/s · 延迟 %.2f ms", totalIOPS, disk.avgLatencyMs))
+                        Text(L10n.format("%.0f ops/s · 延迟 %.2f ms", "%.0f ops/s · Latency %.2f ms", totalIOPS, disk.avgLatencyMs))
                             .font(.system(size: 11).monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
@@ -743,7 +770,7 @@ struct PerformanceView: View {
 
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
-                        Text("卷空间使用")
+                        Text(L10n.t("卷空间使用", "Volume Capacity"))
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(.secondary)
                         Spacer()
@@ -757,10 +784,10 @@ struct PerformanceView: View {
                     ])
                     .frame(height: 12)
 
-                    specRow("卷名称", disk.volumeName)
-                    specRow("已用空间", ByteFormat.memory(disk.usedSpaceBytes))
-                    specRow("可用空间", ByteFormat.memory(disk.availableSpaceBytes))
-                    specRow("总容量", ByteFormat.memory(disk.totalSpaceBytes))
+                    specRow(L10n.t("卷名称", "Volume"), disk.volumeName)
+                    specRow(L10n.t("已用空间", "Used"), ByteFormat.memory(disk.usedSpaceBytes))
+                    specRow(L10n.t("可用空间", "Available"), ByteFormat.memory(disk.availableSpaceBytes))
+                    specRow(L10n.t("总容量", "Total"), ByteFormat.memory(disk.totalSpaceBytes))
                 }
                 .padding(14)
                 .frame(width: 310, alignment: .leading)
@@ -770,16 +797,16 @@ struct PerformanceView: View {
             // 下方左右分栏：实时统计 + SMART 健康规格
             HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("实时 I/O 指标")
+                    Text(L10n.t("实时 I/O 指标", "Live I/O Metrics"))
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(.secondary)
                     LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
-                        statTile("读取速率", ByteFormat.speed(disk.readBytesPerSec), TarsierPalette.disk)
-                        statTile("写入速率", ByteFormat.speed(disk.writeBytesPerSec), TarsierPalette.memory)
-                        statTile("读取 / 写入 IOPS", String(format: "%.0f / %.0f", disk.readIOPS, disk.writeIOPS), TarsierPalette.cpu)
-                        statTile("平均响应延迟", String(format: "%.2f ms", disk.avgLatencyMs), disk.avgLatencyMs > 10 ? .orange : TarsierPalette.battery)
-                        statTile("本次开机累计读", ByteFormat.memory(disk.totalReadBytes), .primary)
-                        statTile("本次开机累计写", ByteFormat.memory(disk.totalWriteBytes), .primary)
+                        statTile(L10n.t("读取速率", "Read Speed"), ByteFormat.speed(disk.readBytesPerSec), TarsierPalette.disk)
+                        statTile(L10n.t("写入速率", "Write Speed"), ByteFormat.speed(disk.writeBytesPerSec), TarsierPalette.memory)
+                        statTile(L10n.t("读取 / 写入 IOPS", "Read / Write IOPS"), String(format: "%.0f / %.0f", disk.readIOPS, disk.writeIOPS), TarsierPalette.cpu)
+                        statTile(L10n.t("平均响应延迟", "Avg Latency"), String(format: "%.2f ms", disk.avgLatencyMs), disk.avgLatencyMs > 10 ? .orange : TarsierPalette.battery)
+                        statTile(L10n.t("本次开机累计读", "Total Read (Boot)"), ByteFormat.memory(disk.totalReadBytes), .primary)
+                        statTile(L10n.t("本次开机累计写", "Total Write (Boot)"), ByteFormat.memory(disk.totalWriteBytes), .primary)
                     }
                 }
                 .padding(14)
@@ -787,15 +814,15 @@ struct PerformanceView: View {
                 .tarsierGlassCard(cornerRadius: 12)
 
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("驱动器与 SMART 信息")
+                    Text(L10n.t("驱动器与 SMART 信息", "Drive & SMART Info"))
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(.secondary)
-                    specRow("控制器 / 型号", disk.smartStatus)
-                    specRow("文件系统", "APFS (NVMe)")
-                    specRow("SSD 温度", disk.smartTemperatureC.map { String(format: "%.0f°C", $0) } ?? "--")
-                    specRow("SMART 寿命已用", disk.smartPercentageUsed.map { "\($0)%" } ?? "良好")
-                    specRow("累计通电时长", disk.smartPowerOnHours.map { "\($0) 小时" } ?? "--")
-                    specRow("开机读 / 写操作数", "\(formatCompactInt(disk.totalReadOps)) / \(formatCompactInt(disk.totalWriteOps))")
+                    specRow(L10n.t("控制器 / 型号", "Controller / Model"), disk.localizedSmartStatus)
+                    specRow(L10n.t("文件系统", "File System"), "APFS (NVMe)")
+                    specRow(L10n.t("SSD 温度", "SSD Temp"), disk.smartTemperatureC.map { String(format: "%.0f°C", $0) } ?? "--")
+                    specRow(L10n.t("SMART 寿命已用", "SMART Wear"), disk.smartPercentageUsed.map { "\($0)%" } ?? L10n.t("良好", "Healthy"))
+                    specRow(L10n.t("累计通电时长", "Power-On Hours"), disk.smartPowerOnHours.map { L10n.t("\($0) 小时", "\($0) hrs") } ?? "--")
+                    specRow(L10n.t("开机读 / 写操作数", "Read / Write Ops"), "\(formatCompactInt(disk.totalReadOps)) / \(formatCompactInt(disk.totalWriteOps))")
                 }
                 .padding(14)
                 .frame(width: 310, alignment: .leading)
@@ -813,9 +840,9 @@ struct PerformanceView: View {
             HStack(alignment: .center) {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 8) {
-                        Text("网络")
+                        Text(L10n.t("网络", "Network"))
                             .font(.system(size: 20, weight: .bold))
-                        Text(net.primaryInterface)
+                        Text(net.localizedPrimaryInterface)
                             .font(.system(size: 13.5, weight: .medium))
                             .foregroundStyle(.secondary)
                     }
@@ -835,13 +862,13 @@ struct PerformanceView: View {
             // 下载 / 上传双折线图
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Text("实时吞吐量 (MB/s)")
+                    Text(L10n.t("实时吞吐量 (MB/s)", "Live Throughput (MB/s)"))
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.secondary)
                     Spacer()
                     HStack(spacing: 14) {
-                        legendItem(color: TarsierPalette.network, label: "接收 ↓ \(ByteFormat.speed(net.downBytesPerSec))")
-                        legendItem(color: TarsierPalette.cpu, label: "发送 ↑ \(ByteFormat.speed(net.upBytesPerSec))", dashed: true)
+                        legendItem(color: TarsierPalette.network, label: L10n.t("接收 ↓ \(ByteFormat.speed(net.downBytesPerSec))", "Recv ↓ \(ByteFormat.speed(net.downBytesPerSec))"))
+                        legendItem(color: TarsierPalette.cpu, label: L10n.t("发送 ↑ \(ByteFormat.speed(net.upBytesPerSec))", "Send ↑ \(ByteFormat.speed(net.upBytesPerSec))"), dashed: true)
                     }
                     .font(.system(size: 11).monospacedDigit())
                 }
@@ -873,26 +900,26 @@ struct PerformanceView: View {
                 GridItem(.flexible(), spacing: 8),
                 GridItem(.flexible(), spacing: 8)
             ], spacing: 8) {
-                statTile("实时下载", ByteFormat.speed(net.downBytesPerSec), TarsierPalette.network)
-                statTile("实时上传", ByteFormat.speed(net.upBytesPerSec), TarsierPalette.cpu)
-                statTile("收 / 发包速率", String(format: "%.0f / %.0f pkt/s", net.packetsInPerSec, net.packetsOutPerSec), .primary)
-                statTile("本次开机累计下载", ByteFormat.memory(net.totalDownBytes), .primary)
-                statTile("本次开机累计上传", ByteFormat.memory(net.totalUpBytes), .primary)
-                statTile("活跃网络接口", "\(net.interfaces.count) 个", .secondary)
+                statTile(L10n.t("实时下载", "Download"), ByteFormat.speed(net.downBytesPerSec), TarsierPalette.network)
+                statTile(L10n.t("实时上传", "Upload"), ByteFormat.speed(net.upBytesPerSec), TarsierPalette.cpu)
+                statTile(L10n.t("收 / 发包速率", "Packets In / Out"), String(format: "%.0f / %.0f pkt/s", net.packetsInPerSec, net.packetsOutPerSec), .primary)
+                statTile(L10n.t("本次开机累计下载", "Total Down (Boot)"), ByteFormat.memory(net.totalDownBytes), .primary)
+                statTile(L10n.t("本次开机累计上传", "Total Up (Boot)"), ByteFormat.memory(net.totalUpBytes), .primary)
+                statTile(L10n.t("活跃网络接口", "Active Interfaces"), L10n.t("\(net.interfaces.count) 个", "\(net.interfaces.count)"), .secondary)
             }
             .padding(14)
             .tarsierGlassCard(cornerRadius: 12)
 
             // 活跃接口明细
             VStack(alignment: .leading, spacing: 8) {
-                Text("活跃网络适配器")
+                Text(L10n.t("活跃网络适配器", "Active Network Adapters"))
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(.secondary)
                 ForEach(net.interfaces) { iface in
                     HStack(spacing: 12) {
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 6) {
-                                Text(iface.displayName)
+                                Text(iface.localizedDisplayName)
                                     .font(.system(size: 12.5, weight: .semibold))
                                 if iface.mtu > 0 {
                                     Text(verbatim: "MTU \(iface.mtu)")
@@ -926,7 +953,10 @@ struct PerformanceView: View {
                         VStack(alignment: .trailing, spacing: 2) {
                             Text("↓ \(ByteFormat.speed(iface.downBytesPerSec)) · ↑ \(ByteFormat.speed(iface.upBytesPerSec))")
                                 .font(.system(size: 12, weight: .semibold).monospacedDigit())
-                            Text("累计 ↓ \(ByteFormat.memoryCompact(iface.totalDownBytes)) · ↑ \(ByteFormat.memoryCompact(iface.totalUpBytes)) · \(String(format: "%.0f", iface.packetsInPerSec + iface.packetsOutPerSec)) pkt/s")
+                            Text(L10n.t(
+                                "累计 ↓ \(ByteFormat.memoryCompact(iface.totalDownBytes)) · ↑ \(ByteFormat.memoryCompact(iface.totalUpBytes)) · \(String(format: "%.0f", iface.packetsInPerSec + iface.packetsOutPerSec)) pkt/s",
+                                "Total ↓ \(ByteFormat.memoryCompact(iface.totalDownBytes)) · ↑ \(ByteFormat.memoryCompact(iface.totalUpBytes)) · \(String(format: "%.0f", iface.packetsInPerSec + iface.packetsOutPerSec)) pkt/s"
+                            ))
                                 .font(.system(size: 10).monospacedDigit())
                                 .foregroundStyle(.tertiary)
                         }
@@ -957,9 +987,9 @@ struct PerformanceView: View {
                     }
                     HStack(spacing: 8) {
                         if let cores = gpu.coreCount {
-                            infoChip("\(cores) 核 GPU", accent: TarsierPalette.gpu)
+                            infoChip(L10n.t("\(cores) 核 GPU", "\(cores)-Core GPU"), accent: TarsierPalette.gpu)
                         }
-                        infoChip("Metal / 统一内存", accent: .secondary)
+                        infoChip(L10n.t("Metal / 统一内存", "Metal / Unified Memory"), accent: .secondary)
                         if let temp = gpu.temperatureC {
                             infoChip(String(format: "%.1f°C", temp), accent: tempTint(temp))
                         }
@@ -974,7 +1004,7 @@ struct PerformanceView: View {
             // 2x2 图形引擎多图网格（对标 Argus GPU 监控页）
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
                 gpuEngineCard(
-                    title: "设备总利用率",
+                    title: L10n.t("设备总利用率", "Device Utilization"),
                     valueText: String(format: "%.0f%%", gpu.utilizationPercent),
                     history: monitor.gpuHistory,
                     color: TarsierPalette.gpu,
@@ -982,7 +1012,7 @@ struct PerformanceView: View {
                     unitLabel: "%"
                 )
                 gpuEngineCard(
-                    title: "渲染引擎",
+                    title: L10n.t("渲染引擎", "Renderer Engine"),
                     valueText: String(format: "%.0f%%", gpu.rendererPercent),
                     history: monitor.gpuRendererHistory,
                     color: TarsierPalette.memory,
@@ -990,7 +1020,7 @@ struct PerformanceView: View {
                     unitLabel: "%"
                 )
                 gpuEngineCard(
-                    title: "几何处理引擎",
+                    title: L10n.t("几何处理引擎", "Tiler Engine"),
                     valueText: String(format: "%.0f%%", gpu.tilerPercent),
                     history: monitor.gpuTilerHistory,
                     color: TarsierPalette.disk,
@@ -998,7 +1028,7 @@ struct PerformanceView: View {
                     unitLabel: "%"
                 )
                 gpuEngineCard(
-                    title: "显存已用",
+                    title: L10n.t("显存已用", "VRAM In Use"),
                     valueText: ByteFormat.memory(gpu.inUseMemoryBytes),
                     history: monitor.gpuMemoryGBHistory,
                     color: TarsierPalette.cpu,
@@ -1009,14 +1039,14 @@ struct PerformanceView: View {
 
             HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("实时图形指标")
+                    Text(L10n.t("实时图形指标", "Live Graphics Metrics"))
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(.secondary)
                     LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
-                        statTile("设备总负载", String(format: "%.0f%%", gpu.utilizationPercent), TarsierPalette.gpu)
-                        statTile("渲染 / 几何引擎", String(format: "%.0f%% / %.0f%%", gpu.rendererPercent, gpu.tilerPercent), TarsierPalette.memory)
-                        statTile("显存已用", ByteFormat.memory(gpu.inUseMemoryBytes), TarsierPalette.cpu)
-                        statTile("显存已分配", ByteFormat.memory(gpu.allocMemoryBytes), .secondary)
+                        statTile(L10n.t("设备总负载", "Total Load"), String(format: "%.0f%%", gpu.utilizationPercent), TarsierPalette.gpu)
+                        statTile(L10n.t("渲染 / 几何引擎", "Renderer / Tiler"), String(format: "%.0f%% / %.0f%%", gpu.rendererPercent, gpu.tilerPercent), TarsierPalette.memory)
+                        statTile(L10n.t("显存已用", "VRAM In Use"), ByteFormat.memory(gpu.inUseMemoryBytes), TarsierPalette.cpu)
+                        statTile(L10n.t("显存已分配", "VRAM Allocated"), ByteFormat.memory(gpu.allocMemoryBytes), .secondary)
                     }
                 }
                 .padding(14)
@@ -1024,15 +1054,15 @@ struct PerformanceView: View {
                 .tarsierGlassCard(cornerRadius: 12)
 
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("图形处理器规格")
+                    Text(L10n.t("图形处理器规格", "GPU Specs"))
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(.secondary)
-                    specRow("图形型号", gpu.modelName)
+                    specRow(L10n.t("图形型号", "Model"), gpu.modelName)
                     if let cores = gpu.coreCount {
-                        specRow("GPU 核心数", "\(cores) 核")
+                        specRow(L10n.t("GPU 核心数", "GPU Cores"), L10n.t("\(cores) 核", "\(cores) Cores"))
                     }
-                    specRow("GPU 温度", gpu.temperatureC.map { String(format: "%.1f°C", $0) } ?? "--")
-                    specRow("显存架构", "Apple 统一内存共享")
+                    specRow(L10n.t("GPU 温度", "GPU Temp"), gpu.temperatureC.map { String(format: "%.1f°C", $0) } ?? "--")
+                    specRow(L10n.t("显存架构", "Memory Architecture"), L10n.t("Apple 统一内存共享", "Apple Unified Memory"))
                 }
                 .padding(14)
                 .frame(width: 310, alignment: .leading)
@@ -1091,21 +1121,29 @@ struct PerformanceView: View {
             HStack(alignment: .center) {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 8) {
-                        Text("电池与电源")
+                        Text(L10n.t("电池与电源", "Battery & Power"))
                             .font(.system(size: 20, weight: .bold))
-                        Text(bat.isPresent ? batteryDetailSubtitle : "桌面 Mac（无内置电池）")
+                        Text(bat.isPresent ? batteryDetailSubtitle : L10n.t("桌面 Mac（无内置电池）", "Desktop Mac (No Internal Battery)"))
                             .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(.secondary)
                     }
                     if bat.isPresent {
                         HStack(spacing: 8) {
-                            infoChip(bat.isCharging ? "充电中" : (bat.isPluggedIn ? "外接电源" : "电池供电"), accent: bat.isCharging ? TarsierPalette.battery : .secondary)
-                            infoChip("健康 \(bat.healthPercentage)% · \(bat.condition)", accent: bat.healthPercentage < 80 ? .orange : TarsierPalette.cpu)
+                            infoChip(
+                                bat.isCharging
+                                    ? L10n.t("充电中", "Charging")
+                                    : (bat.isPluggedIn ? L10n.t("外接电源", "Power Adapter") : L10n.t("电池供电", "On Battery")),
+                                accent: bat.isCharging ? TarsierPalette.battery : .secondary
+                            )
+                            infoChip(
+                                L10n.t("健康 \(bat.healthPercentage)% · \(bat.condition.localizedTitle)", "Health \(bat.healthPercentage)% · \(bat.condition.localizedTitle)"),
+                                accent: bat.healthPercentage < 80 ? .orange : TarsierPalette.cpu
+                            )
                             if let adapterW = bat.adapterWatts {
-                                infoChip("\(adapterW)W 适配器", accent: .secondary)
+                                infoChip(L10n.t("\(adapterW)W 适配器", "\(adapterW)W Adapter"), accent: .secondary)
                             }
                             if let rem = bat.timeRemainingMinutes, rem > 0 {
-                                infoChip("预计剩余 \(rem / 60)h \(rem % 60)m", accent: .secondary)
+                                infoChip(L10n.t("预计剩余 \(rem / 60)h \(rem % 60)m", "\(rem / 60)h \(rem % 60)m remaining"), accent: .secondary)
                             }
                         }
                     }
@@ -1118,11 +1156,11 @@ struct PerformanceView: View {
 
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Text("实时充放电功率 (W)")
+                    Text(L10n.t("实时充放电功率 (W)", "Live Power Draw / Charge (W)"))
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Text(String(format: "%.1f W (%@)", abs(bat.powerWatts), bat.powerWatts >= 0 ? "充电" : "放电"))
+                    Text(String(format: "%.1f W (%@)", abs(bat.powerWatts), bat.powerWatts >= 0 ? L10n.t("充电", "Charging") : L10n.t("放电", "Discharging")))
                         .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
                         .foregroundStyle(TarsierPalette.battery)
                 }
@@ -1147,19 +1185,19 @@ struct PerformanceView: View {
             if bat.isPresent {
                 HStack(alignment: .top, spacing: 12) {
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("实时电源状态")
+                        Text(L10n.t("实时电源状态", "Live Power Status"))
                             .font(.system(size: 12.5, weight: .semibold))
                             .foregroundStyle(.secondary)
                         LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
-                            statTile("实时功率", String(format: "%.1f W", bat.powerWatts), TarsierPalette.battery)
-                            statTile("电池电压", voltageV > 0 ? String(format: "%.2f V", voltageV) : "--", TarsierPalette.cpu)
-                            statTile("实时电流", bat.amperageMA != 0 ? "\(bat.amperageMA) mA" : "--", TarsierPalette.memory)
-                            statTile("电池温度", bat.temperatureC.map { String(format: "%.1f°C", $0) } ?? "--", tempTint(bat.temperatureC))
+                            statTile(L10n.t("实时功率", "Power"), String(format: "%.1f W", bat.powerWatts), TarsierPalette.battery)
+                            statTile(L10n.t("电池电压", "Voltage"), voltageV > 0 ? String(format: "%.2f V", voltageV) : "--", TarsierPalette.cpu)
+                            statTile(L10n.t("实时电流", "Current"), bat.amperageMA != 0 ? "\(bat.amperageMA) mA" : "--", TarsierPalette.memory)
+                            statTile(L10n.t("电池温度", "Temperature"), bat.temperatureC.map { String(format: "%.1f°C", $0) } ?? "--", tempTint(bat.temperatureC))
                         }
 
                         VStack(alignment: .leading, spacing: 5) {
                             HStack {
-                                Text("电池最大容量健康度")
+                                Text(L10n.t("电池最大容量健康度", "Maximum Capacity Health"))
                                     .font(.system(size: 11, weight: .medium))
                                     .foregroundStyle(.secondary)
                                 Spacer()
@@ -1180,21 +1218,21 @@ struct PerformanceView: View {
                     .tarsierGlassCard(cornerRadius: 12)
 
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("电池规格与健康")
+                        Text(L10n.t("电池规格与健康", "Battery Specs & Health"))
                             .font(.system(size: 12.5, weight: .semibold))
                             .foregroundStyle(.secondary)
-                        specRow("官方健康度", "\(bat.healthPercentage)%（\(bat.condition)）")
-                        specRow("充电循环次数", "\(bat.cycleCount) 次")
+                        specRow(L10n.t("官方健康度", "Official Health"), L10n.t("\(bat.healthPercentage)%（\(bat.condition.localizedTitle)）", "\(bat.healthPercentage)% (\(bat.condition.localizedTitle))"))
+                        specRow(L10n.t("充电循环次数", "Cycle Count"), L10n.t("\(bat.cycleCount) 次", "\(bat.cycleCount)"))
                         if bat.maxCapacityMAh > 0 {
-                            specRow("当前满充容量", "\(bat.maxCapacityMAh) mAh")
+                            specRow(L10n.t("当前满充容量", "Full Charge Capacity"), "\(bat.maxCapacityMAh) mAh")
                         }
                         if bat.nominalCapacityMAh > 0 {
-                            specRow("标称充电容量", "\(bat.nominalCapacityMAh) mAh")
+                            specRow(L10n.t("标称充电容量", "Nominal Capacity"), "\(bat.nominalCapacityMAh) mAh")
                         }
                         if bat.designCapacityMAh > 0 {
-                            specRow("出厂设计容量", "\(bat.designCapacityMAh) mAh")
+                            specRow(L10n.t("出厂设计容量", "Design Capacity"), "\(bat.designCapacityMAh) mAh")
                         }
-                        specRow("电源适配器", bat.adapterWatts.map { "\($0) W" } ?? (bat.isPluggedIn ? "已连接" : "未连接"))
+                        specRow(L10n.t("电源适配器", "Power Adapter"), bat.adapterWatts.map { "\($0) W" } ?? (bat.isPluggedIn ? L10n.t("已连接", "Connected") : L10n.t("未连接", "Disconnected")))
                     }
                     .padding(14)
                     .frame(width: 310, alignment: .leading)
@@ -1283,9 +1321,14 @@ struct PerformanceView: View {
     // MARK: - Formatting & Summary Helpers
 
     private var batteryDetailSubtitle: String {
-        let state = monitor.battery.isCharging ? "正在充电" : (monitor.battery.isPluggedIn ? "电源适配器供电" : "使用电池供电")
+        let state = monitor.battery.isCharging
+            ? L10n.t("正在充电", "Charging")
+            : (monitor.battery.isPluggedIn ? L10n.t("电源适配器供电", "Power Adapter") : L10n.t("使用电池供电", "On Battery"))
         if monitor.battery.designCapacityMAh > 0 && monitor.battery.maxCapacityMAh > 0 {
-            return "\(state) · 满充 \(monitor.battery.maxCapacityMAh) / 设计 \(monitor.battery.designCapacityMAh) mAh"
+            return L10n.t(
+                "\(state) · 满充 \(monitor.battery.maxCapacityMAh) / 设计 \(monitor.battery.designCapacityMAh) mAh",
+                "\(state) · Full \(monitor.battery.maxCapacityMAh) / Design \(monitor.battery.designCapacityMAh) mAh"
+            )
         }
         return state
     }
@@ -1310,7 +1353,7 @@ struct PerformanceView: View {
             }
             return cores
         case .memory:
-            return "\(ByteFormat.memoryCompact(monitor.memory.usedBytes))/\(ByteFormat.memoryCompact(monitor.memory.totalBytes)) · \(monitor.memory.pressure.rawValue)"
+            return "\(ByteFormat.memoryCompact(monitor.memory.usedBytes))/\(ByteFormat.memoryCompact(monitor.memory.totalBytes)) · \(monitor.memory.pressure.localizedTitle)"
         case .disk:
             return "R \(ByteFormat.speedCompact(monitor.disk.readBytesPerSec)) · W \(ByteFormat.speedCompact(monitor.disk.writeBytesPerSec))"
         case .network:
@@ -1319,9 +1362,11 @@ struct PerformanceView: View {
             if let temp = monitor.gpu.temperatureC {
                 return "\(ByteFormat.memoryCompact(monitor.gpu.inUseMemoryBytes)) · \(String(format: "%.0f°C", temp))"
             }
-            return "显存 \(ByteFormat.memoryCompact(monitor.gpu.inUseMemoryBytes))"
+            return L10n.t("显存 \(ByteFormat.memoryCompact(monitor.gpu.inUseMemoryBytes))", "VRAM \(ByteFormat.memoryCompact(monitor.gpu.inUseMemoryBytes))")
         case .battery:
-            return monitor.battery.isPresent ? String(format: "%.1fW · 健康 %d%%", abs(monitor.battery.powerWatts), monitor.battery.healthPercentage) : "交流电"
+            return monitor.battery.isPresent
+                ? L10n.format("%.1fW · 健康 %d%%", "%.1fW · Health %d%%", abs(monitor.battery.powerWatts), monitor.battery.healthPercentage)
+                : L10n.t("交流电", "AC Power")
         }
     }
 
@@ -1371,7 +1416,7 @@ struct PerformanceView: View {
         let mins = (total % 3600) / 60
         let secs = total % 60
         if days > 0 {
-            return String(format: "%d天 %02d:%02d:%02d", days, hours, mins, secs)
+            return L10n.format("%d天 %02d:%02d:%02d", "%dd %02d:%02d:%02d", days, hours, mins, secs)
         }
         return String(format: "%02d:%02d:%02d", hours, mins, secs)
     }

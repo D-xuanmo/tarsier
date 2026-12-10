@@ -20,7 +20,7 @@ final class NetworkAndDiskCollector {
     private var cachedAvailSpace: UInt64 = 0
     private var lastVolumeCheckTime: TimeInterval = 0
 
-    private var cachedSmart: (status: String, tempC: Double?, percentageUsed: Int?, powerOnHours: Int?) = ("良好 (APFS / NVMe)", nil, nil, nil)
+    private var cachedSmart: (status: String, tempC: Double?, percentageUsed: Int?, powerOnHours: Int?) = ("", nil, nil, nil)
     private var lastSmartCheckTime: TimeInterval = 0
 
     func collectNetwork() -> NetworkMetrics {
@@ -144,6 +144,7 @@ final class NetworkAndDiskCollector {
             packetsOutPerSec: totalPktsOutRate,
             totalDownBytes: totalDownCum,
             totalUpBytes: totalUpCum,
+            primaryInterfaceName: primary?.name ?? "en0",
             primaryInterface: primary?.displayName ?? "en0",
             primaryIPv4: primary?.ipv4 ?? "--",
             primaryIPv6: primary?.ipv6 ?? "--",
@@ -257,7 +258,7 @@ final class NetworkAndDiskCollector {
     }
 
     private func readNVMeSMART() -> (status: String, tempC: Double?, percentageUsed: Int?, powerOnHours: Int?) {
-        var status = "良好 (APFS / NVMe)"
+        var status = ""
         var tempC: Double? = nil
         var pctUsed: Int? = nil
         var hours: Int? = nil
