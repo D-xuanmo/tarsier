@@ -3,8 +3,8 @@ import SwiftUI
 struct SmoothWaveChart: View {
     var primary: [Double]
     var secondary: [Double]? = nil
-    var primaryColor: Color = .accentColor
-    var secondaryColor: Color = .orange
+    var primaryColor: Color = TarsierPalette.cpu
+    var secondaryColor: Color = TarsierPalette.cpuSystem
     var maxValue: Double = 100
     var showGrid: Bool = false
     var showVerticalGrid: Bool = false

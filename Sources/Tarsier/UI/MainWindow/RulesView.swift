@@ -68,7 +68,7 @@ struct RulesView: View {
                         TarsierActionButton(
                             L10n.t("添加规则", "Add Rule"),
                             systemImage: "plus",
-                            variant: .primary(accent: TarsierPalette.cpu)
+                            variant: .primary(accent: TarsierPalette.accentSolid)
                         ) {
                             addRule()
                         }

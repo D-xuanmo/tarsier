@@ -76,6 +76,7 @@ struct MenuBarPopoverView: View {
             footerBar
         }
         .frame(width: 416, height: 610)
+        .background(TarsierPalette.popoverBackdropScrim.ignoresSafeArea())
         .environment(\.locale, settings.locale)
         .onAppear {
             monitor.setPopoverShowingPorts(selectedTab == .ports)
@@ -164,7 +165,7 @@ struct MenuBarPopoverView: View {
                     .frame(width: 26, height: 26)
                     .foregroundStyle(isPinned ? Color.white : Color.secondary)
                     .background(
-                        isPinned ? Color.accentColor : Color.primary.opacity(0.06),
+                        isPinned ? TarsierPalette.accentSolid : Color.primary.opacity(0.06),
                         in: RoundedRectangle(cornerRadius: 7, style: .continuous)
                     )
             }
@@ -270,8 +271,8 @@ struct MenuBarPopoverView: View {
                 SmoothWaveChart(
                     primary: monitor.cpuHistory,
                     secondary: monitor.cpuSysHistory,
-                    primaryColor: .blue,
-                    secondaryColor: .orange,
+                    primaryColor: TarsierPalette.cpu,
+                    secondaryColor: TarsierPalette.cpuSystem,
                     maxValue: 100
                 )
                 .frame(height: 28)
@@ -313,13 +314,13 @@ struct MenuBarPopoverView: View {
                     Spacer()
                     Text("↓ \(ByteFormat.speedCompact(monitor.network.downBytesPerSec))")
                         .font(.system(size: 12, weight: .bold).monospacedDigit())
-                        .foregroundStyle(.green)
+                        .foregroundStyle(TarsierPalette.network)
                 }
                 SmoothWaveChart(
                     primary: monitor.netDownHistory,
                     secondary: monitor.netUpHistory,
-                    primaryColor: .green,
-                    secondaryColor: .blue,
+                    primaryColor: TarsierPalette.network,
+                    secondaryColor: TarsierPalette.cpu,
                     maxValue: 0
                 )
                 .frame(height: 28)
@@ -342,8 +343,8 @@ struct MenuBarPopoverView: View {
                 SmoothWaveChart(
                     primary: monitor.diskReadHistory,
                     secondary: monitor.diskWriteHistory,
-                    primaryColor: .purple,
-                    secondaryColor: .orange,
+                    primaryColor: TarsierPalette.memory,
+                    secondaryColor: TarsierPalette.disk,
                     maxValue: 0
                 )
                 .frame(height: 28)
@@ -369,7 +370,7 @@ struct MenuBarPopoverView: View {
                 ZStack(alignment: .leading) {
                     Capsule().fill(Color.primary.opacity(0.08))
                     Capsule()
-                        .fill(Color.pink)
+                        .fill(TarsierPalette.gpu)
                         .scaleEffect(x: min(1, max(0, monitor.gpu.utilizationPercent / 100.0)), y: 1, anchor: .leading)
                 }
                 .frame(height: 7)
@@ -394,12 +395,12 @@ struct MenuBarPopoverView: View {
                     Spacer()
                     Text(monitor.battery.isPresent ? "\(monitor.battery.percentage)%" : L10n.t("交流电", "AC Power"))
                         .font(.system(size: 13, weight: .bold).monospacedDigit())
-                        .foregroundStyle(.green)
+                        .foregroundStyle(monitor.battery.isPresent && monitor.battery.percentage <= 20 ? TarsierPalette.danger : TarsierPalette.battery)
                 }
                 ZStack(alignment: .leading) {
                     Capsule().fill(Color.primary.opacity(0.08))
                     Capsule()
-                        .fill(monitor.battery.percentage <= 20 ? Color.red : Color.green)
+                        .fill(monitor.battery.isPresent && monitor.battery.percentage <= 20 ? TarsierPalette.danger : TarsierPalette.battery)
                         .scaleEffect(x: CGFloat(monitor.battery.isPresent ? monitor.battery.percentage : 100) / 100.0, y: 1, anchor: .leading)
                 }
                 .frame(height: 7)
@@ -457,9 +458,9 @@ struct MenuBarPopoverView: View {
             ZStack(alignment: .leading) {
                 Capsule().fill(Color.primary.opacity(0.08))
                 HStack(spacing: 0) {
-                    Color.blue.frame(width: max(0, appW))
-                    Color.purple.frame(width: max(0, wiredW))
-                    Color.orange.frame(width: max(0, compW))
+                    TarsierPalette.cpu.frame(width: max(0, appW))
+                    TarsierPalette.memory.frame(width: max(0, wiredW))
+                    TarsierPalette.disk.frame(width: max(0, compW))
                 }
                 .clipShape(Capsule())
             }
@@ -565,7 +566,7 @@ struct MenuBarPopoverView: View {
                     .background {
                         if ratio > 0.01 {
                             RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .fill((procSort == .cpu ? Color.blue : Color.purple).opacity(0.12))
+                                .fill((procSort == .cpu ? TarsierPalette.cpu : TarsierPalette.memory).opacity(colorScheme == .dark ? 0.18 : 0.12))
                                 .scaleEffect(x: ratio, y: 1, anchor: .leading)
                         }
                     }
@@ -597,10 +598,14 @@ struct MenuBarPopoverView: View {
                     HStack(spacing: 8) {
                         Text(verbatim: ":\(conn.localPort)")
                             .font(.system(size: 12, weight: .bold, design: .monospaced))
-                            .foregroundStyle(Color.accentColor)
+                            .foregroundStyle(TarsierPalette.accent)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 3)
-                            .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 6))
+                            .background(TarsierPalette.accentPillFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .strokeBorder(TarsierPalette.accentPillBorder, lineWidth: 0.75)
+                            )
                         VStack(alignment: .leading, spacing: 1) {
                             Text(conn.processName)
                                 .font(.system(size: 12, weight: .medium))
@@ -615,17 +620,24 @@ struct MenuBarPopoverView: View {
                             monitor.terminateProcess(pid: conn.pid, name: conn.processName, force: false)
                         } label: {
                             Text(L10n.t("释放", "Free"))
-                                .font(.system(size: 11))
-                                .padding(.horizontal, 7)
+                                .font(.system(size: 11, weight: .medium))
+                                .padding(.horizontal, 8)
                                 .padding(.vertical, 3)
-                                .background(Color.red.opacity(0.16), in: RoundedRectangle(cornerRadius: 5))
-                                .foregroundStyle(.red)
+                                .background(TarsierPalette.dangerPillFill, in: RoundedRectangle(cornerRadius: 5.5, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                                        .strokeBorder(TarsierPalette.dangerPillBorder, lineWidth: 0.75)
+                                )
+                                .foregroundStyle(TarsierPalette.danger)
                         }
                         .buttonStyle(.plain)
                     }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 6)
-                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+                    .background(
+                        colorScheme == .dark ? Color.white.opacity(0.055) : Color.primary.opacity(0.04),
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    )
                 }
             }
         }
@@ -636,13 +648,13 @@ struct MenuBarPopoverView: View {
             VStack(spacing: 6) {
                 Image(systemName: "arrow.down.doc")
                     .font(.system(size: 18))
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(TarsierPalette.accent)
                 Text(L10n.t("把文件、文件夹或外接硬盘拖到这里", "Drop a file, folder, or external drive here"))
                     .font(.system(size: 12, weight: .medium))
                 TarsierActionButton(
                     L10n.t("选择文件 / 目录扫描", "Choose File / Folder"),
                     systemImage: "folder",
-                    variant: .primary(accent: TarsierPalette.cpu),
+                    variant: .primary(accent: TarsierPalette.accentSolid),
                     size: .compact
                 ) {
                     chooseFileToScan()
@@ -653,12 +665,12 @@ struct MenuBarPopoverView: View {
             .background(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .strokeBorder(
-                        isDropTargeted ? Color.accentColor : Color.primary.opacity(0.22),
+                        isDropTargeted ? TarsierPalette.accent : Color.primary.opacity(0.22),
                         style: StrokeStyle(lineWidth: 1.5, dash: [5, 4])
                     )
                     .background(
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(isDropTargeted ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.03))
+                            .fill(isDropTargeted ? TarsierPalette.accentPillFill : Color.primary.opacity(0.03))
                     )
             )
             .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
@@ -682,10 +694,20 @@ struct MenuBarPopoverView: View {
                 if fileLocksState.isScanningFileLocks {
                     ProgressView().controlSize(.small).padding(10)
                 } else if fileLocksState.fileLocks.isEmpty {
-                    Text(L10n.t("✓ 当前没有进程占用该路径", "✓ No processes are using this path"))
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.green)
+                    if let diag = fileLocksState.scanDiagnostics, diag.hasIncompleteCoverage {
+                        Text(L10n.t(
+                            "⚠ 未发现可读取的占用（\(diag.skippedOwnUserProcesses) 个用户进程 / \(diag.failedVnodeFds) 个句柄读取受限）",
+                            "⚠ No accessible locks found (\(diag.skippedOwnUserProcesses) user procs / \(diag.failedVnodeFds) FDs unreadable)"
+                        ))
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(TarsierPalette.warning)
                         .padding(.vertical, 8)
+                    } else {
+                        Text(L10n.t("✓ 当前没有进程占用该路径", "✓ No processes are using this path"))
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(TarsierPalette.success)
+                            .padding(.vertical, 8)
+                    }
                 } else {
                     ForEach(fileLocksState.fileLocks) { lock in
                         HStack(spacing: 8) {
@@ -717,7 +739,7 @@ struct MenuBarPopoverView: View {
             if let toast = navigation.toastMessage {
                 Text(toast)
                     .font(.system(size: 11))
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(TarsierPalette.accent)
                     .lineLimit(1)
             } else {
                 Text(verbatim: L10n.t(
@@ -733,7 +755,7 @@ struct MenuBarPopoverView: View {
             }
             .buttonStyle(.plain)
             .font(.system(size: 11, weight: .medium))
-            .foregroundStyle(Color.accentColor)
+            .foregroundStyle(TarsierPalette.accent)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -793,14 +815,8 @@ struct MenuBarPopoverView: View {
 
     private var cpuSubtitle: String {
         let tempPart = monitor.cpu.temperatureC.map { String(format: " · %.0f°C", $0) } ?? ""
-        if monitor.cpu.efficiencyCoreCount > 0 {
-            return L10n.format(
-                "P核 %.0f%% · E核 %.0f%%%@",
-                "P %.0f%% · E %.0f%%%@",
-                monitor.cpu.pCoreAverage,
-                monitor.cpu.eCoreAverage,
-                tempPart
-            )
+        if let clusterSummary = monitor.cpu.popoverClusterUsageSummary {
+            return "\(clusterSummary)\(tempPart)"
         }
         return L10n.format(
             "用户 %.0f%% · 系统 %.0f%%%@",
@@ -824,9 +840,9 @@ struct MenuBarPopoverView: View {
 
     private var pressureColor: Color {
         switch monitor.memory.pressure {
-        case .normal: return .green
-        case .warning: return .orange
-        case .critical: return .red
+        case .normal: return TarsierPalette.success
+        case .warning: return TarsierPalette.warning
+        case .critical: return TarsierPalette.danger
         }
     }
 

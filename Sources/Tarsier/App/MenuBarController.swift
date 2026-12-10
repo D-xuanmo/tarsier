@@ -225,7 +225,7 @@ private struct MenuBarStatusLabelView: View {
             if settings.showMenuBarTemp, let tempC = monitor.cpu.temperatureC {
                 Text(String(format: "%.0f°C", tempC))
                     .font(.system(size: 11, weight: .medium).monospacedDigit())
-                    .foregroundStyle(tempC >= 82 ? .red : (tempC >= 68 ? .orange : .secondary))
+                    .foregroundStyle(tempC >= 82 ? TarsierPalette.danger : (tempC >= 68 ? TarsierPalette.warning : .secondary))
             }
 
             if settings.showMenuBarMemory {

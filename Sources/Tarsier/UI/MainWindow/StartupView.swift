@@ -124,7 +124,7 @@ struct StartupView: View {
                                 if item.isRunning {
                                     Text(verbatim: L10n.t("运行中 (\(item.pid ?? 0))", "Running (\(item.pid ?? 0))"))
                                         .font(.system(size: 11, weight: .medium).monospacedDigit())
-                                        .foregroundStyle(.green)
+                                        .foregroundStyle(TarsierPalette.success)
                                 } else {
                                     Text(item.isEnabled ? L10n.t("已加载", "Loaded") : L10n.t("已禁用", "Disabled"))
                                         .font(.system(size: 11))

@@ -3,14 +3,113 @@ import AppKit
 
 // MARK: - Hardware Snapshots
 
+enum CPUClusterKind: String, Sendable, Equatable {
+    case superCore
+    case performance
+    case efficiency
+    case standard
+
+    var shortCode: String {
+        switch self {
+        case .superCore: return "S"
+        case .performance: return "P"
+        case .efficiency: return "E"
+        case .standard: return "C"
+        }
+    }
+
+    @MainActor
+    var localizedName: String {
+        switch self {
+        case .superCore: return L10n.t("超级核", "Super")
+        case .performance: return L10n.t("性能核", "Performance")
+        case .efficiency: return L10n.t("能效核", "Efficiency")
+        case .standard: return L10n.t("逻辑核", "Core")
+        }
+    }
+
+    @MainActor
+    var localizedShortBadge: String {
+        switch self {
+        case .superCore: return L10n.t("超级核", "Super")
+        case .performance: return L10n.t("性能核", "Perf")
+        case .efficiency: return L10n.t("能效核", "Eff")
+        case .standard: return L10n.t("核心", "Core")
+        }
+    }
+
+    @MainActor
+    func localizedClusterTitle(coreCount: Int) -> String {
+        switch self {
+        case .superCore:
+            return L10n.t("超级核集群 S-Core (\(coreCount) 核)", "Super Cluster (\(coreCount) S-Cores)")
+        case .performance:
+            return L10n.t("性能核集群 P-Core (\(coreCount) 核)", "Performance Cluster (\(coreCount) P-Cores)")
+        case .efficiency:
+            return L10n.t("能效核集群 E-Core (\(coreCount) 核)", "Efficiency Cluster (\(coreCount) E-Cores)")
+        case .standard:
+            return L10n.t("核心集群 (\(coreCount) 核)", "Core Cluster (\(coreCount) Cores)")
+        }
+    }
+
+    @MainActor
+    var localizedLegendLabel: String {
+        switch self {
+        case .superCore: return L10n.t("超级核 S-Core", "S-Core")
+        case .performance: return L10n.t("性能核 P-Core", "P-Core")
+        case .efficiency: return L10n.t("能效核 E-Core", "E-Core")
+        case .standard: return L10n.t("逻辑核", "Core")
+        }
+    }
+
+    var cachePrefix: String {
+        switch self {
+        case .superCore: return "S-Core"
+        case .performance: return "P-Core"
+        case .efficiency: return "E-Core"
+        case .standard: return ""
+        }
+    }
+}
+
+struct CPUCoreCluster: Identifiable, Sendable {
+    var id: String { "perflevel-\(perfLevel)" }
+    var perfLevel: Int
+    var rawName: String
+    var kind: CPUClusterKind
+    var coreCount: Int
+    var coreRangeStart: Int
+    var averageUsage: Double = 0
+    var l1ICacheBytes: UInt64 = 0
+    var l1DCacheBytes: UInt64 = 0
+    var l2CacheBytes: UInt64 = 0
+
+    var coreRange: Range<Int> {
+        coreRangeStart..<(coreRangeStart + coreCount)
+    }
+
+    var displayShortCode: String {
+        if kind != .standard {
+            return kind.shortCode
+        }
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let first = trimmed.first, first.isLetter {
+            return String(first).uppercased()
+        }
+        return "L\(perfLevel)"
+    }
+}
+
 struct CPUMetrics: Sendable {
     var totalUsage: Double = 0
     var userUsage: Double = 0
     var systemUsage: Double = 0
     var idleUsage: Double = 100
     var coreUsages: [Double] = []
+    var totalCoreCount: Int = 0
     var performanceCoreCount: Int = 0
     var efficiencyCoreCount: Int = 0
+    var clusters: [CPUCoreCluster] = []
     var brandName: String = "Apple Silicon"
     var architecture: String = "arm64"
     var pCoreAverage: Double = 0
@@ -24,6 +123,71 @@ struct CPUMetrics: Sendable {
     var eCoreL1DCacheBytes: UInt64 = 0
     var eCoreL2CacheBytes: UInt64 = 0
     var uptimeSeconds: TimeInterval = 0
+
+    var resolvedTotalCoreCount: Int {
+        let clusterSum = clusters.reduce(0) { $0 + $1.coreCount }
+        return max(coreUsages.count, totalCoreCount, clusterSum, performanceCoreCount + efficiencyCoreCount)
+    }
+
+    var isHybridTopology: Bool {
+        guard clusters.count > 1 else { return false }
+        let clusterSum = clusters.reduce(0) { $0 + $1.coreCount }
+        guard clusterSum > 0 else { return false }
+        return coreUsages.isEmpty || clusterSum == coreUsages.count
+    }
+
+    @MainActor
+    var detailedTopologyChipText: String {
+        if isHybridTopology {
+            return clusters.map { cluster in
+                let code = cluster.displayShortCode
+                return L10n.t(
+                    "\(cluster.coreCount) \(cluster.kind.localizedName) (\(code))",
+                    "\(cluster.coreCount) \(cluster.kind.localizedName)"
+                )
+            }.joined(separator: " + ")
+        }
+        let total = max(1, resolvedTotalCoreCount)
+        return L10n.t("\(total) 逻辑核心", "\(total) Logical Cores")
+    }
+
+    @MainActor
+    var specTopologyText: String {
+        let total = max(1, resolvedTotalCoreCount)
+        if isHybridTopology {
+            let breakdown = clusters.map { "\($0.coreCount)\($0.displayShortCode)" }.joined(separator: " + ")
+            return L10n.t("\(breakdown)（共 \(total) 核）", "\(breakdown) (\(total) Cores)")
+        }
+        return L10n.t("\(total) 核", "\(total) Cores")
+    }
+
+    @MainActor
+    var compactSidebarSubtitle: String {
+        if isHybridTopology {
+            return clusters.map { "\($0.coreCount)\($0.displayShortCode)" }.joined(separator: "+")
+        }
+        let total = max(1, resolvedTotalCoreCount)
+        return L10n.t("\(total) 核", "\(total) Cores")
+    }
+
+    var compactClusterUsageSummary: String? {
+        guard isHybridTopology else { return nil }
+        return clusters.map { String(format: "%@ %.0f%%", $0.displayShortCode, $0.averageUsage) }.joined(separator: " · ")
+    }
+
+    @MainActor
+    var popoverClusterUsageSummary: String? {
+        guard isHybridTopology else { return nil }
+        if clusters.count == 2 && clusters[0].kind == .performance && clusters[1].kind == .efficiency {
+            return L10n.format(
+                "P核 %.0f%% · E核 %.0f%%",
+                "P %.0f%% · E %.0f%%",
+                clusters[0].averageUsage,
+                clusters[1].averageUsage
+            )
+        }
+        return clusters.map { String(format: "%@ %.0f%%", $0.displayShortCode, $0.averageUsage) }.joined(separator: " · ")
+    }
 }
 
 enum MemoryPressureLevel: String, Sendable {
@@ -375,6 +539,42 @@ struct FileLockItem: Identifiable, Sendable {
     var executablePath: String
 }
 
+struct FileLockScanDiagnostics: Sendable, Equatable {
+    var totalProcesses: Int = 0
+    var inspectedProcesses: Int = 0
+    var skippedOwnUserProcesses: Int = 0
+    var skippedOtherUserProcesses: Int = 0
+    var inspectedVnodeFds: Int = 0
+    var failedVnodeFds: Int = 0
+
+    var totalSkippedProcesses: Int {
+        skippedOwnUserProcesses + skippedOtherUserProcesses
+    }
+
+    var hasIncompleteCoverage: Bool {
+        if inspectedProcesses == 0 { return true }
+        if inspectedVnodeFds == 0 && failedVnodeFds > 0 { return true }
+        // 正常 macOS 环境下少量 DataVault/TCC 受保护句柄返回 EPERM 属常态；
+        // 仅当受限比例异常偏高（>= 20%）时才将扫描判定为严重受限并阻止「安全删除」绿标。
+        if skippedOwnUserProcesses > 0 && skippedOwnUserProcesses * 5 >= max(1, inspectedProcesses) {
+            return true
+        }
+        if failedVnodeFds > 0 && failedVnodeFds * 5 >= max(1, inspectedVnodeFds) {
+            return true
+        }
+        return false
+    }
+
+    var hasPartialSkips: Bool {
+        totalSkippedProcesses > 0 || failedVnodeFds > 0
+    }
+}
+
+struct FileLockScanResult: Sendable {
+    var locks: [FileLockItem]
+    var diagnostics: FileLockScanDiagnostics
+}
+
 // MARK: - Startup & Daemons
 
 enum StartupScope: String, CaseIterable, Sendable {
@@ -473,6 +673,10 @@ struct HistorySample: Identifiable, Sendable {
 
 enum ByteFormat {
     static func memory(_ bytes: UInt64) -> String {
+        let tb = Double(bytes) / 1_099_511_627_776.0
+        if tb >= 1.0 {
+            return String(format: "%.2f TB", tb)
+        }
         let gb = Double(bytes) / 1_073_741_824.0
         if gb >= 1.0 {
             return String(format: "%.2f GB", gb)

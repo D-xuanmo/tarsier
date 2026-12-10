@@ -102,6 +102,7 @@ final class SystemMonitor: ObservableObject {
         @Published var fileLocks: [FileLockItem] = []
         @Published var fileLockTargetPath: String = ""
         @Published var isScanningFileLocks: Bool = false
+        @Published var scanDiagnostics: FileLockScanDiagnostics? = nil
     }
 
     @MainActor
@@ -134,6 +135,7 @@ final class SystemMonitor: ObservableObject {
     var cpuSysHistory: [Double] = Array(repeating: 0, count: 60)
     var pCoreHistory: [Double] = Array(repeating: 0, count: 60)
     var eCoreHistory: [Double] = Array(repeating: 0, count: 60)
+    var clusterHistories: [String: [Double]] = [:]
     var coreHistories: [[Double]] = []
     var memHistory: [Double] = Array(repeating: 0, count: 60)
     var netDownHistory: [Double] = Array(repeating: 0, count: 60) // MB/s
@@ -500,6 +502,11 @@ final class SystemMonitor: ObservableObject {
                 self.pushRing(&self.cpuSysHistory, cpuSnap.systemUsage)
                 self.pushRing(&self.pCoreHistory, cpuSnap.pCoreAverage)
                 self.pushRing(&self.eCoreHistory, cpuSnap.eCoreAverage)
+                for cluster in cpuSnap.clusters {
+                    var history = self.clusterHistories[cluster.id] ?? Array(repeating: 0, count: self.ringCapacity)
+                    self.pushRing(&history, cluster.averageUsage)
+                    self.clusterHistories[cluster.id] = history
+                }
                 if !cpuSnap.coreUsages.isEmpty {
                     if self.coreHistories.count != cpuSnap.coreUsages.count {
                         self.coreHistories = Array(
@@ -593,6 +600,10 @@ final class SystemMonitor: ObservableObject {
         }
     }
 
+    func clusterHistory(for clusterId: String) -> [Double] {
+        clusterHistories[clusterId] ?? Array(repeating: 0, count: ringCapacity)
+    }
+
     private func pushRing(_ arr: inout [Double], _ val: Double) {
         if arr.count >= ringCapacity { arr.removeFirst() }
         arr.append(val)
@@ -603,17 +614,27 @@ final class SystemMonitor: ObservableObject {
     func scanFileLocks(for path: String) {
         fileLockTargetPath = path
         isScanningFileLocks = true
-        let currentProcs = processes
+        fileLocksState.scanDiagnostics = nil
         workerQueue.async { [weak self] in
             guard let self else { return }
-            let found = self.portLockScanner.scanFileLocks(targetPath: path, processes: currentProcs)
+            // 每次文件占用扫描都实时采集最新进程列表，避免停留在文件占用页时遗漏新启动的进程
+            let freshProcs = self.processCollector.collectProcesses()
+            let scanResult = self.portLockScanner.scanFileLocks(targetPath: path, processes: freshProcs)
             Task { @MainActor in
-                self.fileLocks = found
+                self.fileLocks = scanResult.locks
+                self.fileLocksState.scanDiagnostics = scanResult.diagnostics
                 self.isScanningFileLocks = false
-                self.showToast(L10n.t(
-                    "扫描完成：发现 \(found.count) 个进程占用该路径",
-                    "Scan complete: \(found.count) \(found.count == 1 ? "process" : "processes") using this path"
-                ))
+                if scanResult.locks.isEmpty && scanResult.diagnostics.hasIncompleteCoverage {
+                    self.showToast(L10n.t(
+                        "扫描完成：未发现可读取的占用，但有部分进程/句柄读取受限",
+                        "Scan complete: no accessible locks found, but some processes/FDs could not be inspected"
+                    ))
+                } else {
+                    self.showToast(L10n.t(
+                        "扫描完成：发现 \(scanResult.locks.count) 个进程占用该路径",
+                        "Scan complete: \(scanResult.locks.count) \(scanResult.locks.count == 1 ? "process" : "processes") using this path"
+                    ))
+                }
             }
         }
     }

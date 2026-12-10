@@ -103,51 +103,113 @@ final class PortAndFileLockScanner {
         }
     }
 
-    /// 扫描占用目标文件、目录或外接卷标路径的全部进程（FD + CWD）
-    func scanFileLocks(targetPath: String, processes: [ProcessItem]) -> [FileLockItem] {
-        let normalizedTarget = URL(fileURLWithPath: targetPath).standardizedFileURL.path
-        guard !normalizedTarget.isEmpty else { return [] }
+    /// 扫描占用目标文件、目录或外接卷标路径的全部进程（FD + CWD），并返回覆盖率诊断信息
+    func scanFileLocks(targetPath: String, processes: [ProcessItem]) -> FileLockScanResult {
+        let targets = Self.normalizedTargetPaths(for: targetPath)
+        guard !targets.isEmpty else {
+            return FileLockScanResult(locks: [], diagnostics: FileLockScanDiagnostics())
+        }
 
+        // 获取目标的 (st_dev, st_ino) 用于硬链接、firmlink、符号链接或大小写差异下的精确匹配
+        var targetStat = stat()
+        let statPath = targets.first ?? targetPath
+        let hasTargetStat = (stat(statPath, &targetStat) == 0)
+        let targetIsDirectory = hasTargetStat && ((targetStat.st_mode & S_IFMT) == S_IFDIR)
+        let targetDev = hasTargetStat ? UInt32(bitPattern: targetStat.st_dev) : 0
+        let targetIno = hasTargetStat ? targetStat.st_ino : 0
+
+        let currentUID = getuid()
         var locks: [FileLockItem] = []
+        var diagnostics = FileLockScanDiagnostics(totalProcesses: processes.count)
+
         let vnodeInfoSize = Int32(MemoryLayout<vnode_fdinfowithpath>.stride)
+        let minVnodeInfoSize = Int32(MemoryLayout<vnode_fdinfowithpath>.size)
         let cwdInfoSize = Int32(MemoryLayout<proc_vnodepathinfo>.stride)
+        let minCwdInfoSize = Int32(MemoryLayout<proc_vnodepathinfo>.size)
+        let fdInfoStride = MemoryLayout<proc_fdinfo>.stride
 
         for p in processes {
             let pid = p.pid
 
             // 1. 检查当前工作目录 CWD
             var cwdInfo = proc_vnodepathinfo()
-            if proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &cwdInfo, cwdInfoSize) == cwdInfoSize {
+            let cwdRet = proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &cwdInfo, cwdInfoSize)
+            if cwdRet >= minCwdInfoSize {
                 let cwdPath = Self.extractPath(from: cwdInfo.pvi_cdir.vip_path)
-                if Self.pathMatches(candidate: cwdPath, target: normalizedTarget) {
+                let inodeMatch = hasTargetStat && targetIsDirectory
+                    && cwdInfo.pvi_cdir.vip_vi.vi_stat.vst_dev == targetDev
+                    && cwdInfo.pvi_cdir.vip_vi.vi_stat.vst_ino == targetIno
+                if inodeMatch || Self.pathMatchesAny(candidate: cwdPath, targets: targets) {
                     locks.append(FileLockItem(
                         pid: pid,
                         processName: p.name,
                         fd: "cwd",
                         accessMode: .workingDirectory,
-                        path: cwdPath,
+                        path: cwdPath.isEmpty ? statPath : cwdPath,
                         executablePath: p.executablePath
                     ))
                 }
             }
 
             // 2. 检查所有打开的 VNODE 文件描述符
+            errno = 0
             let bufSize = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
-            guard bufSize > 0 else { continue }
-            let fdCount = Int(bufSize) / MemoryLayout<proc_fdinfo>.stride
+            if bufSize <= 0 {
+                let err = errno
+                if bufSize == 0 && err == 0 {
+                    diagnostics.inspectedProcesses += 1
+                } else if err != ESRCH {
+                    if p.uid == currentUID {
+                        diagnostics.skippedOwnUserProcesses += 1
+                    } else {
+                        diagnostics.skippedOtherUserProcesses += 1
+                    }
+                }
+                continue
+            }
+
+            let fdCount = (Int(bufSize) / fdInfoStride) + 16
             var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: fdCount)
-            let actual = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &fds, bufSize)
-            guard actual > 0 else { continue }
-            let actualCount = Int(actual) / MemoryLayout<proc_fdinfo>.stride
+            let allocBytes = Int32(fdCount * fdInfoStride)
+            errno = 0
+            let actual = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &fds, allocBytes)
+            if actual <= 0 {
+                let err = errno
+                if actual == 0 && err == 0 {
+                    diagnostics.inspectedProcesses += 1
+                } else if err != ESRCH {
+                    if p.uid == currentUID {
+                        diagnostics.skippedOwnUserProcesses += 1
+                    } else {
+                        diagnostics.skippedOtherUserProcesses += 1
+                    }
+                }
+                continue
+            }
+
+            diagnostics.inspectedProcesses += 1
+            let actualCount = Int(actual) / fdInfoStride
 
             for i in 0..<actualCount {
                 if fds[i].proc_fdtype != PROX_FDTYPE_VNODE { continue }
                 var vnodeInfo = vnode_fdinfowithpath()
+                errno = 0
                 let ret = proc_pidfdinfo(pid, fds[i].proc_fd, PROC_PIDFDVNODEPATHINFO, &vnodeInfo, vnodeInfoSize)
-                guard ret == vnodeInfoSize else { continue }
+                guard ret >= minVnodeInfoSize else {
+                    let err = errno
+                    // 忽略扫描瞬间 fd 关闭或进程退出的瞬态错误，其余记录为读取失败
+                    if err != EBADF && err != ESRCH && err != ENOENT {
+                        diagnostics.failedVnodeFds += 1
+                    }
+                    continue
+                }
+                diagnostics.inspectedVnodeFds += 1
 
                 let openPath = Self.extractPath(from: vnodeInfo.pvip.vip_path)
-                if Self.pathMatches(candidate: openPath, target: normalizedTarget) {
+                let inodeMatch = hasTargetStat && !targetIsDirectory
+                    && vnodeInfo.pvip.vip_vi.vi_stat.vst_dev == targetDev
+                    && vnodeInfo.pvip.vip_vi.vi_stat.vst_ino == targetIno
+                if inodeMatch || Self.pathMatchesAny(candidate: openPath, targets: targets) {
                     let flags = Int32(bitPattern: vnodeInfo.pfi.fi_openflags)
                     let mode: FileLockAccessMode
                     if (flags & FWRITE) != 0 && (flags & FREAD) != 0 { mode = .readWrite }
@@ -159,7 +221,7 @@ final class PortAndFileLockScanner {
                         processName: p.name,
                         fd: "\(fds[i].proc_fd)",
                         accessMode: mode,
-                        path: openPath,
+                        path: openPath.isEmpty ? statPath : openPath,
                         executablePath: p.executablePath
                     ))
                 }
@@ -167,13 +229,79 @@ final class PortAndFileLockScanner {
         }
 
         var seen = Set<String>()
-        return locks.filter { seen.insert("\($0.pid)-\($0.path)").inserted }
+        let uniqueLocks = locks.filter { seen.insert("\($0.pid)-\($0.path)").inserted }
+        return FileLockScanResult(locks: uniqueLocks, diagnostics: diagnostics)
+    }
+
+    private static func normalizedTargetPaths(for rawPath: String) -> [String] {
+        var result: [String] = []
+        func appendUnique(_ path: String) {
+            let trimmed = stripTrailingSlash(path)
+            guard !trimmed.isEmpty else { return }
+            if !result.contains(trimmed) {
+                result.append(trimmed)
+            }
+        }
+
+        // 1. 优先用 POSIX realpath(3) 解析 /tmp -> /private/tmp、/var -> /private/var 及各类符号链接
+        if let resolved = resolveRealPath(rawPath) {
+            appendUnique(resolved)
+        } else {
+            // 若目标本身暂不可 realpath，尝试解析父目录再拼文件名
+            let url = URL(fileURLWithPath: rawPath).standardizedFileURL
+            let parent = url.deletingLastPathComponent().path
+            if let resolvedParent = resolveRealPath(parent) {
+                let joined = URL(fileURLWithPath: resolvedParent).appendingPathComponent(url.lastPathComponent).path
+                appendUnique(joined)
+            }
+        }
+
+        // 2. 同时保留 standardized 路径作为兼容匹配项
+        let standardized = URL(fileURLWithPath: rawPath).standardizedFileURL.path
+        appendUnique(standardized)
+
+        // 3. 兼容 APFS firmlink 前缀 (/System/Volumes/Data)
+        let firmlinkPrefix = "/System/Volumes/Data"
+        for existing in result {
+            if existing.hasPrefix(firmlinkPrefix + "/") {
+                appendUnique(String(existing.dropFirst(firmlinkPrefix.count)))
+            } else if existing.hasPrefix("/") {
+                appendUnique(firmlinkPrefix + existing)
+            }
+        }
+        return result
+    }
+
+    private static func resolveRealPath(_ path: String) -> String? {
+        guard let cPtr = realpath(path, nil) else { return nil }
+        defer { free(cPtr) }
+        return String(cString: cPtr)
+    }
+
+    private static func stripTrailingSlash(_ path: String) -> String {
+        guard path.count > 1 else { return path }
+        var s = path
+        while s.count > 1 && s.hasSuffix("/") {
+            s.removeLast()
+        }
+        return s
+    }
+
+    private static func pathMatchesAny(candidate: String, targets: [String]) -> Bool {
+        let normalizedCandidate = stripTrailingSlash(candidate)
+        guard !normalizedCandidate.isEmpty else { return false }
+        for target in targets {
+            if pathMatches(candidate: normalizedCandidate, target: target) {
+                return true
+            }
+        }
+        return false
     }
 
     private static func pathMatches(candidate: String, target: String) -> Bool {
         guard !candidate.isEmpty else { return false }
         if candidate == target { return true }
-        let prefix = target.hasSuffix("/") ? target : target + "/"
+        let prefix = target == "/" ? "/" : (target + "/")
         return candidate.hasPrefix(prefix)
     }
 

@@ -268,13 +268,13 @@ struct SettingsView: View {
                         } label: {
                             Label(L10n.t("清空历史", "Clear History"), systemImage: "trash")
                                 .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(.red)
+                                .foregroundStyle(TarsierPalette.danger)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 5)
-                                .background(Color.red.opacity(0.09), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                .background(TarsierPalette.dangerPillFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                        .strokeBorder(Color.red.opacity(0.22), lineWidth: 0.75)
+                                        .strokeBorder(TarsierPalette.dangerPillBorder, lineWidth: 0.75)
                                 )
                         }
                         .buttonStyle(.plain)
@@ -534,18 +534,18 @@ struct SettingsView: View {
         case .failed:
             Text(L10n.t("检测失败", "Check Failed"))
                 .font(.system(size: 10.5, weight: .semibold))
-                .foregroundStyle(.orange)
+                .foregroundStyle(TarsierPalette.warning)
                 .padding(.horizontal, 7)
                 .padding(.vertical, 1.5)
-                .background(Color.orange.opacity(0.14), in: Capsule())
+                .background(TarsierPalette.warningPillFill, in: Capsule())
 
         case .installFailed:
             Text(L10n.t("更新失败", "Update Failed"))
                 .font(.system(size: 10.5, weight: .semibold))
-                .foregroundStyle(.orange)
+                .foregroundStyle(TarsierPalette.warning)
                 .padding(.horizontal, 7)
                 .padding(.vertical, 1.5)
-                .background(Color.orange.opacity(0.14), in: Capsule())
+                .background(TarsierPalette.warningPillFill, in: Capsule())
 
         case .idle, .checking:
             EmptyView()
@@ -613,7 +613,7 @@ struct SettingsView: View {
 
     private var updateStatusSubtitleColor: Color {
         switch updateManager.status {
-        case .failed, .installFailed: return .orange
+        case .failed, .installFailed: return TarsierPalette.warning
         default: return .secondary
         }
     }
@@ -657,7 +657,7 @@ struct SettingsView: View {
             TarsierActionButton(
                 L10n.t("立即重启更新", "Restart & Update"),
                 systemImage: "arrow.clockwise.circle.fill",
-                variant: .primary(accent: TarsierPalette.cpu),
+                variant: .primary(accent: TarsierPalette.accentSolid),
                 size: .compact
             ) {
                 updateManager.presentRestartConfirmation()
@@ -674,7 +674,7 @@ struct SettingsView: View {
                     TarsierActionButton(
                         L10n.t("立即更新", "Update Now"),
                         systemImage: "arrow.down.circle.fill",
-                        variant: .primary(accent: TarsierPalette.cpu),
+                        variant: .primary(accent: TarsierPalette.accentSolid),
                         size: .compact
                     ) {
                         updateManager.startUpdate(for: release)
@@ -706,7 +706,7 @@ struct SettingsView: View {
                     TarsierActionButton(
                         L10n.t("重试更新", "Retry"),
                         systemImage: "arrow.clockwise",
-                        variant: .primary(accent: TarsierPalette.cpu),
+                        variant: .primary(accent: TarsierPalette.accentSolid),
                         size: .compact
                     ) {
                         updateManager.startUpdate(for: release)
@@ -958,7 +958,7 @@ private struct SettingsMenuBarLivePreview: View {
                         let temp = monitor.cpu.temperatureC ?? 46
                         Text(String(format: "%.0f°C", temp))
                             .font(.system(size: 11.5, weight: .medium).monospacedDigit())
-                            .foregroundStyle(temp >= 82 ? .red : (temp >= 68 ? .orange : .secondary))
+                            .foregroundStyle(temp >= 82 ? TarsierPalette.danger : (temp >= 68 ? TarsierPalette.warning : .secondary))
                     }
 
                     if settings.showMenuBarMemory {

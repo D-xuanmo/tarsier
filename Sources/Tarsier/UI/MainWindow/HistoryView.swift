@@ -109,8 +109,8 @@ struct HistoryView: View {
                             SmoothWaveChart(
                                 primary: samples.map(\.cpuPercent),
                                 secondary: samples.map(\.memPercent),
-                                primaryColor: .blue,
-                                secondaryColor: .purple,
+                                primaryColor: TarsierPalette.cpu,
+                                secondaryColor: TarsierPalette.memory,
                                 maxValue: 100,
                                 showGrid: true
                             )
@@ -121,7 +121,7 @@ struct HistoryView: View {
                                     path.move(to: CGPoint(x: x, y: 0))
                                     path.addLine(to: CGPoint(x: x, y: geo.size.height))
                                 }
-                                .stroke(Color.red, lineWidth: 1.8)
+                                .stroke(TarsierPalette.danger, lineWidth: 1.8)
                                 .contentShape(Rectangle())
                                 .gesture(
                                     DragGesture(minimumDistance: 0)
@@ -144,8 +144,8 @@ struct HistoryView: View {
                         }
 
                         HStack(spacing: 16) {
-                            Label("CPU %", systemImage: "circle.fill").foregroundStyle(.blue)
-                            Label(L10n.t("内存 %", "Memory %"), systemImage: "circle.fill").foregroundStyle(.purple)
+                            Label("CPU %", systemImage: "circle.fill").foregroundStyle(TarsierPalette.cpu)
+                            Label(L10n.t("内存 %", "Memory %"), systemImage: "circle.fill").foregroundStyle(TarsierPalette.memory)
                             Spacer()
                             Text(L10n.t("点击或拖动曲线查看对应时刻的 Top 进程", "Click or drag on the chart to inspect top processes at that moment")).foregroundStyle(.secondary)
                         }
@@ -160,10 +160,10 @@ struct HistoryView: View {
                                 Text(L10n.t("时刻快照 · \(Self.timeFormatter.string(from: cur.timestamp))", "Snapshot · \(Self.timeFormatter.string(from: cur.timestamp))"))
                                     .font(.system(size: 13, weight: .semibold))
                                 LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
-                                    snapCell("CPU", String(format: "%.1f%%", cur.cpuPercent), .blue)
-                                    snapCell(L10n.t("内存", "Memory"), String(format: "%.1f%%", cur.memPercent), .purple)
-                                    snapCell("GPU", String(format: "%.0f%%", cur.gpuPercent), .pink)
-                                    snapCell(L10n.t("磁盘", "Disk"), String(format: "%.1f MB/s", cur.diskMBs), .orange)
+                                    snapCell("CPU", String(format: "%.1f%%", cur.cpuPercent), TarsierPalette.cpu)
+                                    snapCell(L10n.t("内存", "Memory"), String(format: "%.1f%%", cur.memPercent), TarsierPalette.memory)
+                                    snapCell("GPU", String(format: "%.0f%%", cur.gpuPercent), TarsierPalette.gpu)
+                                    snapCell(L10n.t("磁盘", "Disk"), String(format: "%.1f MB/s", cur.diskMBs), TarsierPalette.disk)
                                 }
                             }
                             .padding(14)
@@ -187,7 +187,7 @@ struct HistoryView: View {
                                         Spacer()
                                         Text(String(format: "CPU %.1f%%", tp.cpuPercent))
                                             .font(.system(size: 12, weight: .semibold).monospacedDigit())
-                                            .foregroundStyle(.blue)
+                                            .foregroundStyle(TarsierPalette.cpu)
                                         Text(ByteFormat.memoryCompact(tp.memoryBytes))
                                             .font(.system(size: 12).monospacedDigit())
                                             .foregroundStyle(.secondary)

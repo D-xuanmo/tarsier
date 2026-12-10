@@ -5,8 +5,10 @@ final class CPUAndMemoryCollector {
     private var previousTicks: [(user: UInt64, system: UInt64, idle: UInt64, nice: UInt64)] = []
     private let brandName: String
     private let architecture: String
+    private let totalCoreCount: Int
     private let pCoreCount: Int
     private let eCoreCount: Int
+    private let clusterTemplates: [CPUCoreCluster]
     private let totalMemoryBytes: UInt64
     private let pL1I: UInt64
     private let pL1D: UInt64
@@ -19,27 +21,41 @@ final class CPUAndMemoryCollector {
     init() {
         self.brandName = Self.readSysctlString("machdep.cpu.brand_string") ?? "Apple Silicon"
         self.architecture = Self.readSysctlString("hw.machine") ?? "arm64"
-        let p = Self.readSysctlInt("hw.perflevel0.logicalcpu")
-        let e = Self.readSysctlInt("hw.perflevel1.logicalcpu")
-        let total = ProcessInfo.processInfo.processorCount
-        if p > 0 || e > 0 {
-            self.pCoreCount = p
-            self.eCoreCount = e
+        let total = max(1, ProcessInfo.processInfo.processorCount)
+        self.totalCoreCount = total
+
+        let globalL1I = Self.readSysctlUInt64("hw.l1icachesize")
+        let globalL1D = Self.readSysctlUInt64("hw.l1dcachesize")
+        let globalL2 = Self.readSysctlUInt64("hw.l2cachesize")
+
+        let detectedClusters = Self.detectCoreClusters(
+            totalLogicalCores: total,
+            globalL1I: globalL1I,
+            globalL1D: globalL1D,
+            globalL2: globalL2
+        )
+        self.clusterTemplates = detectedClusters
+
+        if detectedClusters.count > 1 {
+            let effCores = detectedClusters.filter { $0.kind == .efficiency }.reduce(0) { $0 + $1.coreCount }
+            let perfCores = detectedClusters.filter { $0.kind != .efficiency }.reduce(0) { $0 + $1.coreCount }
+            self.pCoreCount = perfCores
+            self.eCoreCount = effCores
         } else {
             self.pCoreCount = total
             self.eCoreCount = 0
         }
+
         self.totalMemoryBytes = ProcessInfo.processInfo.physicalMemory
 
-        let l1i0 = Self.readSysctlUInt64("hw.perflevel0.l1icachesize")
-        let l1d0 = Self.readSysctlUInt64("hw.perflevel0.l1dcachesize")
-        let l20 = Self.readSysctlUInt64("hw.perflevel0.l2cachesize")
-        self.pL1I = l1i0 > 0 ? l1i0 : Self.readSysctlUInt64("hw.l1icachesize")
-        self.pL1D = l1d0 > 0 ? l1d0 : Self.readSysctlUInt64("hw.l1dcachesize")
-        self.pL2 = l20 > 0 ? l20 : Self.readSysctlUInt64("hw.l2cachesize")
-        self.eL1I = Self.readSysctlUInt64("hw.perflevel1.l1icachesize")
-        self.eL1D = Self.readSysctlUInt64("hw.perflevel1.l1dcachesize")
-        self.eL2 = Self.readSysctlUInt64("hw.perflevel1.l2cachesize")
+        let primaryPerfCluster = detectedClusters.first(where: { $0.kind != .efficiency }) ?? detectedClusters.first
+        let efficiencyCluster = detectedClusters.first(where: { $0.kind == .efficiency })
+        self.pL1I = (primaryPerfCluster?.l1ICacheBytes ?? 0) > 0 ? (primaryPerfCluster?.l1ICacheBytes ?? 0) : globalL1I
+        self.pL1D = (primaryPerfCluster?.l1DCacheBytes ?? 0) > 0 ? (primaryPerfCluster?.l1DCacheBytes ?? 0) : globalL1D
+        self.pL2 = (primaryPerfCluster?.l2CacheBytes ?? 0) > 0 ? (primaryPerfCluster?.l2CacheBytes ?? 0) : globalL2
+        self.eL1I = efficiencyCluster?.l1ICacheBytes ?? 0
+        self.eL1D = efficiencyCluster?.l1DCacheBytes ?? 0
+        self.eL2 = efficiencyCluster?.l2CacheBytes ?? 0
         self.bootTimestamp = Self.readBootTimestamp()
     }
 
@@ -58,9 +74,12 @@ final class CPUAndMemoryCollector {
 
         guard kr == KERN_SUCCESS, let info = cpuInfo else {
             return CPUMetrics(
+                totalCoreCount: totalCoreCount,
                 performanceCoreCount: pCoreCount,
                 efficiencyCoreCount: eCoreCount,
-                brandName: brandName
+                clusters: clusterTemplates,
+                brandName: brandName,
+                architecture: architecture
             )
         }
 
@@ -112,19 +131,42 @@ final class CPUAndMemoryCollector {
         let totalPct = min(100, userPct + sysPct)
         let idlePct = max(0, 100.0 - totalPct)
 
-        // Apple Silicon 上通常前 eCoreCount 或后 eCoreCount，根据 macOS 拓扑：
-        // perflevel1 (E-cores) 往往排在索引 0..<eCoreCount，perflevel0 (P-cores) 排在后续；
-        // 但部分机型相反，这里按标准 Apple Silicon 拓扑分段，并在展示上区分 P/E 组。
-        var eAvg = 0.0
-        var pAvg = 0.0
-        if eCoreCount > 0 && pCoreCount > 0 && coreUsages.count >= (eCoreCount + pCoreCount) {
-            let eSlice = coreUsages[0..<eCoreCount]
-            let pSlice = coreUsages[eCoreCount..<(eCoreCount + pCoreCount)]
-            eAvg = eSlice.reduce(0, +) / Double(eSlice.count)
-            pAvg = pSlice.reduce(0, +) / Double(pSlice.count)
+        // 按 hw.perflevel0..N 拓扑映射各集群平均利用率：
+        // macOS Apple Silicon 上 host_processor_info 的索引顺序通常为 Efficiency 集群在前（0..<eCount），
+        // 其余更高性能集群（如 Super / Performance）按 perflevel0.. 依次排在后续索引。
+        var liveClusters = clusterTemplates
+        let clusterTotalCores = liveClusters.reduce(0) { $0 + $1.coreCount }
+        var eWeightedSum = 0.0
+        var eWeightCount = 0
+        var pWeightedSum = 0.0
+        var pWeightCount = 0
+
+        if liveClusters.count > 1 && clusterTotalCores == count {
+            for idx in liveClusters.indices {
+                let range = liveClusters[idx].coreRange
+                guard range.lowerBound >= 0, range.upperBound <= count, !range.isEmpty else { continue }
+                let slice = coreUsages[range]
+                let avg = slice.reduce(0, +) / Double(slice.count)
+                liveClusters[idx].averageUsage = avg
+                if liveClusters[idx].kind == .efficiency {
+                    eWeightedSum += avg * Double(slice.count)
+                    eWeightCount += slice.count
+                } else {
+                    pWeightedSum += avg * Double(slice.count)
+                    pWeightCount += slice.count
+                }
+            }
         } else if !coreUsages.isEmpty {
-            pAvg = coreUsages.reduce(0, +) / Double(coreUsages.count)
+            let overallAvg = coreUsages.reduce(0, +) / Double(coreUsages.count)
+            if liveClusters.count == 1 {
+                liveClusters[0].averageUsage = overallAvg
+            }
+            pWeightedSum = overallAvg
+            pWeightCount = 1
         }
+
+        let eAvg = eWeightCount > 0 ? (eWeightedSum / Double(eWeightCount)) : 0.0
+        let pAvg = pWeightCount > 0 ? (pWeightedSum / Double(pWeightCount)) : 0.0
 
         var loads = [Double](repeating: 0, count: 3)
         getloadavg(&loads, 3)
@@ -138,8 +180,10 @@ final class CPUAndMemoryCollector {
             systemUsage: sysPct,
             idleUsage: idlePct,
             coreUsages: coreUsages,
+            totalCoreCount: max(count, totalCoreCount),
             performanceCoreCount: pCoreCount,
             efficiencyCoreCount: eCoreCount,
+            clusters: liveClusters,
             brandName: brandName,
             architecture: architecture,
             pCoreAverage: pAvg,
@@ -197,16 +241,24 @@ final class CPUAndMemoryCollector {
             swapTotal = swapUsage.xsu_total
         }
 
-        let pressureRaw = Self.readSysctlInt("kern.memorystatus_vm_pressure_level")
         let pressure: MemoryPressureLevel
-        switch pressureRaw {
-        case 4: pressure = .critical
-        case 2: pressure = .warning
-        default:
-            let pct = totalMemoryBytes > 0 ? Double(usedBytes) / Double(totalMemoryBytes) : 0
-            if pct > 0.88 { pressure = .critical }
-            else if pct > 0.74 { pressure = .warning }
-            else { pressure = .normal }
+        if let pressureRaw = Self.readSysctlIntOptional("kern.memorystatus_vm_pressure_level") {
+            switch pressureRaw {
+            case 4:
+                pressure = .critical
+            case 2:
+                pressure = .warning
+            case 1:
+                pressure = .normal
+            default:
+                if pressureRaw > 4 {
+                    pressure = .critical
+                } else {
+                    pressure = Self.fallbackMemoryPressure(usedBytes: usedBytes, totalMemoryBytes: totalMemoryBytes)
+                }
+            }
+        } else {
+            pressure = Self.fallbackMemoryPressure(usedBytes: usedBytes, totalMemoryBytes: totalMemoryBytes)
         }
 
         return MemoryMetrics(
@@ -239,11 +291,118 @@ final class CPUAndMemoryCollector {
         return String(cString: buf).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private static func readSysctlInt(_ name: String) -> Int {
+    private static func detectCoreClusters(
+        totalLogicalCores: Int,
+        globalL1I: UInt64,
+        globalL1D: UInt64,
+        globalL2: UInt64
+    ) -> [CPUCoreCluster] {
+        let reportedLevels = Self.readSysctlInt("hw.nperflevels")
+        let levelProbeCount = reportedLevels > 0 ? reportedLevels : 2
+
+        var rawClusters: [CPUCoreCluster] = []
+        for level in 0..<levelProbeCount {
+            let coreCount = Self.readSysctlInt("hw.perflevel\(level).logicalcpu")
+            guard coreCount > 0 else { continue }
+            let rawName = Self.readSysctlString("hw.perflevel\(level).name") ?? ""
+            let l1i = Self.readSysctlUInt64("hw.perflevel\(level).l1icachesize")
+            let l1d = Self.readSysctlUInt64("hw.perflevel\(level).l1dcachesize")
+            let l2 = Self.readSysctlUInt64("hw.perflevel\(level).l2cachesize")
+            rawClusters.append(CPUCoreCluster(
+                perfLevel: level,
+                rawName: rawName,
+                kind: .standard,
+                coreCount: coreCount,
+                coreRangeStart: 0,
+                l1ICacheBytes: l1i,
+                l1DCacheBytes: l1d,
+                l2CacheBytes: l2
+            ))
+        }
+
+        if rawClusters.isEmpty {
+            return [CPUCoreCluster(
+                perfLevel: 0,
+                rawName: "Standard",
+                kind: .standard,
+                coreCount: totalLogicalCores,
+                coreRangeStart: 0,
+                l1ICacheBytes: globalL1I,
+                l1DCacheBytes: globalL1D,
+                l2CacheBytes: globalL2
+            )]
+        }
+
+        let levelCount = rawClusters.count
+        for i in rawClusters.indices {
+            rawClusters[i].kind = Self.classifyClusterKind(
+                rawName: rawClusters[i].rawName,
+                perfLevel: rawClusters[i].perfLevel,
+                totalLevels: levelCount
+            )
+            if levelCount == 1 {
+                if rawClusters[i].l1ICacheBytes == 0 { rawClusters[i].l1ICacheBytes = globalL1I }
+                if rawClusters[i].l1DCacheBytes == 0 { rawClusters[i].l1DCacheBytes = globalL1D }
+                if rawClusters[i].l2CacheBytes == 0 { rawClusters[i].l2CacheBytes = globalL2 }
+            }
+        }
+
+        // Apple Silicon（两档 M1-M5 与三档 M6 等）上 host_processor_info 的核心索引排布：
+        // Efficiency 集群位于低位索引 0..<eCount，其后按 perflevel0..N 排布 Super / Performance 集群。
+        if levelCount > 1 {
+            var nextIndex = 0
+            for i in rawClusters.indices where rawClusters[i].kind == .efficiency {
+                rawClusters[i].coreRangeStart = nextIndex
+                nextIndex += rawClusters[i].coreCount
+            }
+            for i in rawClusters.indices where rawClusters[i].kind != .efficiency {
+                rawClusters[i].coreRangeStart = nextIndex
+                nextIndex += rawClusters[i].coreCount
+            }
+        }
+
+        return rawClusters
+    }
+
+    private static func classifyClusterKind(rawName: String, perfLevel: Int, totalLevels: Int) -> CPUClusterKind {
+        let lower = rawName.lowercased()
+        if lower.contains("super") {
+            return .superCore
+        }
+        if lower.contains("efficiency") || lower.contains("eff") {
+            return .efficiency
+        }
+        if lower.contains("performance") || lower.contains("perf") {
+            return .performance
+        }
+        if totalLevels <= 1 {
+            return .standard
+        }
+        if perfLevel == totalLevels - 1 {
+            return .efficiency
+        }
+        if totalLevels >= 3 && perfLevel == 0 {
+            return .superCore
+        }
+        return .performance
+    }
+
+    private static func fallbackMemoryPressure(usedBytes: UInt64, totalMemoryBytes: UInt64) -> MemoryPressureLevel {
+        let pct = totalMemoryBytes > 0 ? Double(usedBytes) / Double(totalMemoryBytes) : 0
+        if pct > 0.88 { return .critical }
+        if pct > 0.74 { return .warning }
+        return .normal
+    }
+
+    private static func readSysctlIntOptional(_ name: String) -> Int? {
         var val: Int32 = 0
         var size = MemoryLayout<Int32>.size
-        guard sysctlbyname(name, &val, &size, nil, 0) == 0 else { return 0 }
+        guard sysctlbyname(name, &val, &size, nil, 0) == 0 else { return nil }
         return Int(val)
+    }
+
+    private static func readSysctlInt(_ name: String) -> Int {
+        readSysctlIntOptional(name) ?? 0
     }
 
     private static func readSysctlUInt64(_ name: String) -> UInt64 {

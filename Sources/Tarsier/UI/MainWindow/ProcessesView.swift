@@ -305,8 +305,8 @@ struct ProcessesView: View {
     }
 
     private var cpuFooterLeft: String {
-        if monitor.cpu.efficiencyCoreCount > 0 {
-            return String(format: "P %.0f%% · E %.0f%%", monitor.cpu.pCoreAverage, monitor.cpu.eCoreAverage)
+        if let summary = monitor.cpu.compactClusterUsageSummary {
+            return summary
         }
         return L10n.format("用户 %.0f%% · 内核 %.0f%%", "User %.0f%% · Sys %.0f%%", monitor.cpu.userUsage, monitor.cpu.systemUsage)
     }
@@ -321,15 +321,15 @@ struct ProcessesView: View {
     private var memoryPressureColor: Color {
         switch monitor.memory.pressure {
         case .normal: return TarsierPalette.battery
-        case .warning: return .orange
-        case .critical: return .red
+        case .warning: return TarsierPalette.warning
+        case .critical: return TarsierPalette.danger
         }
     }
 
     private func temperatureColor(_ tempC: Double?) -> Color {
         guard let tempC else { return .secondary }
-        if tempC >= 82 { return .red }
-        if tempC >= 68 { return .orange }
+        if tempC >= 82 { return TarsierPalette.danger }
+        if tempC >= 68 { return TarsierPalette.warning }
         return .secondary
     }
 
@@ -372,16 +372,16 @@ struct ProcessesView: View {
                                 .font(.system(size: 8.5, weight: .bold))
                         }
                     }
-                    .foregroundStyle(onlyHighLoad ? Color.white : Color.orange)
+                    .foregroundStyle(onlyHighLoad ? Color.white : TarsierPalette.warning)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 3.5)
                     .background(
-                        onlyHighLoad ? Color.orange : Color.orange.opacity(0.14),
+                        onlyHighLoad ? TarsierPalette.warningSolid : TarsierPalette.warningPillFill,
                         in: Capsule()
                     )
                     .overlay(
                         Capsule()
-                            .strokeBorder(Color.orange.opacity(0.30), lineWidth: 0.75)
+                            .strokeBorder(TarsierPalette.warningPillBorder, lineWidth: 0.75)
                     )
                 }
                 .buttonStyle(.plain)
@@ -625,8 +625,8 @@ struct ProcessesView: View {
                             .font(.system(size: 9, weight: .semibold))
                             .padding(.horizontal, 4)
                             .padding(.vertical, 1)
-                            .background(Color.orange.opacity(0.15), in: RoundedRectangle(cornerRadius: 4))
-                            .foregroundStyle(.orange)
+                            .background(TarsierPalette.warningPillFill, in: RoundedRectangle(cornerRadius: 4))
+                            .foregroundStyle(TarsierPalette.warning)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -766,8 +766,8 @@ struct ProcessesView: View {
                         .font(.system(size: 9, weight: .semibold))
                         .padding(.horizontal, 4)
                         .padding(.vertical, 1)
-                        .background(Color.orange.opacity(0.15), in: RoundedRectangle(cornerRadius: 4))
-                        .foregroundStyle(.orange)
+                        .background(TarsierPalette.warningPillFill, in: RoundedRectangle(cornerRadius: 4))
+                        .foregroundStyle(TarsierPalette.warning)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -902,7 +902,7 @@ struct ProcessesView: View {
 
                     // 调度属性标签
                     HStack(spacing: 6) {
-                        inspectorChip(L10n.t("架构 \(proc.architecture.localizedTitle)", "Arch \(proc.architecture.localizedTitle)"), accent: proc.architecture == .rosetta ? .orange : .secondary)
+                        inspectorChip(L10n.t("架构 \(proc.architecture.localizedTitle)", "Arch \(proc.architecture.localizedTitle)"), accent: proc.architecture == .rosetta ? TarsierPalette.warning : .secondary)
                         inspectorChip("Nice \(proc.niceValue)", accent: .secondary)
                         if proc.isEfficiencyMode {
                             inspectorChip("E-Core", accent: TarsierPalette.battery)
@@ -991,17 +991,17 @@ struct ProcessesView: View {
                     .font(.system(size: 11, weight: .medium))
                     .lineLimit(1)
             }
-            .foregroundStyle(destructive ? Color.red : Color.primary.opacity(0.88))
+            .foregroundStyle(destructive ? TarsierPalette.danger : Color.primary.opacity(0.88))
             .padding(.horizontal, 8)
             .padding(.vertical, 6.5)
             .frame(maxWidth: .infinity)
             .background(
-                destructive ? Color.red.opacity(0.10) : TarsierPalette.subtleSurface,
+                destructive ? TarsierPalette.dangerPillFill : TarsierPalette.subtleSurface,
                 in: RoundedRectangle(cornerRadius: 7.5, style: .continuous)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 7.5, style: .continuous)
-                    .strokeBorder(destructive ? Color.red.opacity(0.22) : TarsierPalette.hairline, lineWidth: 0.75)
+                    .strokeBorder(destructive ? TarsierPalette.dangerPillBorder : TarsierPalette.hairline, lineWidth: 0.75)
             )
         }
         .buttonStyle(.plain)

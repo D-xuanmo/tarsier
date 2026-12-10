@@ -195,7 +195,11 @@ private struct MainSidebarRailView: View {
                         .frame(width: 22, height: 22)
                     Image(systemName: tab.symbolName)
                         .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
-                        .foregroundStyle(isSelected ? Color.white : accent)
+                        .foregroundStyle(
+                            isSelected
+                                ? (colorScheme == .dark ? Color(red: 0.08, green: 0.09, blue: 0.12) : Color.white)
+                                : accent
+                        )
                 }
 
                 Text(tab.localizedTitle)
@@ -258,7 +262,7 @@ private struct MainSidebarRailView: View {
     // MARK: - Helpers
 
     private var chipBrief: String {
-        let cores = monitor.cpu.performanceCoreCount + monitor.cpu.efficiencyCoreCount
+        let cores = monitor.cpu.resolvedTotalCoreCount
         if cores > 0 {
             return L10n.t("\(monitor.cpu.brandName) · \(cores)核", "\(monitor.cpu.brandName) · \(cores)-Core")
         }
@@ -269,7 +273,7 @@ private struct MainSidebarRailView: View {
         switch tab {
         case .processes: return TarsierPalette.cpu
         case .performance: return TarsierPalette.memory
-        case .connections: return Color(red: 0.16, green: 0.62, blue: 0.90)
+        case .connections: return TarsierPalette.connections
         case .fileLocks: return TarsierPalette.disk
         case .history: return TarsierPalette.network
         case .startup: return TarsierPalette.battery

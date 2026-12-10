@@ -19,7 +19,7 @@ struct FileLocksView: View {
                 VStack(spacing: 10) {
                     Image(systemName: "lock.open.desktopcomputer")
                         .font(.system(size: 28))
-                        .foregroundStyle(Color.accentColor)
+                        .foregroundStyle(TarsierPalette.accent)
                     Text(L10n.t("将任意文件、文件夹或无法推出的外接硬盘拖放到这里", "Drop any file, folder, or un-ejectable external drive here"))
                         .font(.system(size: 14, weight: .semibold))
                     Text(L10n.t("快速查找正在使用该文件或文件夹的进程，方便安全解除占用", "Quickly find processes holding a file or folder open so you can release them safely"))
@@ -29,7 +29,7 @@ struct FileLocksView: View {
                         TarsierActionButton(
                             L10n.t("选择文件 / 文件夹", "Choose File / Folder"),
                             systemImage: "folder.badge.plus",
-                            variant: .primary(accent: TarsierPalette.cpu)
+                            variant: .primary(accent: TarsierPalette.accentSolid)
                         ) {
                             openFileDialog()
                         }
@@ -47,12 +47,12 @@ struct FileLocksView: View {
                 .background(
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
                         .strokeBorder(
-                            isDropTargeted ? Color.accentColor : Color.primary.opacity(0.22),
+                            isDropTargeted ? TarsierPalette.accent : Color.primary.opacity(0.22),
                             style: StrokeStyle(lineWidth: 2, dash: [6, 5])
                         )
                         .background(
                             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .fill(isDropTargeted ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.03))
+                                .fill(isDropTargeted ? TarsierPalette.accentPillFill : Color.primary.opacity(0.03))
                         )
                 )
                 .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
@@ -95,11 +95,42 @@ struct FileLocksView: View {
                             }
                             .padding(.vertical, 12)
                         } else if fileLocksState.fileLocks.isEmpty {
-                            Label(L10n.t("未发现占用进程，可安全删除或推出磁盘", "No locking processes found — safe to delete or eject"), systemImage: "checkmark.circle.fill")
-                                .foregroundStyle(.green)
-                                .font(.system(size: 13, weight: .medium))
-                                .padding(.vertical, 12)
+                            if let diag = fileLocksState.scanDiagnostics, diag.hasIncompleteCoverage {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Label(
+                                        L10n.t(
+                                            "未发现可读取的占用进程，但部分进程或文件描述符无法访问，请谨慎删除或推出",
+                                            "No accessible locking processes found, but some processes or file descriptors could not be read"
+                                        ),
+                                        systemImage: "exclamationmark.triangle.fill"
+                                    )
+                                    .foregroundStyle(TarsierPalette.warning)
+                                    .font(.system(size: 12.5, weight: .medium))
+
+                                    Text(diagnosticsSummary(diag))
+                                        .font(.system(size: 11).monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                .padding(.vertical, 10)
+                            } else {
+                                VStack(alignment: .leading, spacing: 5) {
+                                    Label(L10n.t("未发现占用进程，可安全删除或推出磁盘", "No locking processes found — safe to delete or eject"), systemImage: "checkmark.circle.fill")
+                                        .foregroundStyle(TarsierPalette.success)
+                                        .font(.system(size: 13, weight: .medium))
+                                    if let diag = fileLocksState.scanDiagnostics, diag.hasPartialSkips {
+                                        Text(diagnosticsSummary(diag))
+                                            .font(.system(size: 11).monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                .padding(.vertical, 10)
+                            }
                         } else {
+                            if let diag = fileLocksState.scanDiagnostics, (diag.totalSkippedProcesses > 0 || diag.failedVnodeFds > 0) {
+                                Text(diagnosticsSummary(diag))
+                                    .font(.system(size: 11).monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
                             ForEach(fileLocksState.fileLocks) { lock in
                                 HStack(spacing: 10) {
                                     Image(nsImage: monitor.icon(for: nil, executablePath: lock.executablePath))
@@ -130,6 +161,22 @@ struct FileLocksView: View {
             }
             .padding(18)
         }
+    }
+
+    private func diagnosticsSummary(_ diag: FileLockScanDiagnostics) -> String {
+        var parts: [String] = [
+            L10n.t("已检查 \(diag.inspectedProcesses)/\(diag.totalProcesses) 个进程", "Inspected \(diag.inspectedProcesses)/\(diag.totalProcesses) processes")
+        ]
+        if diag.skippedOwnUserProcesses > 0 {
+            parts.append(L10n.t("\(diag.skippedOwnUserProcesses) 个当前用户进程读取受限", "\(diag.skippedOwnUserProcesses) user processes unreadable"))
+        }
+        if diag.skippedOtherUserProcesses > 0 {
+            parts.append(L10n.t("跳过 \(diag.skippedOtherUserProcesses) 个系统/其他用户进程", "\(diag.skippedOtherUserProcesses) system/other-user processes skipped"))
+        }
+        if diag.failedVnodeFds > 0 {
+            parts.append(L10n.t("\(diag.failedVnodeFds) 个文件描述符读取失败", "\(diag.failedVnodeFds) file descriptors failed"))
+        }
+        return parts.joined(separator: " · ")
     }
 
     private func openFileDialog() {

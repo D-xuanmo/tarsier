@@ -3,7 +3,7 @@ import SwiftUI
 /// 统一的现代化操作按钮（对齐进程详情与设置页的清透圆角规范，替代生硬的系统原生按钮）
 struct TarsierActionButton: View {
     enum Variant {
-        case primary(accent: Color = TarsierPalette.cpu)
+        case primary(accent: Color = TarsierPalette.accentSolid)
         case secondary
         case destructive
         case destructiveProminent
@@ -87,7 +87,7 @@ struct TarsierActionButton: View {
         case .secondary:
             return .primary.opacity(effectiveHover ? 0.96 : 0.84)
         case .destructive:
-            return .red
+            return TarsierPalette.danger
         }
     }
 
@@ -99,11 +99,11 @@ struct TarsierActionButton: View {
         case .primary(let accent):
             return accent.opacity(effectiveHover ? 0.88 : 1.0)
         case .destructiveProminent:
-            return Color.red.opacity(effectiveHover ? 0.88 : 1.0)
+            return TarsierPalette.dangerSolid.opacity(effectiveHover ? 0.88 : 1.0)
         case .secondary:
             return effectiveHover ? TarsierPalette.hoverSurface : TarsierPalette.subtleSurface
         case .destructive:
-            return Color.red.opacity(effectiveHover ? (colorScheme == .dark ? 0.20 : 0.14) : (colorScheme == .dark ? 0.13 : 0.085))
+            return effectiveHover ? TarsierPalette.dangerPillHoverFill : TarsierPalette.dangerPillFill
         }
     }
 
@@ -115,11 +115,11 @@ struct TarsierActionButton: View {
         case .primary(let accent):
             return accent.opacity(colorScheme == .dark ? 0.35 : 0.18)
         case .destructiveProminent:
-            return Color.red.opacity(0.25)
+            return TarsierPalette.dangerSolid.opacity(0.28)
         case .secondary:
             return TarsierPalette.hairline
         case .destructive:
-            return Color.red.opacity(effectiveHover ? 0.34 : 0.22)
+            return TarsierPalette.dangerPillBorder
         }
     }
 
@@ -129,7 +129,7 @@ struct TarsierActionButton: View {
         case .primary(let accent):
             return accent.opacity(colorScheme == .dark ? 0.28 : 0.22)
         case .destructiveProminent:
-            return Color.red.opacity(0.20)
+            return TarsierPalette.dangerSolid.opacity(0.22)
         case .secondary, .destructive:
             return .clear
         }
@@ -195,7 +195,7 @@ struct TarsierIconButton: View {
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(
                     destructive
-                        ? (isHovered ? Color.red : Color.secondary)
+                        ? (isHovered ? TarsierPalette.danger : Color.secondary)
                         : (isHovered ? Color.primary : Color.secondary)
                 )
                 .frame(width: size, height: size)
@@ -203,14 +203,14 @@ struct TarsierIconButton: View {
                     RoundedRectangle(cornerRadius: 7, style: .continuous)
                         .fill(
                             isHovered
-                                ? (destructive ? Color.red.opacity(colorScheme == .dark ? 0.18 : 0.11) : TarsierPalette.hoverSurface)
+                                ? (destructive ? TarsierPalette.dangerPillFill : TarsierPalette.hoverSurface)
                                 : TarsierPalette.subtleSurface.opacity(0.75)
                         )
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 7, style: .continuous)
                         .strokeBorder(
-                            isHovered && destructive ? Color.red.opacity(0.24) : TarsierPalette.hairline,
+                            isHovered && destructive ? TarsierPalette.dangerPillBorder : TarsierPalette.hairline,
                             lineWidth: 0.75
                         )
                 )
