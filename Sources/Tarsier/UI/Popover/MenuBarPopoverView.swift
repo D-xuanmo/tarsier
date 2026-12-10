@@ -64,6 +64,14 @@ struct MenuBarPopoverView: View {
             monitor.setPopoverShowingPorts(newTab == .ports)
         }
         .onChange(of: updateManager.status) { _, newStatus in
+            if case .installFailed(let release, let error) = newStatus {
+                awaitingManualUpdateCheck = false
+                monitor.showToast(L10n.t(
+                    "更新 v\(release.version) 失败：\(error.localizedMessage)",
+                    "Update v\(release.version) failed: \(error.localizedMessage)"
+                ))
+                return
+            }
             guard awaitingManualUpdateCheck else { return }
             switch newStatus {
             case .upToDate(let latest, _, let note):
@@ -79,8 +87,14 @@ struct MenuBarPopoverView: View {
             case .updateAvailable(let release, _):
                 awaitingManualUpdateCheck = false
                 monitor.showToast(L10n.t(
-                    "发现新版本 v\(release.version)，再点更新图标前往下载",
-                    "Update v\(release.version) available — click the update icon to download"
+                    "发现新版本 v\(release.version)，再点更新图标开始下载",
+                    "Update v\(release.version) available — click again to download"
+                ))
+            case .readyToInstall(let staged):
+                awaitingManualUpdateCheck = false
+                monitor.showToast(L10n.t(
+                    "新版本 v\(staged.release.version) 已下载就绪，点击更新图标重启",
+                    "v\(staged.release.version) ready — click update icon to restart"
                 ))
             case .failed(let error, _):
                 awaitingManualUpdateCheck = false
@@ -88,7 +102,7 @@ struct MenuBarPopoverView: View {
                     "检查更新失败：\(error.localizedMessage)",
                     "Update check failed: \(error.localizedMessage)"
                 ))
-            case .idle, .checking:
+            case .idle, .checking, .downloading, .preparing, .installing, .installFailed:
                 break
             }
         }
@@ -150,21 +164,25 @@ struct MenuBarPopoverView: View {
             .help(L10n.t("展开完整主窗口", "Open Main Window"))
 
             Button {
-                if updateManager.hasUpdateAvailable {
-                    onOpenMainWindow(.settings, nil)
-                } else if !updateManager.isChecking {
-                    awaitingManualUpdateCheck = true
-                    monitor.showToast(L10n.t("正在检查更新...", "Checking for updates..."))
-                    updateManager.checkForUpdates(userInitiated: true)
-                }
+                handleUpdateButtonTap()
             } label: {
                 ZStack(alignment: .bottomLeading) {
                     Group {
-                        if updateManager.isChecking {
+                        if case .downloading(_, let progress, _, _) = updateManager.status, let progress {
+                            ZStack {
+                                Circle()
+                                    .stroke(Color.primary.opacity(0.14), lineWidth: 2)
+                                Circle()
+                                    .trim(from: 0, to: max(0.06, progress))
+                                    .stroke(TarsierPalette.update, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                                    .rotationEffect(.degrees(-90))
+                            }
+                            .frame(width: 13, height: 13)
+                        } else if updateManager.isChecking || updateManager.isUpdating {
                             ProgressView()
                                 .controlSize(.mini)
                         } else {
-                            Image(systemName: "arrow.triangle.2.circlepath")
+                            Image(systemName: updateManager.isReadyToInstall ? "arrow.clockwise.circle" : "arrow.triangle.2.circlepath")
                                 .font(.system(size: 11.5, weight: .medium))
                         }
                     }
@@ -172,10 +190,14 @@ struct MenuBarPopoverView: View {
                     .foregroundStyle(updateManager.hasUpdateAvailable ? Color.primary : Color.secondary)
                     .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
 
-                    if updateManager.hasUpdateAvailable {
+                    if updateManager.shouldShowUpdateDot {
                         Circle()
-                            .fill(Color.red)
-                            .frame(width: 6, height: 6)
+                            .fill(TarsierPalette.update)
+                            .frame(width: 6.5, height: 6.5)
+                            .overlay(
+                                Circle()
+                                    .strokeBorder(Color.black.opacity(colorScheme == .dark ? 0.35 : 0.14), lineWidth: 0.5)
+                            )
                             .offset(x: 3.5, y: -3.5)
                     }
                 }
@@ -689,14 +711,54 @@ struct MenuBarPopoverView: View {
 
     // MARK: - Helpers
 
+    private func handleUpdateButtonTap() {
+        switch updateManager.status {
+        case .readyToInstall:
+            updateManager.presentRestartConfirmation()
+        case .updateAvailable(let release, _), .installFailed(let release, _):
+            if release.supportsInAppUpdate {
+                monitor.showToast(L10n.t("正在下载新版本 v\(release.version)...", "Downloading v\(release.version)..."))
+                updateManager.startUpdate(for: release)
+            } else {
+                updateManager.openReleasePage(for: release)
+            }
+        case .downloading, .preparing, .installing:
+            onOpenMainWindow(.settings, nil)
+        case .checking:
+            break
+        default:
+            awaitingManualUpdateCheck = true
+            monitor.showToast(L10n.t("正在检查更新...", "Checking for updates..."))
+            updateManager.checkForUpdates(userInitiated: true)
+        }
+    }
+
     private var updateButtonTooltip: String {
-        if updateManager.isChecking {
+        switch updateManager.status {
+        case .checking:
             return L10n.t("正在检查更新...", "Checking for updates...")
+        case .downloading(let release, let progress, _, _):
+            if let progress {
+                let pct = Int((progress * 100).rounded())
+                return L10n.t("正在下载 v\(release.version) (\(pct)%)，点击查看进度", "Downloading v\(release.version) (\(pct)%) — click to view")
+            }
+            return L10n.t("正在下载 v\(release.version)...", "Downloading v\(release.version)...")
+        case .preparing(let release):
+            return L10n.t("正在校验并解压 v\(release.version)...", "Verifying and extracting v\(release.version)...")
+        case .readyToInstall(let staged):
+            return L10n.t("新版本 v\(staged.release.version) 已下载完成，点击重启更新", "v\(staged.release.version) ready — click to restart & update")
+        case .installing(let release):
+            return L10n.t("正在安装 v\(release.version) 并重启...", "Installing v\(release.version) & restarting...")
+        case .updateAvailable(let release, _):
+            if release.supportsInAppUpdate {
+                return L10n.t("发现新版本 v\(release.version)，点击自动下载并更新", "Update v\(release.version) available — click to download & update")
+            }
+            return L10n.t("发现新版本 v\(release.version)，点击查看发布页", "Update v\(release.version) available — click to view release")
+        case .installFailed(let release, _):
+            return L10n.t("v\(release.version) 更新失败，点击重试", "v\(release.version) update failed — click to retry")
+        default:
+            return L10n.t("检查更新", "Check for Updates")
         }
-        if let release = updateManager.availableRelease {
-            return L10n.t("发现新版本 v\(release.version)，点击查看更新", "Update v\(release.version) available — click to view")
-        }
-        return L10n.t("检查更新", "Check for Updates")
     }
 
     private var cpuSubtitle: String {

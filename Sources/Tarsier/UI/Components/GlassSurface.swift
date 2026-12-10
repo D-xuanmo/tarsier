@@ -10,6 +10,15 @@ enum TarsierPalette {
     static let network = Color(red: 0.11, green: 0.72, blue: 0.47)
     static let gpu = Color(red: 0.90, green: 0.28, blue: 0.52)
     static let battery = Color(red: 0.14, green: 0.74, blue: 0.44)
+    static let update = Color(red: 0.96, green: 0.75, blue: 0.10)
+
+    private static let updateTextNSColor = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(red: 0.98, green: 0.80, blue: 0.24, alpha: 1.0)
+            : NSColor(red: 0.68, green: 0.46, blue: 0.00, alpha: 1.0)
+    }
+
+    static let updateText = Color(nsColor: updateTextNSColor)
 
     static let canvasNSColor = NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua

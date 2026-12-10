@@ -394,7 +394,27 @@ struct SettingsView: View {
                             updateActionControls
                         }
 
-                        if case .updateAvailable(let release, _) = updateManager.status {
+                        if case .downloading(_, let progress, let received, let total) = updateManager.status {
+                            VStack(alignment: .leading, spacing: 5) {
+                                if let progress {
+                                    ProgressView(value: progress, total: 1.0)
+                                        .progressViewStyle(.linear)
+                                        .tint(TarsierPalette.update)
+                                } else {
+                                    ProgressView()
+                                        .progressViewStyle(.linear)
+                                        .tint(TarsierPalette.update)
+                                }
+                                HStack {
+                                    Text(formatDownloadProgress(received: received, total: total, progress: progress))
+                                        .font(.system(size: 10.5).monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                }
+                            }
+                        }
+
+                        if let release = updateManager.availableRelease {
                             VStack(alignment: .leading, spacing: 6) {
                                 HStack(spacing: 6) {
                                     Text(release.title)
@@ -430,7 +450,7 @@ struct SettingsView: View {
                             )
                             .overlay(
                                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .strokeBorder(TarsierPalette.network.opacity(0.25), lineWidth: 0.75)
+                                    .strokeBorder(TarsierPalette.update.opacity(0.32), lineWidth: 0.75)
                             )
                         }
                     }
@@ -505,12 +525,56 @@ struct SettingsView: View {
     private var updateStatusBadge: some View {
         switch updateManager.status {
         case .updateAvailable(let release, _):
-            Text(verbatim: L10n.t("发现新版本 v\(release.version)", "New v\(release.version)"))
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(TarsierPalette.update)
+                    .frame(width: 6, height: 6)
+                Text(verbatim: L10n.t("发现新版本 v\(release.version)", "New v\(release.version)"))
+                    .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+            }
+            .foregroundStyle(TarsierPalette.updateText)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 1.5)
+            .background(TarsierPalette.update.opacity(0.16), in: Capsule())
+
+        case .downloading(let release, let progress, _, _):
+            let pctText = progress.map { " \(Int(($0 * 100).rounded()))%" } ?? ""
+            Text(verbatim: L10n.t("下载 v\(release.version)\(pctText)", "Downloading v\(release.version)\(pctText)"))
                 .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
-                .foregroundStyle(TarsierPalette.network)
+                .foregroundStyle(TarsierPalette.updateText)
                 .padding(.horizontal, 7)
                 .padding(.vertical, 1.5)
-                .background(TarsierPalette.network.opacity(0.14), in: Capsule())
+                .background(TarsierPalette.update.opacity(0.16), in: Capsule())
+
+        case .preparing:
+            Text(L10n.t("正在校验解压", "Preparing"))
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(TarsierPalette.updateText)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 1.5)
+                .background(TarsierPalette.update.opacity(0.16), in: Capsule())
+
+        case .readyToInstall(let staged):
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(TarsierPalette.update)
+                    .frame(width: 6, height: 6)
+                Text(verbatim: L10n.t("v\(staged.release.version) 已就绪", "v\(staged.release.version) Ready"))
+                    .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+            }
+            .foregroundStyle(TarsierPalette.updateText)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 1.5)
+            .background(TarsierPalette.update.opacity(0.18), in: Capsule())
+
+        case .installing:
+            Text(L10n.t("正在重启更新", "Restarting"))
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(TarsierPalette.updateText)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 1.5)
+                .background(TarsierPalette.update.opacity(0.16), in: Capsule())
+
         case .upToDate:
             Text(L10n.t("已是最新", "Up to Date"))
                 .font(.system(size: 10.5, weight: .semibold))
@@ -518,6 +582,7 @@ struct SettingsView: View {
                 .padding(.horizontal, 7)
                 .padding(.vertical, 1.5)
                 .background(TarsierPalette.network.opacity(0.12), in: Capsule())
+
         case .failed:
             Text(L10n.t("检测失败", "Check Failed"))
                 .font(.system(size: 10.5, weight: .semibold))
@@ -525,6 +590,15 @@ struct SettingsView: View {
                 .padding(.horizontal, 7)
                 .padding(.vertical, 1.5)
                 .background(Color.orange.opacity(0.14), in: Capsule())
+
+        case .installFailed:
+            Text(L10n.t("更新失败", "Update Failed"))
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(.orange)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 1.5)
+                .background(Color.orange.opacity(0.14), in: Capsule())
+
         case .idle, .checking:
             EmptyView()
         }
@@ -564,36 +638,82 @@ struct SettingsView: View {
                 "当前 v\(updateManager.currentVersion) → 最新 v\(release.version) · 检测于 \(timeStr)",
                 "Current v\(updateManager.currentVersion) → Latest v\(release.version) · Checked at \(timeStr)"
             )
-        case .failed(let error, _):
+        case .downloading(let release, _, _, _):
+            return L10n.t(
+                "正在自动下载 v\(release.version) 更新包，完成后将弹出确认重启框",
+                "Downloading v\(release.version) automatically — a restart confirmation will appear when ready"
+            )
+        case .preparing(let release):
+            return L10n.t(
+                "正在校验 SHA256 并解压 v\(release.version) 应用包...",
+                "Verifying SHA256 and extracting v\(release.version)..."
+            )
+        case .readyToInstall(let staged):
+            return L10n.t(
+                "新版本 v\(staged.release.version) 已下载完成，点击右侧按钮确认并重启应用",
+                "v\(staged.release.version) is downloaded and verified — click to restart and apply"
+            )
+        case .installing(let release):
+            return L10n.t(
+                "正在替换应用并重启至 v\(release.version)...",
+                "Replacing app and restarting into v\(release.version)..."
+            )
+        case .failed(let error, _), .installFailed(_, let error):
             return error.localizedMessage
         }
     }
 
     private var updateStatusSubtitleColor: Color {
         switch updateManager.status {
-        case .failed: return .orange
+        case .failed, .installFailed: return .orange
         default: return .secondary
         }
+    }
+
+    private func formatDownloadProgress(received: Int64, total: Int64?, progress: Double?) -> String {
+        let receivedStr = ByteCountFormatter.string(fromByteCount: received, countStyle: .file)
+        if let total, total > 0 {
+            let totalStr = ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
+            if let progress {
+                let pct = Int((progress * 100).rounded())
+                return "\(receivedStr) / \(totalStr) · \(pct)%"
+            }
+            return "\(receivedStr) / \(totalStr)"
+        }
+        return L10n.t("已下载 \(receivedStr)", "Downloaded \(receivedStr)")
     }
 
     @ViewBuilder
     private var updateActionControls: some View {
         switch updateManager.status {
         case .checking:
-            HStack(spacing: 6) {
-                ProgressView()
-                    .controlSize(.small)
-                Text(L10n.t("检测中...", "Checking..."))
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
+            statusProgressPill(L10n.t("检测中...", "Checking..."))
+
+        case .downloading:
+            TarsierActionButton(
+                L10n.t("取消下载", "Cancel"),
+                systemImage: "xmark",
+                variant: .secondary,
+                size: .compact
+            ) {
+                updateManager.cancelDownload()
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(TarsierPalette.subtleSurface, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .strokeBorder(TarsierPalette.hairline, lineWidth: 0.75)
-            )
+
+        case .preparing:
+            statusProgressPill(L10n.t("准备中...", "Preparing..."))
+
+        case .installing:
+            statusProgressPill(L10n.t("重启中...", "Restarting..."))
+
+        case .readyToInstall:
+            TarsierActionButton(
+                L10n.t("立即重启更新", "Restart & Update"),
+                systemImage: "arrow.clockwise.circle.fill",
+                variant: .primary(accent: TarsierPalette.cpu),
+                size: .compact
+            ) {
+                updateManager.presentRestartConfirmation()
+            }
 
         case .updateAvailable(let release, _):
             HStack(spacing: 6) {
@@ -602,13 +722,47 @@ struct SettingsView: View {
                 }
                 .help(L10n.t("重新检查更新", "Check Again"))
 
+                if release.supportsInAppUpdate {
+                    TarsierActionButton(
+                        L10n.t("立即更新", "Update Now"),
+                        systemImage: "arrow.down.circle.fill",
+                        variant: .primary(accent: TarsierPalette.cpu),
+                        size: .compact
+                    ) {
+                        updateManager.startUpdate(for: release)
+                    }
+                } else {
+                    TarsierActionButton(
+                        L10n.t("查看发布页", "View Release"),
+                        systemImage: "arrow.up.right.square",
+                        variant: .secondary,
+                        size: .compact
+                    ) {
+                        updateManager.openReleasePage(for: release)
+                    }
+                }
+            }
+
+        case .installFailed(let release, _):
+            HStack(spacing: 6) {
                 TarsierActionButton(
-                    L10n.t("前往下载", "Download"),
-                    systemImage: "arrow.down.circle",
-                    variant: .primary(accent: TarsierPalette.network),
+                    L10n.t("手动下载", "Manual"),
+                    systemImage: "arrow.up.right.square",
+                    variant: .secondary,
                     size: .compact
                 ) {
                     updateManager.openDownload(for: release)
+                }
+
+                if release.supportsInAppUpdate {
+                    TarsierActionButton(
+                        L10n.t("重试更新", "Retry"),
+                        systemImage: "arrow.clockwise",
+                        variant: .primary(accent: TarsierPalette.cpu),
+                        size: .compact
+                    ) {
+                        updateManager.startUpdate(for: release)
+                    }
                 }
             }
 
@@ -622,6 +776,23 @@ struct SettingsView: View {
                 updateManager.checkForUpdates(userInitiated: true)
             }
         }
+    }
+
+    private func statusProgressPill(_ title: String) -> some View {
+        HStack(spacing: 6) {
+            ProgressView()
+                .controlSize(.small)
+            Text(title)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(TarsierPalette.subtleSurface, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(TarsierPalette.hairline, lineWidth: 0.75)
+        )
     }
 
     // MARK: - Reusable Setting Components

@@ -124,21 +124,28 @@ struct MainShellView: View {
 
                 if let badge = sidebarBadge(for: tab) {
                     let isUpdateBadge = tab == .settings && updateManager.hasUpdateAvailable
-                    Text(badge)
-                        .font(.system(size: 10, weight: isUpdateBadge ? .semibold : .medium).monospacedDigit())
-                        .foregroundStyle(
-                            isUpdateBadge
-                                ? TarsierPalette.network
-                                : (isSelected ? Color.primary.opacity(0.75) : Color.secondary)
-                        )
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1.5)
-                        .background(
-                            isUpdateBadge
-                                ? TarsierPalette.network.opacity(0.14)
-                                : Color.primary.opacity(isSelected ? 0.08 : 0.055),
-                            in: Capsule()
-                        )
+                    HStack(spacing: 4) {
+                        if isUpdateBadge {
+                            Circle()
+                                .fill(TarsierPalette.update)
+                                .frame(width: 5.5, height: 5.5)
+                        }
+                        Text(badge)
+                            .font(.system(size: 10, weight: isUpdateBadge ? .semibold : .medium).monospacedDigit())
+                    }
+                    .foregroundStyle(
+                        isUpdateBadge
+                            ? TarsierPalette.updateText
+                            : (isSelected ? Color.primary.opacity(0.75) : Color.secondary)
+                    )
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1.5)
+                    .background(
+                        isUpdateBadge
+                            ? TarsierPalette.update.opacity(0.16)
+                            : Color.primary.opacity(isSelected ? 0.08 : 0.055),
+                        in: Capsule()
+                    )
                 }
             }
             .padding(.horizontal, 9)
@@ -263,7 +270,18 @@ struct MainShellView: View {
             let active = settings.automationRules.filter(\.isEnabled).count
             return active > 0 ? "\(active)" : nil
         case .settings:
-            return updateManager.hasUpdateAvailable ? L10n.t("有更新", "Update") : nil
+            switch updateManager.status {
+            case .downloading:
+                return L10n.t("下载中", "Downloading")
+            case .preparing, .installing:
+                return L10n.t("准备中", "Updating")
+            case .readyToInstall:
+                return L10n.t("待重启", "Restart")
+            case .updateAvailable, .installFailed:
+                return L10n.t("有更新", "Update")
+            default:
+                return nil
+            }
         default:
             return nil
         }
