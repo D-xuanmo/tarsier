@@ -170,6 +170,13 @@ enum BatteryCondition: Equatable, Sendable {
     }
 }
 
+enum BatteryPowerState: Equatable, Sendable {
+    case charging
+    case discharging
+    case passthrough
+    case idle
+}
+
 struct BatteryMetrics: Sendable {
     var isPresent: Bool = false
     var percentage: Int = 100
@@ -187,6 +194,81 @@ struct BatteryMetrics: Sendable {
     var timeRemainingMinutes: Int? = nil
     var voltageMV: Int = 0
     var amperageMA: Int = 0
+
+    var powerState: BatteryPowerState {
+        if powerWatts >= 0.05 {
+            return .charging
+        }
+        if powerWatts <= -0.05 {
+            return .discharging
+        }
+        if isPluggedIn && !isCharging {
+            return .passthrough
+        }
+        return .idle
+    }
+
+    var isPassthrough: Bool {
+        powerState == .passthrough
+    }
+
+    @MainActor
+    var compactPowerText: String {
+        switch powerState {
+        case .passthrough:
+            return L10n.t("电源直通", "AC Direct")
+        case .charging:
+            return String(format: "+%.1fW", abs(powerWatts))
+        case .discharging:
+            return String(format: "-%.1fW", abs(powerWatts))
+        case .idle:
+            return "0.0W"
+        }
+    }
+
+    @MainActor
+    var detailedPowerBadgeText: String {
+        switch powerState {
+        case .passthrough:
+            return L10n.t("0.0 W · 电源直通", "0.0 W · AC Direct")
+        case .charging:
+            return L10n.format("+%.1f W · 充电", "+%.1f W · Charging", abs(powerWatts))
+        case .discharging:
+            return L10n.format("%.1f W · 放电", "%.1f W · Discharging", abs(powerWatts))
+        case .idle:
+            return isCharging
+                ? L10n.t("0.0 W · 充电", "0.0 W · Charging")
+                : L10n.t("0.0 W · 待机", "0.0 W · Idle")
+        }
+    }
+
+    @MainActor
+    var powerTileValueText: String {
+        switch powerState {
+        case .passthrough:
+            return L10n.t("0.0 W · 直通", "0.0 W · Direct")
+        case .charging:
+            return String(format: "+%.1f W", abs(powerWatts))
+        case .discharging:
+            return String(format: "-%.1f W", abs(powerWatts))
+        case .idle:
+            return "0.0 W"
+        }
+    }
+
+    @MainActor
+    var powerTooltipText: String {
+        switch powerState {
+        case .passthrough:
+            return L10n.t("适配器直通供电，电池不充不放（0W）", "Powered by adapter directly; battery idle (0W)")
+        case .charging:
+            return L10n.t("电池充电功率（不含整机功耗）", "Battery charging power")
+        case .discharging:
+            return L10n.t("电池实时放电功率", "Battery discharge power")
+        case .idle:
+            return L10n.t("电池当前无充放电（0W）", "Battery idle (0W)")
+        }
+    }
 }
 
 // MARK: - Process Models

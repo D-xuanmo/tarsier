@@ -383,7 +383,12 @@ struct MenuBarPopoverView: View {
             // 6. Battery
             miniCard(tab: .battery) {
                 HStack {
-                    Label(L10n.t("电池", "Battery"), systemImage: monitor.battery.isCharging ? TarsierSymbols.batteryCharging : TarsierSymbols.batteryLevel)
+                    Label(
+                        L10n.t("电池", "Battery"),
+                        systemImage: monitor.battery.isCharging
+                            ? TarsierSymbols.batteryCharging
+                            : (monitor.battery.isPassthrough ? "powerplug" : TarsierSymbols.batteryLevel)
+                    )
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -404,6 +409,11 @@ struct MenuBarPopoverView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
+            .help(
+                monitor.battery.isPresent
+                    ? monitor.battery.powerTooltipText
+                    : L10n.t("交流电供电（无内置电池）", "AC powered (no internal battery)")
+            )
         }
         .padding(12)
     }
@@ -824,7 +834,7 @@ struct MenuBarPopoverView: View {
         guard monitor.battery.isPresent else {
             return L10n.t("台式 Mac · 持续供电", "Desktop Mac · AC Power")
         }
-        let pwr = String(format: "%.1fW", monitor.battery.powerWatts)
+        let pwr = monitor.battery.compactPowerText
         return L10n.t(
             "\(pwr) · 健康 \(monitor.battery.healthPercentage)% · \(monitor.battery.cycleCount)次",
             "\(pwr) · Health \(monitor.battery.healthPercentage)% · \(monitor.battery.cycleCount) cyc"

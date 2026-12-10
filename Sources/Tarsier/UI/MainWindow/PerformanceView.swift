@@ -1139,8 +1139,10 @@ struct PerformanceView: View {
                             infoChip(
                                 bat.isCharging
                                     ? L10n.t("充电中", "Charging")
-                                    : (bat.isPluggedIn ? L10n.t("外接电源", "Power Adapter") : L10n.t("电池供电", "On Battery")),
-                                accent: bat.isCharging ? TarsierPalette.battery : .secondary
+                                    : (bat.isPassthrough
+                                        ? L10n.t("电源直通", "AC Direct")
+                                        : (bat.isPluggedIn ? L10n.t("外接电源", "Power Adapter") : L10n.t("电池供电", "On Battery"))),
+                                accent: (bat.isCharging || bat.isPassthrough) ? TarsierPalette.battery : .secondary
                             )
                             infoChip(
                                 L10n.t("健康 \(bat.healthPercentage)% · \(bat.condition.localizedTitle)", "Health \(bat.healthPercentage)% · \(bat.condition.localizedTitle)"),
@@ -1163,13 +1165,14 @@ struct PerformanceView: View {
 
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Text(L10n.t("实时充放电功率 (W)", "Live Power Draw / Charge (W)"))
+                    Text(L10n.t("电池功率 (W)", "Battery Power (W)"))
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Text(String(format: "%.1f W (%@)", abs(bat.powerWatts), bat.powerWatts >= 0 ? L10n.t("充电", "Charging") : L10n.t("放电", "Discharging")))
+                    Text(bat.isPresent ? bat.detailedPowerBadgeText : L10n.t("交流电", "AC Power"))
                         .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
                         .foregroundStyle(TarsierPalette.battery)
+                        .help(bat.isPresent ? bat.powerTooltipText : "")
                 }
                 SmoothWaveChart(
                     primary: monitor.batteryPowerHistory,
@@ -1185,6 +1188,25 @@ struct PerformanceView: View {
                     timeWindowLabel: timeWindowLabel
                 )
                 .frame(height: 155)
+
+                if bat.isPresent && bat.isPassthrough {
+                    HStack(spacing: 6) {
+                        Image(systemName: "bolt.shield")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(TarsierPalette.battery)
+                        Text(L10n.t(
+                            "电源直通中：适配器直接供电，电池不充不放（0W）",
+                            "AC Direct: Powered by adapter, battery idle (0W)"
+                        ))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(TarsierPalette.battery.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
             }
             .padding(14)
             .tarsierGlassCard(cornerRadius: 12)
@@ -1196,9 +1218,10 @@ struct PerformanceView: View {
                             .font(.system(size: 12.5, weight: .semibold))
                             .foregroundStyle(.secondary)
                         LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
-                            statTile(L10n.t("实时功率", "Power"), String(format: "%.1f W", bat.powerWatts), TarsierPalette.battery)
+                            statTile(L10n.t("电池功率", "Battery Power"), bat.powerTileValueText, TarsierPalette.battery)
+                                .help(bat.powerTooltipText)
                             statTile(L10n.t("电池电压", "Voltage"), voltageV > 0 ? String(format: "%.2f V", voltageV) : "--", TarsierPalette.cpu)
-                            statTile(L10n.t("实时电流", "Current"), bat.amperageMA != 0 ? "\(bat.amperageMA) mA" : "--", TarsierPalette.memory)
+                            statTile(L10n.t("电池电流", "Current"), formatBatteryCurrent(bat), TarsierPalette.memory)
                             statTile(L10n.t("电池温度", "Temperature"), bat.temperatureC.map { String(format: "%.1f°C", $0) } ?? "--", tempTint(bat.temperatureC))
                         }
 
@@ -1328,9 +1351,16 @@ struct PerformanceView: View {
     // MARK: - Formatting & Summary Helpers
 
     private var batteryDetailSubtitle: String {
-        let state = monitor.battery.isCharging
-            ? L10n.t("正在充电", "Charging")
-            : (monitor.battery.isPluggedIn ? L10n.t("电源适配器供电", "Power Adapter") : L10n.t("使用电池供电", "On Battery"))
+        let state: String
+        if monitor.battery.isCharging {
+            state = L10n.t("正在充电", "Charging")
+        } else if monitor.battery.isPassthrough {
+            state = L10n.t("电源直通", "AC Direct")
+        } else if monitor.battery.isPluggedIn {
+            state = L10n.t("外接电源", "Power Adapter")
+        } else {
+            state = L10n.t("电池供电", "On Battery")
+        }
         if monitor.battery.designCapacityMAh > 0 && monitor.battery.maxCapacityMAh > 0 {
             return L10n.t(
                 "\(state) · 满充 \(monitor.battery.maxCapacityMAh) / 设计 \(monitor.battery.designCapacityMAh) mAh",
@@ -1338,6 +1368,16 @@ struct PerformanceView: View {
             )
         }
         return state
+    }
+
+    private func formatBatteryCurrent(_ bat: BatteryMetrics) -> String {
+        if bat.amperageMA > 0 {
+            return "+\(bat.amperageMA) mA"
+        }
+        if bat.amperageMA < 0 {
+            return "\(bat.amperageMA) mA"
+        }
+        return bat.voltageMV > 0 ? "0 mA" : "--"
     }
 
     private func summaryValue(for tab: PerformanceSubTab) -> String {
@@ -1372,7 +1412,10 @@ struct PerformanceView: View {
             return L10n.t("显存 \(ByteFormat.memoryCompact(monitor.gpu.inUseMemoryBytes))", "VRAM \(ByteFormat.memoryCompact(monitor.gpu.inUseMemoryBytes))")
         case .battery:
             return monitor.battery.isPresent
-                ? L10n.format("%.1fW · 健康 %d%%", "%.1fW · Health %d%%", abs(monitor.battery.powerWatts), monitor.battery.healthPercentage)
+                ? L10n.t(
+                    "\(monitor.battery.compactPowerText) · 健康 \(monitor.battery.healthPercentage)%",
+                    "\(monitor.battery.compactPowerText) · Health \(monitor.battery.healthPercentage)%"
+                )
                 : L10n.t("交流电", "AC Power")
         }
     }
