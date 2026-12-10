@@ -5,6 +5,8 @@ import SwiftUI
 final class MenuBarController: NSObject {
     private let statusItem: NSStatusItem
     private let hostingView: NSHostingView<MenuBarStatusLabelView>
+    private let eyeAnimator = TarsierEyeAnimator(isInteractivePreview: false)
+    private var hoverTrackerView: StatusBarHoverTrackerView?
     private var lastAppliedLength: CGFloat = 0
 
     var onLeftClick: ((NSStatusBarButton?) -> Void)?
@@ -13,7 +15,11 @@ final class MenuBarController: NSObject {
     override init() {
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         self.hostingView = NSHostingView(
-            rootView: MenuBarStatusLabelView(monitor: SystemMonitor.shared, settings: AppSettings.shared)
+            rootView: MenuBarStatusLabelView(
+                monitor: SystemMonitor.shared,
+                settings: AppSettings.shared,
+                eyeAnimator: eyeAnimator
+            )
         )
         super.init()
 
@@ -31,11 +37,59 @@ final class MenuBarController: NSObject {
                 hostingView.topAnchor.constraint(equalTo: button.topAnchor),
                 hostingView.bottomAnchor.constraint(equalTo: button.bottomAnchor)
             ])
+
+            // 透明鼠标悬停追踪层：hitTest 返回 nil，不拦截左右键点击与 Cmd 拖拽排序
+            let tracker = StatusBarHoverTrackerView()
+            tracker.translatesAutoresizingMaskIntoConstraints = false
+            tracker.onPointerMove = { [weak self] point, bounds in
+                self?.handlePointerMove(point: point, bounds: bounds)
+            }
+            tracker.onPointerExit = { [weak self] in
+                self?.eyeAnimator.endHover()
+            }
+            button.addSubview(tracker)
+            NSLayoutConstraint.activate([
+                tracker.leadingAnchor.constraint(equalTo: button.leadingAnchor),
+                tracker.trailingAnchor.constraint(equalTo: button.trailingAnchor),
+                tracker.topAnchor.constraint(equalTo: button.topAnchor),
+                tracker.bottomAnchor.constraint(equalTo: button.bottomAnchor)
+            ])
+            self.hoverTrackerView = tracker
         }
-        updateSize()
+        syncEyeState()
+        updateSize(force: true)
+    }
+
+    func setPopoverOpen(_ open: Bool) {
+        eyeAnimator.setPopoverOpen(open)
+    }
+
+    func syncEyeState() {
+        let monitor = SystemMonitor.shared
+        let settings = AppSettings.shared
+        let hasTemp = monitor.cpu.temperatureC != nil
+        let hasBattery = monitor.battery.isPresent
+        let iconVisible = settings.effectiveShowMenuBarIcon(hasTemperature: hasTemp, hasBattery: hasBattery)
+        eyeAnimator.setActive(visible: iconVisible, animationsEnabled: settings.animateMenuBarIcon)
+        let isAlert = monitor.cpu.totalUsage >= 85.0 || (monitor.cpu.temperatureC ?? 0) >= 82.0
+        eyeAnimator.updateMetrics(cpuUsage: monitor.cpu.totalUsage, isAlert: isAlert)
     }
 
     func updateSize(force: Bool = false) {
+        syncEyeState()
+        applyMeasuredSize(force: force)
+        if force {
+            // SwiftUI NSHostingView 的内容变更在当前事件循环末尾提交，额外异步复测一次确保开关切换后宽度立即收敛
+            DispatchQueue.main.async { [weak self] in
+                self?.applyMeasuredSize(force: true)
+            }
+        }
+    }
+
+    private func applyMeasuredSize(force: Bool) {
+        if force {
+            hostingView.layoutSubtreeIfNeeded()
+        }
         let fitting = hostingView.fittingSize
         let desired = ceil(max(28, fitting.width + 8))
         // 避免每秒细微宽度跳动反复触发布局与 WindowServer 重排：
@@ -50,8 +104,26 @@ final class MenuBarController: NSObject {
         statusItem.button
     }
 
+    private func handlePointerMove(point: NSPoint, bounds: NSRect) {
+        let settings = AppSettings.shared
+        guard settings.animateMenuBarIcon else { return }
+        let monitor = SystemMonitor.shared
+        guard settings.effectiveShowMenuBarIcon(
+            hasTemperature: monitor.cpu.temperatureC != nil,
+            hasBattery: monitor.battery.isPresent
+        ) else { return }
+
+        // 眼睛图标位于 button 左侧 4pt 内边距起宽 20pt，中心 X ≈ 14pt
+        let eyeCenterX: CGFloat = 14.0
+        let eyeCenterY = bounds.midY
+        let nx = (point.x - eyeCenterX) / 26.0
+        let ny = (point.y - eyeCenterY) / max(8.0, bounds.height * 0.48)
+        eyeAnimator.updateHover(normalizedX: nx, normalizedY: ny)
+    }
+
     @objc private func handleClick(_ sender: NSStatusBarButton) {
         if let event = NSApp.currentEvent, event.type == .rightMouseUp {
+            eyeAnimator.triggerBlink(double: false)
             showContextMenu(from: sender)
         } else {
             onLeftClick?(sender)
@@ -73,21 +145,72 @@ final class MenuBarController: NSObject {
 
     @objc private func menuTogglePopover() { onLeftClick?(statusItem.button) }
     @objc private func menuOpenMain() { onOpenMainWindow?() }
-    @objc private func menuRefresh() { SystemMonitor.shared.sampleNow(includeConnections: true, forceAll: true) }
+    @objc private func menuRefresh() {
+        eyeAnimator.triggerBlink(double: false)
+        SystemMonitor.shared.sampleNow(includeConnections: true, forceAll: true)
+    }
     @objc private func menuQuit() { NSApp.terminate(nil) }
+}
+
+private final class StatusBarHoverTrackerView: NSView {
+    var onPointerMove: ((NSPoint, NSRect) -> Void)?
+    var onPointerExit: (() -> Void)?
+
+    private var trackingAreaRef: NSTrackingArea?
+
+    override var isFlipped: Bool { true }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        onPointerMove?(point, bounds)
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        onPointerMove?(point, bounds)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        onPointerExit?()
+    }
 }
 
 private struct MenuBarStatusLabelView: View {
     @ObservedObject var monitor: SystemMonitor
     @ObservedObject var settings: AppSettings
+    let eyeAnimator: TarsierEyeAnimator
 
-    private var isAlertState: Bool {
-        monitor.cpu.totalUsage >= 85.0 || (monitor.cpu.temperatureC ?? 0) >= 82.0
+    private var shouldShowIcon: Bool {
+        settings.effectiveShowMenuBarIcon(
+            hasTemperature: monitor.cpu.temperatureC != nil,
+            hasBattery: monitor.battery.isPresent
+        )
     }
 
     var body: some View {
         HStack(spacing: 6) {
-            TarsierMenuBarIcon(isAlert: isAlertState)
+            if shouldShowIcon {
+                TarsierAnimatedMenuBarIcon(animator: eyeAnimator)
+            }
 
             if settings.showMenuBarSparkline {
                 MiniMenuBarSparkline(values: Array(monitor.cpuHistory.suffix(18)))

@@ -41,54 +41,75 @@ struct SettingsView: View {
                     // 实时菜单栏预览条（独立子视图订阅高频指标，避免整页设置表单每秒重绘）
                     SettingsMenuBarLivePreview(monitor: monitor, settings: settings)
 
-                    // 2x3 开关卡片网格
+                    // 2x4 开关卡片网格
                     LazyVGrid(
                         columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
                         spacing: 10
                     ) {
                         menuBarToggleTile(
+                            accent: TarsierPalette.cpuSystem,
+                            title: L10n.t("眼睛图标", "Eye Icon"),
+                            subtitle: L10n.t("显示或隐藏菜单栏品牌大眼", "Show or hide menu bar eye icon"),
+                            isOn: guardedMenuBarBinding(\.showMenuBarIcon)
+                        ) { active in
+                            TarsierMenuBarIcon(
+                                color: active ? TarsierPalette.cpuSystem : .secondary,
+                                size: CGSize(width: 15, height: 12)
+                            )
+                        }
+                        menuBarToggleTile(
+                            icon: "sparkles",
+                            accent: TarsierPalette.memory,
+                            title: L10n.t("图标灵动交互", "Eye Animations"),
+                            subtitle: L10n.t("悬停追踪、自然眨眼与负载瞳孔", "Hover gaze, blinking & load dilation"),
+                            isOn: $settings.animateMenuBarIcon,
+                            isDisabled: !settings.showMenuBarIcon
+                        )
+                        menuBarToggleTile(
                             icon: "waveform.path.ecg",
                             accent: TarsierPalette.cpu,
                             title: L10n.t("CPU 迷你波形", "CPU Sparkline"),
                             subtitle: L10n.t("最近 18 秒趋势曲线", "18-second live activity graph"),
-                            isOn: $settings.showMenuBarSparkline
+                            isOn: guardedMenuBarBinding(\.showMenuBarSparkline)
                         )
                         menuBarToggleTile(
                             icon: "cpu",
                             accent: TarsierPalette.cpu,
                             title: L10n.t("CPU 利用率", "CPU Usage"),
                             subtitle: L10n.t("实时总百分比读数", "Live total utilization percentage"),
-                            isOn: $settings.showMenuBarCPU
+                            isOn: guardedMenuBarBinding(\.showMenuBarCPU)
                         )
                         menuBarToggleTile(
                             icon: "thermometer.medium",
                             accent: TarsierPalette.cpuSystem,
                             title: L10n.t("CPU 温度", "CPU Temperature"),
                             subtitle: L10n.t("处理器实时温度", "Live processor temperature"),
-                            isOn: $settings.showMenuBarTemp
+                            isOn: guardedMenuBarBinding(\.showMenuBarTemp)
                         )
                         menuBarToggleTile(
                             icon: "memorychip",
                             accent: TarsierPalette.memory,
                             title: L10n.t("内存已用", "Memory Used"),
                             subtitle: L10n.t("物理内存占用 (GB)", "Physical memory footprint (GB)"),
-                            isOn: $settings.showMenuBarMemory
+                            isOn: guardedMenuBarBinding(\.showMenuBarMemory)
                         )
                         menuBarToggleTile(
                             icon: "arrow.down.circle",
                             accent: TarsierPalette.network,
                             title: L10n.t("实时下载网速", "Download Speed"),
                             subtitle: L10n.t("实时网络下载速度", "Live network download throughput"),
-                            isOn: $settings.showMenuBarNetwork
+                            isOn: guardedMenuBarBinding(\.showMenuBarNetwork)
                         )
                         menuBarToggleTile(
                             icon: TarsierSymbols.batteryLevel,
                             accent: TarsierPalette.battery,
                             title: L10n.t("电池电量", "Battery Level"),
                             subtitle: L10n.t("剩余电量百分比", "Remaining battery percentage"),
-                            isOn: $settings.showMenuBarBattery
+                            isOn: guardedMenuBarBinding(\.showMenuBarBattery)
                         )
                     }
+                    .onChangeCompat(of: settings.showMenuBarIcon) { _ in monitor.onMenuBarLayoutChange?() }
+                    .onChangeCompat(of: settings.animateMenuBarIcon) { _ in monitor.onMenuBarLayoutChange?() }
                     .onChangeCompat(of: settings.showMenuBarSparkline) { _ in monitor.onMenuBarLayoutChange?() }
                     .onChangeCompat(of: settings.showMenuBarCPU) { _ in monitor.onMenuBarLayoutChange?() }
                     .onChangeCompat(of: settings.showMenuBarTemp) { enabled in
@@ -757,21 +778,66 @@ struct SettingsView: View {
         .tarsierGlassCard(cornerRadius: 12)
     }
 
+    private func guardedMenuBarBinding(_ keyPath: ReferenceWritableKeyPath<AppSettings, Bool>) -> Binding<Bool> {
+        Binding(
+            get: { settings[keyPath: keyPath] },
+            set: { newValue in
+                if !newValue && settings[keyPath: keyPath] {
+                    let hasTemp = monitor.cpu.temperatureC != nil
+                    let hasBattery = monitor.battery.isPresent
+                    let icon = (keyPath == \.showMenuBarIcon) ? false : settings.showMenuBarIcon
+                    let spark = (keyPath == \.showMenuBarSparkline) ? false : settings.showMenuBarSparkline
+                    let cpu = (keyPath == \.showMenuBarCPU) ? false : settings.showMenuBarCPU
+                    let temp = ((keyPath == \.showMenuBarTemp) ? false : settings.showMenuBarTemp) && hasTemp
+                    let mem = (keyPath == \.showMenuBarMemory) ? false : settings.showMenuBarMemory
+                    let net = (keyPath == \.showMenuBarNetwork) ? false : settings.showMenuBarNetwork
+                    let bat = ((keyPath == \.showMenuBarBattery) ? false : settings.showMenuBarBattery) && hasBattery
+                    if !(icon || spark || cpu || temp || mem || net || bat) {
+                        monitor.showToast(L10n.t("菜单栏至少需保留一项可见内容", "Keep at least one visible item in the menu bar"))
+                        return
+                    }
+                }
+                settings[keyPath: keyPath] = newValue
+            }
+        )
+    }
+
     private func menuBarToggleTile(
         icon: String,
         accent: Color,
         title: String,
         subtitle: String,
-        isOn: Binding<Bool>
+        isOn: Binding<Bool>,
+        isDisabled: Bool = false
     ) -> some View {
-        HStack(spacing: 10) {
+        menuBarToggleTile(
+            accent: accent,
+            title: title,
+            subtitle: subtitle,
+            isOn: isOn,
+            isDisabled: isDisabled
+        ) { active in
+            Image(systemName: icon)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(active ? accent : .secondary)
+        }
+    }
+
+    private func menuBarToggleTile<IconContent: View>(
+        accent: Color,
+        title: String,
+        subtitle: String,
+        isOn: Binding<Bool>,
+        isDisabled: Bool = false,
+        @ViewBuilder iconView: (Bool) -> IconContent
+    ) -> some View {
+        let active = isOn.wrappedValue && !isDisabled
+        return HStack(spacing: 10) {
             ZStack {
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(isOn.wrappedValue ? accent.opacity(0.14) : TarsierPalette.controlSurface)
+                    .fill(active ? accent.opacity(0.14) : TarsierPalette.controlSurface)
                     .frame(width: 28, height: 28)
-                Image(systemName: icon)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(isOn.wrappedValue ? accent : .secondary)
+                iconView(active)
             }
 
             VStack(alignment: .leading, spacing: 1.5) {
@@ -794,15 +860,18 @@ struct SettingsView: View {
         .padding(.horizontal, 11)
         .padding(.vertical, 9)
         .background(
-            isOn.wrappedValue ? accent.opacity(colorScheme == .dark ? 0.08 : 0.045) : TarsierPalette.subtleSurface,
+            active ? accent.opacity(colorScheme == .dark ? 0.08 : 0.045) : TarsierPalette.subtleSurface,
             in: RoundedRectangle(cornerRadius: 9, style: .continuous)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(isOn.wrappedValue ? accent.opacity(0.24) : Color.clear, lineWidth: 0.75)
+                .strokeBorder(active ? accent.opacity(0.24) : Color.clear, lineWidth: 0.75)
         )
+        .opacity(isDisabled ? 0.52 : 1.0)
+        .disabled(isDisabled)
         .contentShape(Rectangle())
         .onTapGesture {
+            guard !isDisabled else { return }
             isOn.wrappedValue.toggle()
         }
     }
@@ -836,6 +905,16 @@ private struct SettingsMenuBarLivePreview: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var monitor: SystemMonitor
     @ObservedObject var settings: AppSettings
+    @StateObject private var eyeAnimator = TarsierEyeAnimator(isInteractivePreview: true)
+    @State private var previewPeekTask: Task<Void, Never>?
+
+    private var shouldShowPreviewIcon: Bool {
+        settings.effectiveShowMenuBarIcon(hasTemperature: true, hasBattery: true)
+    }
+
+    private var isAlertState: Bool {
+        monitor.cpu.totalUsage >= 85.0 || (monitor.cpu.temperatureC ?? 0) >= 82.0
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -844,7 +923,11 @@ private struct SettingsMenuBarLivePreview: View {
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
-                Text(L10n.t("点击状态栏图标展开浮窗 · 右键打开快捷菜单", "Left-click for popover · Right-click for quick menu"))
+                Text(
+                    shouldShowPreviewIcon && settings.animateMenuBarIcon
+                        ? L10n.t("悬停或点击预览体验眼睛交互 · 左键状态栏展开浮窗", "Hover or click preview to test eyes · Left-click status bar for popover")
+                        : L10n.t("点击状态栏图标展开浮窗 · 右键打开快捷菜单", "Left-click for popover · Right-click for quick menu")
+                )
                     .font(.system(size: 10.5))
                     .foregroundStyle(.tertiary)
             }
@@ -852,9 +935,9 @@ private struct SettingsMenuBarLivePreview: View {
             HStack {
                 Spacer()
                 HStack(spacing: 7) {
-                    TarsierMenuBarIcon(
-                        isAlert: monitor.cpu.totalUsage >= 85.0 || (monitor.cpu.temperatureC ?? 0) >= 82.0
-                    )
+                    if shouldShowPreviewIcon {
+                        TarsierAnimatedMenuBarIcon(animator: eyeAnimator)
+                    }
 
                     if settings.showMenuBarSparkline {
                         SmoothWaveChart(
@@ -904,6 +987,29 @@ private struct SettingsMenuBarLivePreview: View {
                     Capsule().strokeBorder(TarsierPalette.hairline, lineWidth: 0.75)
                 )
                 .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.25 : 0.05), radius: 3, y: 1)
+                .onContinuousHover(coordinateSpace: .local) { phase in
+                    guard shouldShowPreviewIcon, settings.animateMenuBarIcon else { return }
+                    switch phase {
+                    case .active(let location):
+                        // 眼睛位于胶囊左侧内边距 12pt 起宽 20pt，中心 (22, 14)
+                        let nx = (location.x - 22.0) / 30.0
+                        let ny = (location.y - 14.0) / 14.0
+                        eyeAnimator.updateHover(normalizedX: nx, normalizedY: ny)
+                    case .ended:
+                        eyeAnimator.endHover()
+                    }
+                }
+                .onTapGesture {
+                    guard shouldShowPreviewIcon, settings.animateMenuBarIcon else { return }
+                    previewPeekTask?.cancel()
+                    eyeAnimator.endHover()
+                    eyeAnimator.setPopoverOpen(true)
+                    previewPeekTask = Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 1_200_000_000)
+                        guard !Task.isCancelled else { return }
+                        eyeAnimator.setPopoverOpen(false)
+                    }
+                }
                 Spacer()
             }
             .padding(.vertical, 10)
@@ -912,5 +1018,25 @@ private struct SettingsMenuBarLivePreview: View {
                 in: RoundedRectangle(cornerRadius: 10, style: .continuous)
             )
         }
+        .onAppear {
+            syncPreviewEye()
+        }
+        .onDisappear {
+            previewPeekTask?.cancel()
+            previewPeekTask = nil
+            eyeAnimator.stop()
+        }
+        .onChangeCompat(of: settings.showMenuBarIcon) { _ in syncPreviewEye() }
+        .onChangeCompat(of: settings.animateMenuBarIcon) { _ in syncPreviewEye() }
+        .onChangeCompat(of: monitor.cpu.totalUsage) { _ in syncPreviewEye() }
+        .onChangeCompat(of: isAlertState) { _ in syncPreviewEye() }
+    }
+
+    private func syncPreviewEye() {
+        eyeAnimator.setActive(
+            visible: shouldShowPreviewIcon,
+            animationsEnabled: settings.animateMenuBarIcon
+        )
+        eyeAnimator.updateMetrics(cpuUsage: monitor.cpu.totalUsage, isAlert: isAlertState)
     }
 }

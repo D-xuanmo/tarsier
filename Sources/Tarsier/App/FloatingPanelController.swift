@@ -14,6 +14,7 @@ final class FloatingPanelController: NSObject, NSPopoverDelegate {
     var isVisible: Bool { popover.isShown }
 
     var onOpenMainWindow: ((MainNavTab, PerformanceSubTab?) -> Void)?
+    var onVisibilityChange: ((Bool) -> Void)?
 
     private static let cardWidth: CGFloat = 416
     private static let cardHeight: CGFloat = 610
@@ -49,6 +50,7 @@ final class FloatingPanelController: NSObject, NSPopoverDelegate {
 
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         popover.contentViewController?.view.window?.makeKey()
+        onVisibilityChange?(true)
 
         installMonitors()
     }
@@ -69,6 +71,7 @@ final class FloatingPanelController: NSObject, NSPopoverDelegate {
     private func cleanupAfterClose() {
         removeMonitors()
         SystemMonitor.shared.setPopoverVisible(false)
+        onVisibilityChange?(false)
         // 关闭后卸载 SwiftUI 视图树，停止后台订阅与 Canvas 重绘
         popover.contentViewController = nil
         hostingController = nil

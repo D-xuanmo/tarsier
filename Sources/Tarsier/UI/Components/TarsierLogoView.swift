@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 
 /// 方案 A · 夜巡 Night Watch —— 品牌彩色应用图标矢量组件
 struct TarsierAppLogoMark: View {
@@ -98,15 +99,502 @@ struct TarsierAppLogoMark: View {
     }
 }
 
-/// 方案 A 菜单栏单色极简模板图标（双环大眼 + 实心瞳孔，告警态瞳孔放大）
+/// 菜单栏眼睛图标交互动画驱动器：
+/// 采用「事件触发 + 短时突发帧驱动 + 静止零定时器」策略，平时 0% CPU，仅在眨眼/视线跟踪/告警过渡的约 150-220ms 内运行。
+@MainActor
+final class TarsierEyeAnimator: ObservableObject {
+    @Published private(set) var blinkProgress: CGFloat = 0
+    @Published private(set) var gazeX: CGFloat = 0
+    @Published private(set) var gazeY: CGFloat = 0
+    @Published private(set) var pupilRadius: CGFloat = 2.1
+    @Published private(set) var catchlightStrength: CGFloat = 0
+
+    private let isInteractivePreview: Bool
+
+    private var isVisible: Bool = true
+    private var isAnimationEnabled: Bool = true
+    private var isHovering: Bool = false
+    private var hoverGaze: CGPoint = .zero
+    private var isPopoverOpen: Bool = false
+    private var idleGlanceGaze: CGPoint = .zero
+    private var cpuUsage: Double = 0
+    private var isAlert: Bool = false
+    private var alertPulseBoost: CGFloat = 0
+
+    private var targetGazeX: CGFloat = 0
+    private var targetGazeY: CGFloat = 0
+    private var targetPupilRadius: CGFloat = 2.1
+    private var targetCatchlight: CGFloat = 0
+
+    private var blinkStartTime: CFTimeInterval?
+    private var queuedBlinks: Int = 0
+    private var nextQueuedBlinkTime: CFTimeInterval?
+    private var lastFrameTime: CFTimeInterval = 0
+
+    private var frameTimer: Timer?
+    private var idleTimer: Timer?
+    private var glanceTimers: [Timer] = []
+
+    private static let blinkCloseDuration: CFTimeInterval = 0.065
+    private static let blinkHoldDuration: CFTimeInterval = 0.025
+    private static let blinkOpenDuration: CFTimeInterval = 0.115
+    private static let blinkTotalDuration: CFTimeInterval = blinkCloseDuration + blinkHoldDuration + blinkOpenDuration
+    private static let doubleBlinkGap: CFTimeInterval = 0.085
+
+    init(isInteractivePreview: Bool = false) {
+        self.isInteractivePreview = isInteractivePreview
+    }
+
+    private var shouldReduceMotion: Bool {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
+
+    private var canAnimate: Bool {
+        isVisible && isAnimationEnabled
+    }
+
+    func setActive(visible: Bool, animationsEnabled: Bool) {
+        let changed = (isVisible != visible) || (isAnimationEnabled != animationsEnabled)
+        isVisible = visible
+        isAnimationEnabled = animationsEnabled
+
+        if !visible {
+            stopAllTimers()
+            isHovering = false
+            idleGlanceGaze = .zero
+            return
+        }
+
+        if !animationsEnabled {
+            stopAllTimers()
+            isHovering = false
+            idleGlanceGaze = .zero
+            snapToStaticPose()
+            return
+        }
+
+        if changed {
+            recomputeTargets()
+            startFrameTimerIfNeeded()
+            scheduleNextIdleEvent(initial: true)
+        } else if idleTimer == nil && !shouldReduceMotion {
+            scheduleNextIdleEvent(initial: false)
+        }
+    }
+
+    func updateMetrics(cpuUsage: Double, isAlert: Bool) {
+        let enteredAlert = isAlert && !self.isAlert
+        let changed = abs(self.cpuUsage - cpuUsage) >= 1.5 || self.isAlert != isAlert
+        self.cpuUsage = cpuUsage
+        self.isAlert = isAlert
+
+        guard isVisible else { return }
+
+        if !isAnimationEnabled {
+            let desired: CGFloat = isAlert ? 3.05 : 2.1
+            if pupilRadius != desired { pupilRadius = desired }
+            if catchlightStrength != 0 { catchlightStrength = 0 }
+            return
+        }
+
+        guard changed else { return }
+
+        if enteredAlert && !shouldReduceMotion {
+            alertPulseBoost = 0.24
+            triggerBlink(double: false)
+        }
+        recomputeTargets()
+        startFrameTimerIfNeeded()
+    }
+
+    func updateHover(normalizedX: CGFloat, normalizedY: CGFloat) {
+        guard canAnimate else { return }
+        // 限制在单位圆内，避免瞳孔贴到眼眶外缘
+        let clampedX = max(-1.0, min(1.0, normalizedX))
+        let clampedY = max(-0.85, min(0.85, normalizedY))
+        let dist = hypot(clampedX, clampedY)
+        let gx = dist > 1.0 ? clampedX / dist : clampedX
+        let gy = dist > 1.0 ? clampedY / dist : clampedY
+
+        isHovering = true
+        hoverGaze = CGPoint(x: gx, y: gy)
+        cancelPendingGlanceReset()
+        idleGlanceGaze = .zero
+
+        recomputeTargets()
+        startFrameTimerIfNeeded()
+    }
+
+    func endHover() {
+        guard isHovering else { return }
+        isHovering = false
+        hoverGaze = .zero
+        guard canAnimate else {
+            snapToStaticPose()
+            return
+        }
+        recomputeTargets()
+        startFrameTimerIfNeeded()
+    }
+
+    func setPopoverOpen(_ open: Bool) {
+        guard isPopoverOpen != open else { return }
+        isPopoverOpen = open
+        guard canAnimate else { return }
+        cancelPendingGlanceReset()
+        idleGlanceGaze = .zero
+        if open && !shouldReduceMotion {
+            triggerBlink(double: false)
+        }
+        recomputeTargets()
+        startFrameTimerIfNeeded()
+    }
+
+    func triggerBlink(double: Bool = false) {
+        guard canAnimate, !shouldReduceMotion else { return }
+        let now = CACurrentMediaTime()
+        if blinkStartTime == nil {
+            blinkStartTime = now
+            queuedBlinks = double ? 1 : 0
+            nextQueuedBlinkTime = nil
+        } else if double && queuedBlinks == 0 {
+            queuedBlinks = 1
+        }
+        startFrameTimerIfNeeded()
+    }
+
+    func stop() {
+        stopAllTimers()
+    }
+
+    // MARK: - Internal Scheduling & Stepping
+
+    private func snapToStaticPose() {
+        blinkProgress = 0
+        gazeX = 0
+        gazeY = 0
+        pupilRadius = isAlert ? 3.05 : 2.1
+        catchlightStrength = 0
+        alertPulseBoost = 0
+        blinkStartTime = nil
+        queuedBlinks = 0
+        nextQueuedBlinkTime = nil
+    }
+
+    private func recomputeTargets() {
+        if !isAnimationEnabled {
+            targetGazeX = 0
+            targetGazeY = 0
+            targetPupilRadius = isAlert ? 3.05 : 2.1
+            targetCatchlight = 0
+            return
+        }
+
+        // 1. 视线优先级：鼠标悬停追踪 > 浮窗展开向下注视 > 静止偶尔左右巡视
+        if isHovering {
+            targetGazeX = hoverGaze.x
+            targetGazeY = hoverGaze.y
+        } else if isPopoverOpen {
+            targetGazeX = 0
+            targetGazeY = 0.66
+        } else {
+            targetGazeX = idleGlanceGaze.x
+            targetGazeY = idleGlanceGaze.y
+        }
+
+        // 2. 瞳孔大小：低负载平静 -> 高负载渐进专注 -> 告警大瞳孔 + 悬停微放大
+        let basePupil: CGFloat
+        if isAlert {
+            basePupil = 3.05
+        } else if cpuUsage > 45.0 {
+            let loadRatio = CGFloat(min(1.0, max(0.0, (cpuUsage - 45.0) / 40.0)))
+            basePupil = 2.1 + loadRatio * 0.45
+        } else {
+            basePupil = 2.1
+        }
+        let hoverBoost: CGFloat = isHovering ? 0.16 : 0
+        targetPupilRadius = min(3.30, max(2.0, basePupil + hoverBoost + alertPulseBoost))
+
+        // 3. 高光点：开启动画时常驻保留灵动眼神光，悬停 / 展开 / 告警时更明亮
+        if isAlert {
+            targetCatchlight = 1.0
+        } else if isHovering {
+            targetCatchlight = 0.96
+        } else if isPopoverOpen {
+            targetCatchlight = 0.88
+        } else {
+            targetCatchlight = 0.78
+        }
+    }
+
+    private func startFrameTimerIfNeeded() {
+        guard canAnimate else { return }
+        if shouldReduceMotion {
+            // 减弱动态效果模式下直接切换目标态，不启动高频帧循环
+            blinkProgress = 0
+            blinkStartTime = nil
+            queuedBlinks = 0
+            nextQueuedBlinkTime = nil
+            alertPulseBoost = 0
+            gazeX = targetGazeX
+            gazeY = targetGazeY
+            pupilRadius = targetPupilRadius
+            catchlightStrength = targetCatchlight
+            return
+        }
+        guard frameTimer == nil else { return }
+        lastFrameTime = CACurrentMediaTime()
+        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.stepFrame()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        frameTimer = timer
+    }
+
+    private func stepFrame() {
+        guard canAnimate else {
+            stopFrameTimer()
+            return
+        }
+
+        let now = CACurrentMediaTime()
+        let dt = min(0.05, max(0.004, now - lastFrameTime))
+        lastFrameTime = now
+
+        // 1. 衰减告警微脉冲并同步目标值
+        if alertPulseBoost > 0 {
+            alertPulseBoost *= CGFloat(exp(-9.0 * dt))
+            if alertPulseBoost < 0.005 { alertPulseBoost = 0 }
+            recomputeTargets()
+        }
+
+        // 2. 指数阻尼插值（帧率无关、平滑不抖动）
+        let gazeFactor = CGFloat(1.0 - exp(-15.0 * dt))
+        let pupilFactor = CGFloat(1.0 - exp(-10.5 * dt))
+        let catchFactor = CGFloat(1.0 - exp(-11.0 * dt))
+
+        gazeX += (targetGazeX - gazeX) * gazeFactor
+        gazeY += (targetGazeY - gazeY) * gazeFactor
+        pupilRadius += (targetPupilRadius - pupilRadius) * pupilFactor
+        catchlightStrength += (targetCatchlight - catchlightStrength) * catchFactor
+
+        // 3. 推进眨眼曲线（快闭 -> 短停 -> 柔睁）
+        if let start = blinkStartTime {
+            let elapsed = now - start
+            if elapsed < Self.blinkCloseDuration {
+                let t = CGFloat(elapsed / Self.blinkCloseDuration)
+                blinkProgress = t * t // easeInQuad
+            } else if elapsed < Self.blinkCloseDuration + Self.blinkHoldDuration {
+                blinkProgress = 1.0
+            } else if elapsed < Self.blinkTotalDuration {
+                let t = CGFloat((elapsed - Self.blinkCloseDuration - Self.blinkHoldDuration) / Self.blinkOpenDuration)
+                let inv = 1.0 - t
+                blinkProgress = inv * inv * inv // easeOutCubic
+            } else {
+                blinkProgress = 0
+                blinkStartTime = nil
+                if queuedBlinks > 0 {
+                    queuedBlinks -= 1
+                    nextQueuedBlinkTime = now + Self.doubleBlinkGap
+                }
+            }
+        } else if let nextBlink = nextQueuedBlinkTime, now >= nextBlink {
+            nextQueuedBlinkTime = nil
+            blinkStartTime = now
+        }
+
+        // 4. 全部收敛后立即停止 60Hz 定时器，回归 0% 后台开销
+        let isBlinking = (blinkStartTime != nil) || (nextQueuedBlinkTime != nil) || (queuedBlinks > 0)
+        let settled = !isBlinking
+            && alertPulseBoost == 0
+            && abs(gazeX - targetGazeX) < 0.003
+            && abs(gazeY - targetGazeY) < 0.003
+            && abs(pupilRadius - targetPupilRadius) < 0.004
+            && abs(catchlightStrength - targetCatchlight) < 0.008
+
+        if settled {
+            gazeX = targetGazeX
+            gazeY = targetGazeY
+            pupilRadius = targetPupilRadius
+            catchlightStrength = targetCatchlight
+            blinkProgress = 0
+            stopFrameTimer()
+        }
+    }
+
+    private func scheduleNextIdleEvent(initial: Bool = false) {
+        idleTimer?.invalidate()
+        idleTimer = nil
+
+        guard canAnimate, !shouldReduceMotion else { return }
+
+        let interval: Double
+        if initial {
+            interval = isInteractivePreview
+                ? Double.random(in: 1.0 ... 1.8)
+                : Double.random(in: 2.5 ... 4.0)
+        } else {
+            interval = isInteractivePreview
+                ? Double.random(in: 3.5 ... 6.0)
+                : Double.random(in: 6.5 ... 11.5)
+        }
+
+        let timer = Timer(timeInterval: interval, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.performIdleEvent()
+            }
+        }
+        timer.tolerance = isInteractivePreview ? 0.3 : 0.8
+        RunLoop.main.add(timer, forMode: .common)
+        idleTimer = timer
+    }
+
+    private func performIdleEvent() {
+        idleTimer = nil
+        guard canAnimate, !shouldReduceMotion else { return }
+
+        var extraCooldown: Double = 0
+
+        if isHovering || isPopoverOpen {
+            triggerBlink(double: Double.random(in: 0 ..< 1) < 0.25)
+        } else {
+            let roll = Double.random(in: 0 ..< 1)
+            if roll < 0.24 {
+                // 1. 偷看右侧状态栏实时指标（或随机向左看一眼）
+                let lookRight = Double.random(in: 0 ..< 1) < 0.68
+                let gx: CGFloat = lookRight ? CGFloat.random(in: 0.72 ... 0.90) : CGFloat.random(in: -0.86 ... -0.68)
+                let gy: CGFloat = CGFloat.random(in: -0.10 ... 0.14)
+                let hold = Double.random(in: 1.0 ... 1.65)
+                runIdleGlanceSequence(steps: [
+                    (delay: 0.0, gaze: CGPoint(x: gx, y: gy), blink: false),
+                    (delay: hold, gaze: .zero, blink: Double.random(in: 0 ..< 1) < 0.35)
+                ])
+                extraCooldown = hold
+            } else if roll < 0.46 {
+                // 2. 经典“左看 → 右看 → 回正”夜巡双段扫视
+                let firstDir: CGFloat = Bool.random() ? -1.0 : 1.0
+                let firstHold = Double.random(in: 0.68 ... 0.92)
+                let secondHold = Double.random(in: 0.78 ... 1.05)
+                runIdleGlanceSequence(steps: [
+                    (delay: 0.0, gaze: CGPoint(x: firstDir * 0.80, y: -0.06), blink: false),
+                    (delay: firstHold, gaze: CGPoint(x: -firstDir * 0.80, y: 0.04), blink: false),
+                    (delay: firstHold + secondHold, gaze: .zero, blink: true)
+                ])
+                extraCooldown = firstHold + secondHold
+            } else if roll < 0.64 {
+                // 3. 向下偷瞄屏幕（像在好奇地看你正在用的窗口）
+                let gx = CGFloat.random(in: -0.45 ... 0.45)
+                let hold = Double.random(in: 0.95 ... 1.45)
+                runIdleGlanceSequence(steps: [
+                    (delay: 0.0, gaze: CGPoint(x: gx, y: 0.62), blink: false),
+                    (delay: hold, gaze: .zero, blink: false)
+                ])
+                extraCooldown = hold
+            } else if roll < 0.86 {
+                // 4. 自然单次眨眼
+                triggerBlink(double: false)
+            } else {
+                // 5. 俏皮双眨眼
+                triggerBlink(double: true)
+            }
+        }
+
+        if extraCooldown > 0 {
+            let nextWait = extraCooldown + (isInteractivePreview ? Double.random(in: 3.0 ... 5.0) : Double.random(in: 5.5 ... 9.5))
+            let timer = Timer(timeInterval: nextWait, repeats: false) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.performIdleEvent()
+                }
+            }
+            timer.tolerance = isInteractivePreview ? 0.3 : 0.8
+            RunLoop.main.add(timer, forMode: .common)
+            idleTimer = timer
+        } else {
+            scheduleNextIdleEvent()
+        }
+    }
+
+    private func runIdleGlanceSequence(steps: [(delay: Double, gaze: CGPoint, blink: Bool)]) {
+        cancelPendingGlanceReset()
+        for step in steps {
+            if step.delay <= 0.001 {
+                idleGlanceGaze = step.gaze
+                if step.blink { triggerBlink(double: false) }
+                recomputeTargets()
+                startFrameTimerIfNeeded()
+            } else {
+                let timer = Timer(timeInterval: step.delay, repeats: false) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.canAnimate, !self.isHovering, !self.isPopoverOpen else { return }
+                        self.idleGlanceGaze = step.gaze
+                        if step.blink { self.triggerBlink(double: false) }
+                        self.recomputeTargets()
+                        self.startFrameTimerIfNeeded()
+                    }
+                }
+                timer.tolerance = 0.06
+                RunLoop.main.add(timer, forMode: .common)
+                glanceTimers.append(timer)
+            }
+        }
+    }
+
+    private func cancelPendingGlanceReset() {
+        for timer in glanceTimers {
+            timer.invalidate()
+        }
+        glanceTimers.removeAll()
+    }
+
+    private func stopFrameTimer() {
+        frameTimer?.invalidate()
+        frameTimer = nil
+    }
+
+    private func stopAllTimers() {
+        stopFrameTimer()
+        idleTimer?.invalidate()
+        idleTimer = nil
+        cancelPendingGlanceReset()
+    }
+}
+
+/// 绑定到 `TarsierEyeAnimator` 的独立子视图，确保动画帧只重绘 20×16 眼睛区域，不触发菜单栏其他指标刷新
+struct TarsierAnimatedMenuBarIcon: View {
+    @ObservedObject var animator: TarsierEyeAnimator
+    var color: Color = .primary
+    var size: CGSize = CGSize(width: 20, height: 16)
+
+    var body: some View {
+        TarsierMenuBarIcon(
+            color: color,
+            size: size,
+            blinkProgress: animator.blinkProgress,
+            gazeX: animator.gazeX,
+            gazeY: animator.gazeY,
+            pupilRadiusOverride: animator.pupilRadius,
+            catchlightStrength: animator.catchlightStrength
+        )
+    }
+}
+
+/// 方案 A 菜单栏单色极简模板图标（双环大眼 + 实心瞳孔，支持平滑眨眼、视线追踪与告警态瞳孔放大）
 struct TarsierMenuBarIcon: View {
     var isAlert: Bool = false
     var color: Color = .primary
+    var size: CGSize = CGSize(width: 20, height: 16)
+    var blinkProgress: CGFloat = 0
+    var gazeX: CGFloat = 0
+    var gazeY: CGFloat = 0
+    var pupilRadiusOverride: CGFloat? = nil
+    var catchlightStrength: CGFloat = 0
 
     var body: some View {
-        Canvas { ctx, size in
-            let w = size.width
-            let h = size.height
+        Canvas { ctx, canvasSize in
+            let w = canvasSize.width
+            let h = canvasSize.height
             let sx = w / 22.0
             let sy = h / 18.0
             let s = min(sx, sy)
@@ -115,20 +603,77 @@ struct TarsierMenuBarIcon: View {
 
             let ringR = 5.1 * s
             let strokeW = 1.65 * s
-            let pupilR = (isAlert ? 3.05 : 2.1) * s
+            let rawPupilR = pupilRadiusOverride ?? (isAlert ? 3.05 : 2.1)
+            let pupilR = rawPupilR * s
+
+            let openness = max(0.0, min(1.0, 1.0 - blinkProgress))
+
+            // 限制瞳孔最大位移，确保与眼眶内壁始终保留清晰留白
+            let innerRadius = ringR - strokeW * 0.5
+            let maxTravel = max(0.0, innerRadius - 0.42 * s - pupilR)
+            let clampedGazeDist = hypot(gazeX, gazeY)
+            let normGX = clampedGazeDist > 1.0 ? gazeX / clampedGazeDist : gazeX
+            let normGY = clampedGazeDist > 1.0 ? gazeY / clampedGazeDist : gazeY
+            let pupilDX = normGX * maxTravel
+            let pupilDY = normGY * maxTravel
 
             for cxRaw in [CGFloat(6.2), CGFloat(15.8)] {
                 let cx = ox + cxRaw * s
                 let cy = oy + 9.0 * s
+                // 上眼睑下落幅度大于下眼睑上提，更贴近真实眨眼形态
+                let lidCY = cy + (1.0 - openness) * ringR * 0.22
 
-                let ringRect = CGRect(x: cx - ringR, y: cy - ringR, width: ringR * 2, height: ringR * 2)
-                ctx.stroke(Path(ellipseIn: ringRect), with: .color(color), style: StrokeStyle(lineWidth: strokeW))
+                if openness <= 0.14 {
+                    // 闭合态：轻柔微笑弧线眼睑
+                    let closeRatio = 1.0 - openness / 0.14
+                    var lidPath = Path()
+                    lidPath.move(to: CGPoint(x: cx - ringR, y: lidCY))
+                    lidPath.addQuadCurve(
+                        to: CGPoint(x: cx + ringR, y: lidCY),
+                        control: CGPoint(x: cx, y: lidCY + 1.45 * s * closeRatio)
+                    )
+                    ctx.stroke(
+                        lidPath,
+                        with: .color(color),
+                        style: StrokeStyle(lineWidth: strokeW, lineCap: .round)
+                    )
+                } else {
+                    let ry = ringR * openness
+                    let eyeRect = CGRect(x: cx - ringR, y: lidCY - ry, width: ringR * 2, height: ry * 2)
+                    let eyePath = Path(ellipseIn: eyeRect)
 
-                let pupilRect = CGRect(x: cx - pupilR, y: cy - pupilR, width: pupilR * 2, height: pupilR * 2)
-                ctx.fill(Path(ellipseIn: pupilRect), with: .color(color))
+                    // 裁剪瞳孔在眼睑开口内，眨眼时自然被眼睑遮盖（使用轻量上下文拷贝，避免离屏位图分配）
+                    let clipInset = strokeW * 0.25
+                    let clipRect = eyeRect.insetBy(dx: clipInset, dy: min(ry * 0.6, clipInset))
+                    if clipRect.width > 0.5 && clipRect.height > 0.5 {
+                        var clippedCtx = ctx
+                        clippedCtx.clip(to: Path(ellipseIn: clipRect))
+
+                        let px = cx + pupilDX
+                        let py = cy + pupilDY
+                        let pupilRect = CGRect(x: px - pupilR, y: py - pupilR, width: pupilR * 2, height: pupilR * 2)
+
+                        if catchlightStrength > 0.08 && pupilR >= 1.6 * s {
+                            // 奇偶填充镂空高光点，浅色/深色/毛玻璃菜单栏均无混合伪影
+                            var pupilPath = Path()
+                            pupilPath.addEllipse(in: pupilRect)
+                            let glintR = pupilR * 0.28 * min(1.0, catchlightStrength)
+                            if glintR > 0.28 * s {
+                                let gx = px - pupilR * 0.34
+                                let gy = py - pupilR * 0.34
+                                pupilPath.addEllipse(in: CGRect(x: gx - glintR, y: gy - glintR, width: glintR * 2, height: glintR * 2))
+                            }
+                            clippedCtx.fill(pupilPath, with: .color(color), style: FillStyle(eoFill: true))
+                        } else {
+                            clippedCtx.fill(Path(ellipseIn: pupilRect), with: .color(color))
+                        }
+                    }
+
+                    ctx.stroke(eyePath, with: .color(color), style: StrokeStyle(lineWidth: strokeW))
+                }
             }
         }
-        .frame(width: 20, height: 16)
+        .frame(width: size.width, height: size.height)
     }
 }
 

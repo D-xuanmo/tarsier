@@ -26,6 +26,8 @@ final class AppSettings: ObservableObject {
 
     private let defaults = UserDefaults.standard
 
+    @Published var showMenuBarIcon: Bool { didSet { defaults.set(showMenuBarIcon, forKey: "mb_icon") } }
+    @Published var animateMenuBarIcon: Bool { didSet { defaults.set(animateMenuBarIcon, forKey: "mb_icon_anim") } }
     @Published var showMenuBarCPU: Bool { didSet { defaults.set(showMenuBarCPU, forKey: "mb_cpu") } }
     @Published var showMenuBarTemp: Bool { didSet { defaults.set(showMenuBarTemp, forKey: "mb_temp") } }
     @Published var showMenuBarSparkline: Bool { didSet { defaults.set(showMenuBarSparkline, forKey: "mb_spark") } }
@@ -70,6 +72,8 @@ final class AppSettings: ObservableObject {
     }
 
     private init() {
+        self.showMenuBarIcon = defaults.object(forKey: "mb_icon") as? Bool ?? true
+        self.animateMenuBarIcon = defaults.object(forKey: "mb_icon_anim") as? Bool ?? true
         self.showMenuBarCPU = defaults.object(forKey: "mb_cpu") as? Bool ?? true
         self.showMenuBarTemp = defaults.object(forKey: "mb_temp") as? Bool ?? true
         self.showMenuBarSparkline = defaults.object(forKey: "mb_spark") as? Bool ?? true
@@ -103,6 +107,31 @@ final class AppSettings: ObservableObject {
                 AutomationRule(matchPattern: "mds_stores", action: .lowPriority, isEnabled: false)
             ]
         }
+    }
+
+    func hasVisibleMenuBarMetric(hasTemperature: Bool, hasBattery: Bool) -> Bool {
+        showMenuBarSparkline
+            || showMenuBarCPU
+            || (showMenuBarTemp && hasTemperature)
+            || showMenuBarMemory
+            || showMenuBarNetwork
+            || (showMenuBarBattery && hasBattery)
+    }
+
+    func effectiveShowMenuBarIcon(hasTemperature: Bool, hasBattery: Bool) -> Bool {
+        showMenuBarIcon || !hasVisibleMenuBarMetric(hasTemperature: hasTemperature, hasBattery: hasBattery)
+    }
+
+    func visibleMenuBarItemCount(hasTemperature: Bool, hasBattery: Bool) -> Int {
+        var count = 0
+        if showMenuBarIcon { count += 1 }
+        if showMenuBarSparkline { count += 1 }
+        if showMenuBarCPU { count += 1 }
+        if showMenuBarTemp && hasTemperature { count += 1 }
+        if showMenuBarMemory { count += 1 }
+        if showMenuBarNetwork { count += 1 }
+        if showMenuBarBattery && hasBattery { count += 1 }
+        return count
     }
 
     func applyAppearance() {

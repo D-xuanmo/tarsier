@@ -27,6 +27,9 @@ final class TarsierAppDelegate: NSObject, NSApplicationDelegate {
         floatingPanel.onOpenMainWindow = { [weak self] tab, perfTab in
             self?.mainWindow.show(tab: tab, perfTab: perfTab)
         }
+        floatingPanel.onVisibilityChange = { [weak menuBar] isOpen in
+            menuBar?.setPopoverOpen(isOpen)
+        }
 
         SystemMonitor.shared.onMenuBarUpdate = { [weak menuBar] in
             menuBar?.updateSize(force: false)
