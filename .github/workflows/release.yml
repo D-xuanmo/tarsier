@@ -1,0 +1,172 @@
+name: Release macOS App
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '指定要发布的 Tag（例如 v0.1.0，留空则使用当前分支/Tag）'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Build Universal macOS App & Publish Release
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release metadata
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && -n "${INPUT_TAG}" ]]; then
+            TAG="${INPUT_TAG}"
+            git fetch --tags --force
+            git checkout "${TAG}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+
+          VERSION="${TAG#v}"
+          VERSION="${VERSION#V}"
+          BUILD_NUMBER="$(git rev-list --count HEAD)"
+          IS_PRERELEASE="false"
+          if [[ "${VERSION}" == *-* ]]; then
+            IS_PRERELEASE="true"
+          fi
+
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "build_number=${BUILD_NUMBER}" >> "${GITHUB_OUTPUT}"
+          echo "is_prerelease=${IS_PRERELEASE}" >> "${GITHUB_OUTPUT}"
+
+          echo "==> Release metadata: tag=${TAG}, version=${VERSION}, build=${BUILD_NUMBER}, prerelease=${IS_PRERELEASE}"
+
+      - name: Show Xcode & Swift toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Build Universal Tarsier.app (arm64 + x86_64)
+        env:
+          APP_VERSION: ${{ steps.meta.outputs.version }}
+          APP_BUILD: ${{ steps.meta.outputs.build_number }}
+          BUILD_UNIVERSAL: "1"
+        run: |
+          chmod +x scripts/build-app.sh
+          ./scripts/build-app.sh release
+
+      - name: Verify app bundle
+        run: |
+          set -euo pipefail
+          lipo -info build/Tarsier.app/Contents/MacOS/Tarsier
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" build/Tarsier.app/Contents/Info.plist
+          /usr/libexec/PlistBuddy -c "Print :CFBundleVersion" build/Tarsier.app/Contents/Info.plist
+          test -f build/Tarsier.app/Contents/Resources/LICENSE
+
+      - name: Package DMG, ZIP, and SHA256 checksums
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          DIST_DIR="${RUNNER_TEMP}/dist"
+          DMG_STAGE="${RUNNER_TEMP}/dmg-stage"
+          rm -rf "${DIST_DIR}" "${DMG_STAGE}"
+          mkdir -p "${DIST_DIR}" "${DMG_STAGE}"
+
+          ZIP_NAME="Tarsier-${VERSION}-universal.zip"
+          DMG_NAME="Tarsier-${VERSION}-universal.dmg"
+
+          # 1. ZIP（ditto 保留 macOS Bundle 属性与签名）
+          ditto -c -k --sequesterRsrc --keepParent build/Tarsier.app "${DIST_DIR}/${ZIP_NAME}"
+
+          # 2. DMG（包含 Tarsier.app、Applications 快捷方式与 LICENSE）
+          cp -R build/Tarsier.app "${DMG_STAGE}/Tarsier.app"
+          ln -s /Applications "${DMG_STAGE}/Applications"
+          cp LICENSE "${DMG_STAGE}/LICENSE"
+
+          hdiutil create \
+            -volname "Tarsier ${VERSION}" \
+            -srcfolder "${DMG_STAGE}" \
+            -ov \
+            -format UDZO \
+            "${DIST_DIR}/${DMG_NAME}"
+
+          # 3. SHA256 校验文件
+          cd "${DIST_DIR}"
+          shasum -a 256 "${DMG_NAME}" "${ZIP_NAME}" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          DIST_DIR="${RUNNER_TEMP}/dist"
+          DMG_PATH="${DIST_DIR}/Tarsier-${VERSION}-universal.dmg"
+          ZIP_PATH="${DIST_DIR}/Tarsier-${VERSION}-universal.zip"
+          SUMS_PATH="${DIST_DIR}/SHA256SUMS.txt"
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+
+          GENERATED_NOTES="$(gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" -f tag_name="${TAG}" --jq '.body' 2>/dev/null || true)"
+
+          {
+            if [[ -n "${GENERATED_NOTES}" ]]; then
+              echo "${GENERATED_NOTES}"
+              echo ""
+              echo "---"
+              echo ""
+            fi
+            cat <<EOF
+          ### 安装说明
+          - 支持 **Apple Silicon (M 系列)** 与 **Intel Mac**（Universal Binary），系统要求 **macOS 14.0+**。
+          - 推荐下载 \`Tarsier-${VERSION}-universal.dmg\`，打开后将 **Tarsier.app** 拖入 \`Applications\` 文件夹即可；也可直接下载 \`.zip\` 解压运行。
+          - 当前发布包使用 Ad-hoc 签名，首次启动如遇 macOS 提示“无法验证开发者”或“已损坏”，可在终端执行：
+            \`\`\`bash
+            xattr -cr /Applications/Tarsier.app
+            \`\`\`
+
+          ### SHA256 Checksums
+          \`\`\`
+          $(cat "${SUMS_PATH}")
+          \`\`\`
+          EOF
+          } > "${NOTES_FILE}"
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "==> Release ${TAG} already exists, updating assets and notes..."
+            gh release upload "${TAG}" "${DMG_PATH}" "${ZIP_PATH}" "${SUMS_PATH}" --clobber
+            gh release edit "${TAG}" --notes-file "${NOTES_FILE}"
+          else
+            EXTRA_ARGS=()
+            if [[ "${IS_PRERELEASE}" == "true" ]]; then
+              EXTRA_ARGS+=(--prerelease)
+            fi
+            gh release create "${TAG}" \
+              "${DMG_PATH}" \
+              "${ZIP_PATH}" \
+              "${SUMS_PATH}" \
+              --title "Tarsier ${TAG}" \
+              --notes-file "${NOTES_FILE}" \
+              "${EXTRA_ARGS[@]}"
+          fi

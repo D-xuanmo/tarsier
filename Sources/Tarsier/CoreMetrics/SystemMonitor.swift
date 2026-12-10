@@ -1,0 +1,696 @@
+import Foundation
+import Observation
+import AppKit
+
+enum MainNavTab: String, CaseIterable, Identifiable {
+    case processes = "进程"
+    case performance = "性能"
+    case connections = "端口"
+    case fileLocks = "文件占用"
+    case history = "历史回放"
+    case startup = "启动项与服务"
+    case rules = "自动化规则"
+    case settings = "设置"
+
+    var id: String { rawValue }
+
+    var symbolName: String {
+        switch self {
+        case .processes: return "square.grid.2x2"
+        case .performance: return "waveform.path.ecg"
+        case .connections: return "network"
+        case .fileLocks: return "lock.doc"
+        case .history: return "clock.arrow.circlepath"
+        case .startup: return "power"
+        case .rules: return "bolt.badge.automatic"
+        case .settings: return "gearshape"
+        }
+    }
+}
+
+enum PerformanceSubTab: String, CaseIterable, Identifiable {
+    case cpu = "CPU"
+    case memory = "内存"
+    case disk = "磁盘"
+    case network = "网络"
+    case gpu = "GPU"
+    case battery = "电池"
+
+    var id: String { rawValue }
+
+    var symbolName: String {
+        switch self {
+        case .cpu: return "cpu"
+        case .memory: return "memorychip"
+        case .disk: return "internaldrive"
+        case .network: return "wifi"
+        case .gpu: return "display"
+        case .battery: return "battery.75percent"
+        }
+    }
+}
+
+@MainActor
+@Observable
+final class SystemMonitor {
+    static let shared = SystemMonitor()
+
+    // Live Metrics
+    var cpu = CPUMetrics()
+    var memory = MemoryMetrics()
+    var disk = DiskMetrics()
+    var network = NetworkMetrics()
+    var gpu = GPUMetrics()
+    var battery = BatteryMetrics()
+
+    // Ring buffers (60 points for smooth rolling charts)
+    let ringCapacity = 60
+    var cpuHistory: [Double] = Array(repeating: 0, count: 60)
+    var cpuSysHistory: [Double] = Array(repeating: 0, count: 60)
+    var pCoreHistory: [Double] = Array(repeating: 0, count: 60)
+    var eCoreHistory: [Double] = Array(repeating: 0, count: 60)
+    var coreHistories: [[Double]] = []
+    var memHistory: [Double] = Array(repeating: 0, count: 60)
+    var netDownHistory: [Double] = Array(repeating: 0, count: 60) // MB/s
+    var netUpHistory: [Double] = Array(repeating: 0, count: 60)   // MB/s
+    var diskReadHistory: [Double] = Array(repeating: 0, count: 60) // MB/s
+    var diskWriteHistory: [Double] = Array(repeating: 0, count: 60) // MB/s
+    var diskIOPSHistory: [Double] = Array(repeating: 0, count: 60)
+    var gpuHistory: [Double] = Array(repeating: 0, count: 60)
+    var gpuRendererHistory: [Double] = Array(repeating: 0, count: 60)
+    var gpuTilerHistory: [Double] = Array(repeating: 0, count: 60)
+    var gpuMemoryGBHistory: [Double] = Array(repeating: 0, count: 60)
+    var batteryPowerHistory: [Double] = Array(repeating: 0, count: 60)
+
+    // Processes, Ports, File Locks, Startup, History
+    var processes: [ProcessItem] = []
+    var appGroups: [AppProcessGroup] = []
+    var runningAppCount: Int = 0
+    var connections: [PortConnection] = []
+    var listenPortCount: Int = 0
+    var selectedProcessConnections: [PortConnection] = []
+    var fileLocks: [FileLockItem] = []
+    var fileLockTargetPath: String = ""
+    var isScanningFileLocks: Bool = false
+    var startupItems: [StartupItem] = []
+    var historySamples: [HistorySample] = []
+
+    // Navigation & Global Selection
+    var activeNav: MainNavTab = .processes
+    var activePerfTab: PerformanceSubTab = .cpu
+    var selectedPid: Int32? = nil
+    var toastMessage: String? = nil
+
+    // Visibility state (used to throttle/skip off-screen heavy collectors)
+    @ObservationIgnored private var isMainWindowVisible: Bool = false
+    @ObservationIgnored private var isPopoverVisible: Bool = false
+    @ObservationIgnored private var isPopoverShowingPorts: Bool = false
+
+    // Collectors (accessed exclusively on workerQueue)
+    @ObservationIgnored private let workerQueue = DispatchQueue(label: "com.tarsier.metrics.worker", qos: .utility)
+    @ObservationIgnored private let cpuMemCollector = CPUAndMemoryCollector()
+    @ObservationIgnored private let processCollector = ProcessCollector()
+    @ObservationIgnored private let netDiskCollector = NetworkAndDiskCollector()
+    @ObservationIgnored private let sensorCollector = HardwareSensorsCollector()
+    @ObservationIgnored private let portLockScanner = PortAndFileLockScanner()
+    @ObservationIgnored private let startupManager = StartupManager()
+    @ObservationIgnored let historyStore = HistoryStore()
+
+    // Cached snapshots & timestamps (accessed exclusively on workerQueue)
+    @ObservationIgnored nonisolated(unsafe) private var lastThermalSnap = ThermalMetrics()
+    @ObservationIgnored nonisolated(unsafe) private var lastDiskSnap = DiskMetrics()
+    @ObservationIgnored nonisolated(unsafe) private var lastGPUSnap = GPUMetrics()
+    @ObservationIgnored nonisolated(unsafe) private var lastBatterySnap = BatteryMetrics()
+    @ObservationIgnored nonisolated(unsafe) private var lastTempSampleTime: TimeInterval = 0
+    @ObservationIgnored nonisolated(unsafe) private var lastBatterySampleTime: TimeInterval = 0
+    @ObservationIgnored nonisolated(unsafe) private var lastHistoryRecordTime: TimeInterval = 0
+    @ObservationIgnored nonisolated(unsafe) private var lastRuleProcessScanTime: TimeInterval = 0
+    @ObservationIgnored nonisolated(unsafe) private var lastConnectionsScanTime: TimeInterval = 0
+    @ObservationIgnored nonisolated(unsafe) private var lastSelectedPidPortScanTime: TimeInterval = 0
+    @ObservationIgnored nonisolated(unsafe) private var lastPruneTime: TimeInterval = 0
+
+    @ObservationIgnored private var timer: Timer?
+    @ObservationIgnored private var tickCounter: Int = 0
+    @ObservationIgnored private var isSampling: Bool = false
+    @ObservationIgnored private var appliedRuleKeys: Set<String> = []
+    @ObservationIgnored private var iconCache: [String: NSImage] = [:]
+
+    @ObservationIgnored var onMenuBarUpdate: (() -> Void)?
+    @ObservationIgnored var onMenuBarLayoutChange: (() -> Void)?
+
+    private init() {}
+
+    func start() {
+        stop()
+        // 启动时做一次完整轻扫初始化各项基础读数，不扫描全机端口/启动项/历史（按需懒加载）
+        sampleNow(includeConnections: false, forceAll: true)
+        scheduleTimer()
+    }
+
+    func restartTimer() {
+        scheduleTimer()
+    }
+
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    // MARK: - Visibility & Tab Lifecycle
+
+    func setMainWindowVisible(_ visible: Bool) {
+        guard isMainWindowVisible != visible else { return }
+        isMainWindowVisible = visible
+        if visible {
+            let needPorts = (activeNav == .connections)
+            sampleNow(includeConnections: needPorts, forceAll: true)
+            refreshSelectedProcessConnections()
+        }
+    }
+
+    func setPopoverVisible(_ visible: Bool) {
+        guard isPopoverVisible != visible else { return }
+        isPopoverVisible = visible
+        if !visible {
+            isPopoverShowingPorts = false
+        } else {
+            sampleNow(includeConnections: isPopoverShowingPorts, forceAll: true)
+        }
+    }
+
+    func setPopoverShowingPorts(_ showing: Bool) {
+        guard isPopoverShowingPorts != showing else { return }
+        isPopoverShowingPorts = showing
+        if showing && isPopoverVisible {
+            refreshConnectionsNow()
+        }
+    }
+
+    func selectNav(_ tab: MainNavTab) {
+        guard activeNav != tab else { return }
+        activeNav = tab
+        switch tab {
+        case .processes:
+            sampleNow(includeConnections: false, forceAll: true)
+            refreshSelectedProcessConnections()
+        case .performance:
+            sampleNow(includeConnections: false, forceAll: true)
+        case .connections:
+            refreshConnectionsNow()
+        case .startup:
+            if startupItems.isEmpty { refreshStartupItems() }
+        case .history:
+            if historySamples.isEmpty { loadHistory(hours: 24) }
+        default:
+            break
+        }
+    }
+
+    private func scheduleTimer() {
+        timer?.invalidate()
+        let interval = max(0.5, AppSettings.shared.refreshInterval)
+        let t = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.tickCounter += 1
+                self.sampleNow(includeConnections: false, forceAll: false)
+            }
+        }
+        // 允许系统合并定时器唤醒，降低功耗与 CPU 唤醒次数
+        t.tolerance = min(0.35, interval * 0.25)
+        timer = t
+    }
+
+    func sampleNow(includeConnections: Bool = false, forceAll: Bool = false) {
+        guard !isSampling else { return }
+        isSampling = true
+
+        let settings = AppSettings.shared
+        let rules = settings.automationRules.filter(\.isEnabled)
+        let retentionDays = settings.historyRetentionDays
+
+        let mainVisible = isMainWindowVisible
+        let popVisible = isPopoverVisible
+        let anyVisible = mainVisible || popVisible
+        let nav = activeNav
+        let viewingProcesses = popVisible || (mainVisible && nav == .processes)
+        let viewingPerfOrProcs = popVisible || (mainVisible && (nav == .processes || nav == .performance))
+        let viewingPorts = (mainVisible && nav == .connections) || (popVisible && isPopoverShowingPorts)
+        let wantTemp = anyVisible || settings.showMenuBarTemp || forceAll
+        let wantNet = anyVisible || settings.showMenuBarNetwork || forceAll
+        let wantBattery = popVisible || (mainVisible && nav == .performance) || settings.showMenuBarBattery || forceAll
+        let currentSelectedPid = (mainVisible && nav == .processes) ? selectedPid : nil
+        let existingProcs = processes
+
+        workerQueue.async { [weak self] in
+            guard let self else { return }
+            let now = Date().timeIntervalSinceReferenceDate
+
+            let shouldRecordHistory = (self.lastHistoryRecordTime == 0) || ((now - self.lastHistoryRecordTime) >= 10.0)
+            let shouldScanTemp = wantTemp && (forceAll || self.lastTempSampleTime == 0 || (now - self.lastTempSampleTime) >= 2.0)
+            let shouldScanBattery = (wantBattery || shouldRecordHistory) && (forceAll || self.lastBatterySampleTime == 0 || (now - self.lastBatterySampleTime) >= 5.0)
+            let shouldScanDisk = viewingPerfOrProcs || shouldRecordHistory || forceAll
+            let shouldScanGPU = viewingPerfOrProcs || shouldRecordHistory || forceAll
+            let shouldScanNet = wantNet || shouldRecordHistory
+
+            let shouldScanConnections = includeConnections || (viewingPorts && (self.lastConnectionsScanTime == 0 || (now - self.lastConnectionsScanTime) >= 3.0))
+            let shouldScanRules = !rules.isEmpty && (self.lastRuleProcessScanTime == 0 || (now - self.lastRuleProcessScanTime) >= 3.0)
+            let shouldScanProcesses = viewingProcesses || shouldScanConnections || shouldRecordHistory || shouldScanRules || forceAll
+
+            // 1. 始终采集的轻量核心指标（CPU + 内存，< 0.1ms）
+            var cpuSnap = self.cpuMemCollector.collectCPU()
+            let memSnap = self.cpuMemCollector.collectMemory()
+
+            // 2. 按需采集温度（每 2 秒，带 HID 缓存）
+            if shouldScanTemp {
+                self.lastThermalSnap = self.sensorCollector.collectTemperatures()
+                self.lastTempSampleTime = now
+            }
+            cpuSnap.temperatureC = self.lastThermalSnap.cpuTemperatureC
+
+            // 3. 按需采集网络
+            let netSnap: NetworkMetrics? = shouldScanNet ? self.netDiskCollector.collectNetwork() : nil
+
+            // 4. 按需采集磁盘（仅窗口可见或写历史时）
+            var diskSnap: DiskMetrics? = nil
+            if shouldScanDisk {
+                var d = self.netDiskCollector.collectDisk()
+                if d.smartTemperatureC == nil {
+                    d.smartTemperatureC = self.lastThermalSnap.nandTemperatureC
+                }
+                self.lastDiskSnap = d
+                diskSnap = d
+            }
+
+            // 5. 按需采集 GPU（仅窗口可见或写历史时）
+            var gpuSnap: GPUMetrics? = nil
+            if shouldScanGPU {
+                var g = self.sensorCollector.collectGPU()
+                g.temperatureC = self.lastThermalSnap.gpuTemperatureC
+                self.lastGPUSnap = g
+                gpuSnap = g
+            }
+
+            // 6. 按需采集电池（每 5 秒）
+            var batSnap: BatteryMetrics? = nil
+            if shouldScanBattery {
+                var b = self.sensorCollector.collectBattery()
+                if b.temperatureC == nil {
+                    b.temperatureC = self.lastThermalSnap.batteryTemperatureC
+                }
+                self.lastBatterySnap = b
+                self.lastBatterySampleTime = now
+                batSnap = b
+            }
+
+            // 7. 按需采集进程列表（仅窗口在进程/浮窗、或每 10 秒写历史、或每 3 秒规则检查、或扫端口时）
+            var procList: [ProcessItem]? = nil
+            var groups: [AppProcessGroup]? = nil
+            var triggeredRuleIDs: [UUID] = []
+
+            if shouldScanProcesses {
+                let collected = self.processCollector.collectProcesses()
+                procList = collected
+                if viewingProcesses || forceAll {
+                    groups = Self.buildAppGroups(from: collected)
+                }
+
+                // 自动化规则检查
+                if !rules.isEmpty {
+                    self.lastRuleProcessScanTime = now
+                    for p in collected {
+                        for rule in rules {
+                            let key = "\(rule.id.uuidString)-\(p.pid)"
+                            if self.appliedRuleKeys.contains(key) { continue }
+                            let pattern = rule.matchPattern.lowercased()
+                            guard !pattern.isEmpty else { continue }
+                            if p.name.lowercased().contains(pattern) || p.executablePath.lowercased().contains(pattern) {
+                                let ok: Bool
+                                switch rule.action {
+                                case .efficiencyMode:
+                                    ok = ProcessCollector.setEfficiencyMode(pid: p.pid, enabled: true)
+                                case .lowPriority:
+                                    ok = ProcessCollector.setNiceValue(pid: p.pid, nice: 15)
+                                case .highPriority:
+                                    ok = ProcessCollector.setNiceValue(pid: p.pid, nice: -5)
+                                }
+                                if ok {
+                                    self.processCollector.invalidatePriorityCache(for: p.pid)
+                                    self.appliedRuleKeys.insert(key)
+                                    triggeredRuleIDs.append(rule.id)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 8. 仅当用户正在看端口页面或手动刷新时，才扫描全机 Socket 端口
+            var conns: [PortConnection]? = nil
+            if shouldScanConnections {
+                let sourceProcs = procList ?? existingProcs
+                conns = self.portLockScanner.scanConnections(processes: sourceProcs)
+                self.lastConnectionsScanTime = now
+            }
+
+            // 9. 进程页右侧详情：仅针对当前选中的单个 PID 扫端口（开销降数百倍）
+            var selectedPorts: [PortConnection]? = nil
+            if let selPid = currentSelectedPid,
+               (forceAll || self.lastSelectedPidPortScanTime == 0 || (now - self.lastSelectedPidPortScanTime) >= 2.0) {
+                let sourceProcs = procList ?? existingProcs
+                let procName = sourceProcs.first(where: { $0.pid == selPid })?.name ?? "PID \(selPid)"
+                selectedPorts = self.portLockScanner.scanConnections(forPid: selPid, processName: procName)
+                self.lastSelectedPidPortScanTime = now
+            }
+
+            // 10. 每 10 秒写一次本地历史记录
+            if shouldRecordHistory {
+                self.lastHistoryRecordTime = now
+                let sourceProcs = procList ?? existingProcs
+                let top = sourceProcs
+                    .sorted { $0.cpuPercent > $1.cpuPercent }
+                    .prefix(5)
+                    .map { HistoryTopProcess(pid: $0.pid, name: $0.name, cpuPercent: $0.cpuPercent, memoryBytes: $0.memoryBytes) }
+                let d = diskSnap ?? self.lastDiskSnap
+                let g = gpuSnap ?? self.lastGPUSnap
+                let b = batSnap ?? self.lastBatterySnap
+                let netDown = (netSnap?.downBytesPerSec ?? 0) / 1_048_576.0
+                self.historyStore.record(
+                    cpu: cpuSnap.totalUsage,
+                    mem: memSnap.usedPercentage,
+                    diskMBs: (d.readBytesPerSec + d.writeBytesPerSec) / 1_048_576.0,
+                    netDownMBs: netDown,
+                    gpu: g.utilizationPercent,
+                    batteryWatts: abs(b.powerWatts),
+                    topProcesses: Array(top)
+                )
+                if self.lastPruneTime == 0 || (now - self.lastPruneTime) >= 300.0 {
+                    self.lastPruneTime = now
+                    self.historyStore.pruneOlderThan(days: retentionDays)
+                }
+            }
+
+            Task { @MainActor in
+                self.cpu = cpuSnap
+                self.memory = memSnap
+                self.pushRing(&self.cpuHistory, cpuSnap.totalUsage)
+                self.pushRing(&self.cpuSysHistory, cpuSnap.systemUsage)
+                self.pushRing(&self.pCoreHistory, cpuSnap.pCoreAverage)
+                self.pushRing(&self.eCoreHistory, cpuSnap.eCoreAverage)
+                if !cpuSnap.coreUsages.isEmpty {
+                    if self.coreHistories.count != cpuSnap.coreUsages.count {
+                        self.coreHistories = Array(
+                            repeating: Array(repeating: 0, count: self.ringCapacity),
+                            count: cpuSnap.coreUsages.count
+                        )
+                    }
+                    for idx in 0..<cpuSnap.coreUsages.count {
+                        self.pushRing(&self.coreHistories[idx], cpuSnap.coreUsages[idx])
+                    }
+                }
+                self.pushRing(&self.memHistory, memSnap.usedPercentage)
+
+                if let netSnap {
+                    self.network = netSnap
+                    self.pushRing(&self.netDownHistory, netSnap.downBytesPerSec / 1_048_576.0)
+                    self.pushRing(&self.netUpHistory, netSnap.upBytesPerSec / 1_048_576.0)
+                }
+                if let diskSnap {
+                    self.disk = diskSnap
+                    self.pushRing(&self.diskReadHistory, diskSnap.readBytesPerSec / 1_048_576.0)
+                    self.pushRing(&self.diskWriteHistory, diskSnap.writeBytesPerSec / 1_048_576.0)
+                    self.pushRing(&self.diskIOPSHistory, diskSnap.readIOPS + diskSnap.writeIOPS)
+                }
+                if let gpuSnap {
+                    self.gpu = gpuSnap
+                    self.pushRing(&self.gpuHistory, gpuSnap.utilizationPercent)
+                    self.pushRing(&self.gpuRendererHistory, gpuSnap.rendererPercent)
+                    self.pushRing(&self.gpuTilerHistory, gpuSnap.tilerPercent)
+                    self.pushRing(&self.gpuMemoryGBHistory, Double(gpuSnap.inUseMemoryBytes) / 1_073_741_824.0)
+                }
+                if let batSnap {
+                    self.battery = batSnap
+                    self.pushRing(&self.batteryPowerHistory, abs(batSnap.powerWatts))
+                }
+                if let procList {
+                    // 仅当界面可见进程视图或尚无数据时发布到 Observable，避免后台纯写历史时唤醒无关视图
+                    if viewingProcesses || forceAll || self.processes.isEmpty {
+                        self.processes = procList
+                        if let groups {
+                            self.appGroups = groups
+                            self.runningAppCount = groups.reduce(0) { $0 + ($1.bundlePath != nil ? 1 : 0) }
+                        }
+                        if self.selectedPid == nil {
+                            self.selectedPid = procList.max(by: { $0.cpuPercent < $1.cpuPercent })?.pid
+                        }
+                    }
+                }
+                if let conns {
+                    self.connections = conns
+                    self.listenPortCount = conns.reduce(0) { $0 + ($1.state == "LISTEN" ? 1 : 0) }
+                }
+                if let selectedPorts {
+                    self.selectedProcessConnections = selectedPorts
+                }
+
+                if !triggeredRuleIDs.isEmpty {
+                    for id in triggeredRuleIDs {
+                        if let idx = AppSettings.shared.automationRules.firstIndex(where: { $0.id == id }) {
+                            AppSettings.shared.automationRules[idx].hitCount += 1
+                            AppSettings.shared.automationRules[idx].lastHitDate = Date()
+                        }
+                    }
+                }
+
+                self.isSampling = false
+                self.onMenuBarUpdate?()
+            }
+        }
+    }
+
+    func refreshSelectedProcessConnections() {
+        guard let pid = selectedPid else {
+            selectedProcessConnections = []
+            return
+        }
+        let procName = processes.first(where: { $0.pid == pid })?.name ?? "PID \(pid)"
+        workerQueue.async { [weak self] in
+            guard let self else { return }
+            let found = self.portLockScanner.scanConnections(forPid: pid, processName: procName)
+            self.lastSelectedPidPortScanTime = Date().timeIntervalSinceReferenceDate
+            Task { @MainActor in
+                if self.selectedPid == pid {
+                    self.selectedProcessConnections = found
+                }
+            }
+        }
+    }
+
+    private func pushRing(_ arr: inout [Double], _ val: Double) {
+        if arr.count >= ringCapacity { arr.removeFirst() }
+        arr.append(val)
+    }
+
+    // MARK: - Actions
+
+    func scanFileLocks(for path: String) {
+        fileLockTargetPath = path
+        isScanningFileLocks = true
+        let currentProcs = processes
+        workerQueue.async { [weak self] in
+            guard let self else { return }
+            let found = self.portLockScanner.scanFileLocks(targetPath: path, processes: currentProcs)
+            Task { @MainActor in
+                self.fileLocks = found
+                self.isScanningFileLocks = false
+                self.showToast("扫描完成：发现 \(found.count) 个进程占用该路径")
+            }
+        }
+    }
+
+    func refreshConnectionsNow() {
+        let currentProcs = processes
+        workerQueue.async { [weak self] in
+            guard let self else { return }
+            let procs = currentProcs.isEmpty ? self.processCollector.collectProcesses() : currentProcs
+            let conns = self.portLockScanner.scanConnections(processes: procs)
+            self.lastConnectionsScanTime = Date().timeIntervalSinceReferenceDate
+            let listenCount = conns.reduce(0) { $0 + ($1.state == "LISTEN" ? 1 : 0) }
+            Task { @MainActor in
+                self.connections = conns
+                self.listenPortCount = listenCount
+            }
+        }
+    }
+
+    func refreshStartupItems() {
+        workerQueue.async { [weak self] in
+            guard let self else { return }
+            let items = self.startupManager.scanStartupItems()
+            Task { @MainActor in
+                self.startupItems = items
+            }
+        }
+    }
+
+    func plistPreview(for item: StartupItem) -> String {
+        startupManager.readPlistPreview(path: item.plistPath)
+    }
+
+    func toggleStartupItem(_ item: StartupItem) {
+        let targetEnabled = !item.isRunning
+        workerQueue.async { [weak self] in
+            guard let self else { return }
+            let res = self.startupManager.setUserAgentEnabled(item: item, enabled: targetEnabled)
+            let updated = self.startupManager.scanStartupItems()
+            Task { @MainActor in
+                self.startupItems = updated
+                self.showToast(res.message)
+            }
+        }
+    }
+
+    func loadHistory(hours: Double) {
+        workerQueue.async { [weak self] in
+            guard let self else { return }
+            let samples = self.historyStore.fetchSamples(lastHours: hours)
+            Task { @MainActor in
+                self.historySamples = samples
+            }
+        }
+    }
+
+    func terminateProcess(pid: Int32, name: String, force: Bool) {
+        let ok = ProcessCollector.terminateProcess(pid: pid, force: force)
+        if ok {
+            showToast(force ? "已强制结束 \(name)" : "已请求退出 \(name)")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                self.sampleNow(includeConnections: true)
+                if !self.fileLockTargetPath.isEmpty {
+                    self.scanFileLocks(for: self.fileLockTargetPath)
+                }
+            }
+        } else {
+            showToast("无法结束 \(name) (PID \(pid))，可能需要更高权限")
+        }
+    }
+
+    func terminateProcessTree(pid: Int32, name: String, force: Bool) {
+        let count = ProcessCollector.terminateProcessTree(rootPid: pid, allProcesses: processes, force: force)
+        showToast(count > 0 ? "已结束 \(name) 进程树（共 \(count) 个进程）" : "无法结束进程树，可能需要更高权限")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            self.sampleNow(includeConnections: true)
+        }
+    }
+
+    func toggleEfficiencyMode(for item: ProcessItem) {
+        let target = !item.isEfficiencyMode
+        let pid = item.pid
+        let ok = ProcessCollector.setEfficiencyMode(pid: pid, enabled: target)
+        if ok {
+            showToast("\(item.name) 已\(target ? "开启" : "关闭")后台能效模式")
+            workerQueue.async { [weak self] in
+                self?.processCollector.invalidatePriorityCache(for: pid)
+            }
+            sampleNow(forceAll: true)
+        } else {
+            showToast("切换 \(item.name) 能效模式失败（仅支持当前用户进程）")
+        }
+    }
+
+    func icon(for bundlePath: String?, executablePath: String) -> NSImage {
+        let key = bundlePath ?? executablePath
+        if let cached = iconCache[key] { return cached }
+        if iconCache.count >= 300 {
+            iconCache.removeAll(keepingCapacity: true)
+        }
+        let pathToUse = bundlePath ?? executablePath
+        let img = NSWorkspace.shared.icon(forFile: pathToUse)
+        img.size = NSSize(width: 18, height: 18)
+        iconCache[key] = img
+        return img
+    }
+
+    func showToast(_ message: String) {
+        toastMessage = message
+        let current = message
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.8) { [weak self] in
+            if self?.toastMessage == current {
+                self?.toastMessage = nil
+            }
+        }
+    }
+
+    // MARK: - Grouping & Tree Builders
+
+    nonisolated private static func buildAppGroups(from list: [ProcessItem]) -> [AppProcessGroup] {
+        var buckets: [String: [ProcessItem]] = [:]
+        for p in list {
+            let key = p.bundlePath ?? "proc::\(p.appName)"
+            buckets[key, default: []].append(p)
+        }
+        return buckets.map { key, procs in
+            let pidSet = Set(procs.map(\.pid))
+            // 稳定选择宿主主进程（不再按 CPU 最高子进程随机跳动）
+            let primary = procs
+                .filter(\.isMainAppProcess)
+                .min(by: { $0.pid < $1.pid })
+                ?? procs.filter { !pidSet.contains($0.ppid) }.min(by: { $0.pid < $1.pid })
+                ?? procs.min(by: { $0.pid < $1.pid })!
+
+            let sorted = procs.sorted { a, b in
+                if a.pid == primary.pid { return true }
+                if b.pid == primary.pid { return false }
+                if a.cpuPercent != b.cpuPercent { return a.cpuPercent > b.cpuPercent }
+                return a.memoryBytes > b.memoryBytes
+            }
+            let totalRead = procs.reduce(0) { $0 + $1.diskReadBytesPerSec }
+            let totalWrite = procs.reduce(0) { $0 + $1.diskWriteBytesPerSec }
+            return AppProcessGroup(
+                groupKey: key,
+                appName: primary.appName,
+                bundlePath: primary.bundlePath,
+                primaryPid: primary.pid,
+                totalCPU: procs.reduce(0) { $0 + $1.cpuPercent },
+                totalMemoryBytes: procs.reduce(0) { $0 + $1.memoryBytes },
+                totalDiskReadBytesPerSec: totalRead,
+                totalDiskWriteBytesPerSec: totalWrite,
+                totalDiskBytesPerSec: totalRead + totalWrite,
+                totalThreads: procs.reduce(0) { $0 + $1.threadCount },
+                totalHandles: procs.reduce(0) { $0 + $1.handleCount },
+                processes: sorted
+            )
+        }
+    }
+
+    func buildProcessTree(filtered: [ProcessItem]) -> [ProcessTreeNode] {
+        let pidSet = Set(filtered.map(\.pid))
+        var childrenMap: [Int32: [ProcessItem]] = [:]
+        var roots: [ProcessItem] = []
+
+        for p in filtered {
+            if pidSet.contains(p.ppid) && p.ppid != p.pid {
+                childrenMap[p.ppid, default: []].append(p)
+            } else {
+                roots.append(p)
+            }
+        }
+
+        roots.sort { $0.cpuPercent > $1.cpuPercent }
+        var out: [ProcessTreeNode] = []
+        var visited: Set<Int32> = []
+
+        func walk(_ proc: ProcessItem, depth: Int) {
+            if visited.contains(proc.pid) { return }
+            visited.insert(proc.pid)
+            let kids = (childrenMap[proc.pid] ?? []).sorted { $0.cpuPercent > $1.cpuPercent }
+            out.append(ProcessTreeNode(process: proc, depth: min(depth, 6), hasChildren: !kids.isEmpty))
+            for k in kids {
+                walk(k, depth: depth + 1)
+            }
+        }
+
+        for r in roots { walk(r, depth: 0) }
+        return out
+    }
+}

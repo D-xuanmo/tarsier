@@ -1,0 +1,1007 @@
+import SwiftUI
+import AppKit
+
+enum ProcessViewMode: String, CaseIterable {
+    case app = "应用视图"
+    case tree = "进程树"
+    case flat = "平铺列表"
+}
+
+enum ProcessSortColumn: String, CaseIterable {
+    case name = "名称"
+    case pid = "PID"
+    case cpu = "CPU"
+    case memory = "内存"
+    case diskRead = "磁盘读取"
+    case diskWrite = "磁盘写入"
+    case threads = "线程"
+    case handles = "句柄"
+}
+
+private enum ProcessTableCol {
+    static let pid: CGFloat = 50
+    static let cpu: CGFloat = 66
+    static let memory: CGFloat = 76
+    static let diskRead: CGFloat = 70
+    static let diskWrite: CGFloat = 70
+    static let threads: CGFloat = 52
+    static let handles: CGFloat = 62
+}
+
+struct ProcessesView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Bindable var monitor: SystemMonitor
+
+    @State private var viewMode: ProcessViewMode = .app
+    @State private var archFilter: ProcessArchitecture = .all
+    @State private var sortCol: ProcessSortColumn = .cpu
+    @State private var sortAscending: Bool = false
+    @State private var onlyHighLoad: Bool = false
+    @State private var searchText: String = ""
+    @State private var expandedGroups: Set<String> = []
+    @State private var cachedCommandLine: String = ""
+    @State private var hoveredMetricTab: PerformanceSubTab? = nil
+    @State private var hoveredSortCol: ProcessSortColumn? = nil
+    @State private var hoveredRowPid: Int32? = nil
+
+    private func isHighLoad(_ p: ProcessItem) -> Bool {
+        let memRatio = monitor.memory.totalBytes > 0
+            ? Double(p.memoryBytes) / Double(monitor.memory.totalBytes)
+            : 0
+        return p.cpuPercent >= 80.0 || memRatio >= 0.20
+    }
+
+    private var baseFilteredProcesses: [ProcessItem] {
+        let q = searchText.trimmingCharacters(in: .whitespaces).lowercased()
+        return monitor.processes.filter { p in
+            if archFilter != .all && p.architecture != archFilter { return false }
+            if q.isEmpty { return true }
+            return p.name.lowercased().contains(q)
+                || p.appName.lowercased().contains(q)
+                || "\(p.pid)".contains(q)
+                || p.user.lowercased().contains(q)
+        }
+    }
+
+    private var warningProcessCount: Int {
+        baseFilteredProcesses.reduce(0) { $0 + (isHighLoad($1) ? 1 : 0) }
+    }
+
+    private var filteredProcesses: [ProcessItem] {
+        guard onlyHighLoad else { return baseFilteredProcesses }
+        return baseFilteredProcesses.filter { isHighLoad($0) }
+    }
+
+    private var selectedProcess: ProcessItem? {
+        if let pid = monitor.selectedPid, let found = monitor.processes.first(where: { $0.pid == pid }) {
+            return found
+        }
+        return filteredProcesses.first
+    }
+
+    var body: some View {
+        VStack(spacing: 12) {
+            metricsOverviewBar
+            toolbar
+            HStack(spacing: 12) {
+                processListPane
+                    .frame(minWidth: 540, maxWidth: .infinity, maxHeight: .infinity)
+                inspectorPane
+                    .frame(width: 278)
+                    .frame(maxHeight: .infinity)
+            }
+        }
+        .padding(14)
+        .onChange(of: monitor.selectedPid) { _, newPid in
+            updateCommandLine(for: newPid)
+            monitor.refreshSelectedProcessConnections()
+        }
+        .onAppear {
+            updateCommandLine(for: monitor.selectedPid)
+            monitor.refreshSelectedProcessConnections()
+        }
+    }
+
+    // MARK: - Top 5 Hardware Monitoring Strip
+
+    private var metricsOverviewBar: some View {
+        HStack(spacing: 10) {
+            // 1. CPU
+            overviewMetricCard(
+                tab: .cpu,
+                title: "CPU",
+                icon: "cpu",
+                accent: TarsierPalette.cpu,
+                valueText: String(format: "%.1f%%", monitor.cpu.totalUsage),
+                footerLeft: cpuFooterLeft,
+                footerRight: monitor.cpu.temperatureC.map { String(format: "%.1f°C", $0) } ?? "--°C",
+                footerRightColor: temperatureColor(monitor.cpu.temperatureC)
+            ) {
+                SmoothWaveChart(
+                    primary: monitor.cpuHistory,
+                    secondary: monitor.cpuSysHistory,
+                    primaryColor: TarsierPalette.cpu,
+                    secondaryColor: TarsierPalette.cpuSystem,
+                    maxValue: 100
+                )
+            }
+
+            // 2. 内存
+            overviewMetricCard(
+                tab: .memory,
+                title: "内存",
+                icon: "memorychip",
+                accent: TarsierPalette.memory,
+                valueText: String(format: "%.0f%%", monitor.memory.usedPercentage),
+                footerLeft: "\(ByteFormat.memoryCompact(monitor.memory.usedBytes))/\(ByteFormat.memoryCompact(monitor.memory.totalBytes))",
+                footerRight: "压力\(monitor.memory.pressure.rawValue)",
+                footerRightColor: memoryPressureColor
+            ) {
+                SmoothWaveChart(
+                    primary: monitor.memHistory,
+                    primaryColor: TarsierPalette.memory,
+                    maxValue: 100
+                )
+            }
+
+            // 3. 磁盘
+            overviewMetricCard(
+                tab: .disk,
+                title: "磁盘",
+                icon: "internaldrive",
+                accent: TarsierPalette.disk,
+                valueText: ByteFormat.speedCompact(monitor.disk.readBytesPerSec + monitor.disk.writeBytesPerSec),
+                footerLeft: "读 \(ByteFormat.speedCompact(monitor.disk.readBytesPerSec)) · 写 \(ByteFormat.speedCompact(monitor.disk.writeBytesPerSec))",
+                footerRight: monitor.disk.smartTemperatureC.map { String(format: "%.0f°C", $0) } ?? "余\(ByteFormat.memoryCompact(monitor.disk.availableSpaceBytes))",
+                footerRightColor: monitor.disk.smartTemperatureC != nil ? temperatureColor(monitor.disk.smartTemperatureC) : .secondary
+            ) {
+                SmoothWaveChart(
+                    primary: monitor.diskReadHistory,
+                    secondary: monitor.diskWriteHistory,
+                    primaryColor: TarsierPalette.memory,
+                    secondaryColor: TarsierPalette.disk,
+                    maxValue: 0
+                )
+            }
+
+            // 4. 网络
+            overviewMetricCard(
+                tab: .network,
+                title: "网络",
+                icon: "wifi",
+                accent: TarsierPalette.network,
+                valueText: "↓\(ByteFormat.speedCompact(monitor.network.downBytesPerSec))",
+                footerLeft: "↑ \(ByteFormat.speedCompact(monitor.network.upBytesPerSec))",
+                footerRight: shortNetworkInterface,
+                footerRightColor: .secondary
+            ) {
+                SmoothWaveChart(
+                    primary: monitor.netDownHistory,
+                    secondary: monitor.netUpHistory,
+                    primaryColor: TarsierPalette.network,
+                    secondaryColor: TarsierPalette.cpu,
+                    maxValue: 0
+                )
+            }
+
+            // 5. GPU
+            overviewMetricCard(
+                tab: .gpu,
+                title: "GPU",
+                icon: "display",
+                accent: TarsierPalette.gpu,
+                valueText: String(format: "%.0f%%", monitor.gpu.utilizationPercent),
+                footerLeft: "显存 \(ByteFormat.memoryCompact(monitor.gpu.inUseMemoryBytes))",
+                footerRight: monitor.gpu.temperatureC.map { String(format: "%.1f°C", $0) } ?? String(format: "渲染 %.0f%%", monitor.gpu.rendererPercent),
+                footerRightColor: monitor.gpu.temperatureC != nil ? temperatureColor(monitor.gpu.temperatureC) : .secondary
+            ) {
+                SmoothWaveChart(
+                    primary: monitor.gpuHistory,
+                    primaryColor: TarsierPalette.gpu,
+                    maxValue: 100
+                )
+            }
+        }
+    }
+
+    private func overviewMetricCard<ChartContent: View>(
+        tab: PerformanceSubTab,
+        title: String,
+        icon: String,
+        accent: Color,
+        valueText: String,
+        footerLeft: String,
+        footerRight: String,
+        footerRightColor: Color,
+        @ViewBuilder chart: () -> ChartContent
+    ) -> some View {
+        let isHovered = hoveredMetricTab == tab
+        return Button {
+            monitor.activePerfTab = tab
+            monitor.selectNav(.performance)
+        } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 5) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .fill(accent.opacity(0.13))
+                            .frame(width: 19, height: 19)
+                        Image(systemName: icon)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(accent)
+                    }
+                    Text(title)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                    Text(valueText)
+                        .font(.system(size: 13.5, weight: .bold).monospacedDigit())
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                }
+
+                chart()
+                    .frame(height: 36)
+
+                HStack(spacing: 4) {
+                    Text(footerLeft)
+                        .font(.system(size: 10).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 4)
+                    Text(footerRight)
+                        .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(footerRightColor)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .tarsierGlassCard(cornerRadius: 11, interactive: true)
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(isHovered ? accent.opacity(0.45) : Color.clear, lineWidth: 1)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            hoveredMetricTab = hovering ? tab : (hoveredMetricTab == tab ? nil : hoveredMetricTab)
+        }
+        .help("点击查看 \(title) 详细性能监控")
+    }
+
+    private var cpuFooterLeft: String {
+        if monitor.cpu.efficiencyCoreCount > 0 {
+            return String(format: "P %.0f%% · E %.0f%%", monitor.cpu.pCoreAverage, monitor.cpu.eCoreAverage)
+        }
+        return String(format: "用户 %.0f%% · 内核 %.0f%%", monitor.cpu.userUsage, monitor.cpu.systemUsage)
+    }
+
+    private var shortNetworkInterface: String {
+        if let active = monitor.network.interfaces.first(where: { $0.name.hasPrefix("en") && $0.ipv4 != "--" }) {
+            return active.name
+        }
+        return monitor.network.interfaces.first?.name ?? "en0"
+    }
+
+    private var memoryPressureColor: Color {
+        switch monitor.memory.pressure {
+        case .normal: return TarsierPalette.battery
+        case .warning: return .orange
+        case .critical: return .red
+        }
+    }
+
+    private func temperatureColor(_ tempC: Double?) -> Color {
+        guard let tempC else { return .secondary }
+        if tempC >= 82 { return .red }
+        if tempC >= 68 { return .orange }
+        return .secondary
+    }
+
+    // MARK: - Refined Toolbar
+
+    private var toolbar: some View {
+        HStack(spacing: 10) {
+            TarsierSegmentedControl(
+                options: ProcessViewMode.allCases,
+                selection: $viewMode,
+                title: \.rawValue
+            )
+
+            TarsierSegmentedControl(
+                options: ProcessArchitecture.allCases,
+                selection: $archFilter,
+                title: \.rawValue
+            )
+
+            Text(verbatim: viewMode == .app && searchText.isEmpty && archFilter == .all && !onlyHighLoad
+                 ? "\(monitor.runningAppCount) 个应用 · \(filteredProcesses.count) 个进程"
+                 : "\(filteredProcesses.count) 个进程")
+                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+
+            if warningProcessCount > 0 || onlyHighLoad {
+                Button {
+                    onlyHighLoad.toggle()
+                } label: {
+                    HStack(spacing: 3.5) {
+                        Image(systemName: onlyHighLoad ? "exclamationmark.triangle.fill" : "exclamationmark.triangle")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text(verbatim: onlyHighLoad ? "仅看高负载 (\(warningProcessCount))" : "\(warningProcessCount)")
+                            .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                        if onlyHighLoad {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 8.5, weight: .bold))
+                        }
+                    }
+                    .foregroundStyle(onlyHighLoad ? Color.white : Color.orange)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3.5)
+                    .background(
+                        onlyHighLoad ? Color.orange : Color.orange.opacity(0.14),
+                        in: Capsule()
+                    )
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(Color.orange.opacity(0.30), lineWidth: 0.75)
+                    )
+                }
+                .buttonStyle(.plain)
+                .help(onlyHighLoad ? "点击恢复显示全部进程" : "发现 \(warningProcessCount) 个高负载进程（CPU ≥ 80% 或内存 ≥ 20%），点击仅看高负载")
+            }
+
+            Spacer()
+
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                TextField("过滤进程 / PID / 用户", text: $searchText)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12))
+                    .frame(width: 175)
+                if !searchText.isEmpty {
+                    Button {
+                        searchText = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(
+                TarsierPalette.cardBackground,
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(TarsierPalette.hairline, lineWidth: 0.75)
+            )
+        }
+    }
+
+    // MARK: - Process Table Card
+
+    private var processListPane: some View {
+        VStack(spacing: 0) {
+            processTableHeader
+            Rectangle()
+                .fill(TarsierPalette.hairline)
+                .frame(height: 1)
+
+            ScrollView {
+                LazyVStack(spacing: 2) {
+                    switch viewMode {
+                    case .app:
+                        appGroupedRows
+                    case .tree:
+                        treeRows
+                    case .flat:
+                        flatRows
+                    }
+                }
+                .padding(.vertical, 6)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .tarsierGlassCard(cornerRadius: 12)
+    }
+
+    // MARK: - Single-Row Table Header
+
+    private var processTableHeader: some View {
+        HStack(spacing: 6) {
+            tableHeaderCell(column: .name, width: nil, alignment: .leading)
+            tableHeaderCell(column: .pid, width: ProcessTableCol.pid, alignment: .trailing)
+            tableHeaderCell(column: .cpu, width: ProcessTableCol.cpu, alignment: .trailing)
+            tableHeaderCell(column: .memory, width: ProcessTableCol.memory, alignment: .trailing)
+            tableHeaderCell(column: .diskRead, width: ProcessTableCol.diskRead, alignment: .trailing)
+            tableHeaderCell(column: .diskWrite, width: ProcessTableCol.diskWrite, alignment: .trailing)
+            tableHeaderCell(column: .threads, width: ProcessTableCol.threads, alignment: .trailing)
+            tableHeaderCell(column: .handles, width: ProcessTableCol.handles, alignment: .trailing)
+        }
+        .padding(.horizontal, 14)
+        .background(TarsierPalette.subtleSurface.opacity(0.65))
+    }
+
+    private func tableHeaderCell(
+        column: ProcessSortColumn,
+        width: CGFloat?,
+        alignment: Alignment
+    ) -> some View {
+        let isSorted = sortCol == column
+        let isHovered = hoveredSortCol == column
+
+        return Button {
+            toggleSort(column)
+        } label: {
+            HStack(spacing: 3) {
+                Text(column.rawValue)
+                    .font(.system(size: 11, weight: isSorted ? .semibold : .medium))
+                    .foregroundStyle(isSorted ? .primary : .secondary)
+                    .lineLimit(1)
+                if isSorted {
+                    Image(systemName: sortAscending ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.vertical, 8)
+            .padding(.horizontal, 3)
+            .frame(maxWidth: width == nil ? .infinity : nil, alignment: alignment)
+            .frame(width: width, alignment: alignment)
+            .background(isHovered ? TarsierPalette.hoverSurface : Color.clear)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            hoveredSortCol = hovering ? column : (hoveredSortCol == column ? nil : hoveredSortCol)
+        }
+    }
+
+    private func toggleSort(_ column: ProcessSortColumn) {
+        if sortCol == column {
+            sortAscending.toggle()
+        } else {
+            sortCol = column
+            sortAscending = (column == .name)
+        }
+    }
+
+    private func formatCount(_ value: Int) -> String {
+        value.formatted(.number.grouping(.automatic))
+    }
+
+    // MARK: - Table Rows
+
+    private var appGroupedRows: some View {
+        let q = searchText.trimmingCharacters(in: .whitespaces).lowercased()
+        let baseGroups: [AppProcessGroup]
+        if q.isEmpty && archFilter == .all && !onlyHighLoad {
+            // 默认无过滤条件时直接复用后台已聚合好的 appGroups，避免主线程每秒重复遍历和 6 次 reduce
+            baseGroups = monitor.appGroups
+        } else {
+            baseGroups = monitor.appGroups.compactMap { grp -> AppProcessGroup? in
+                let kids = grp.processes.filter { p in
+                    if archFilter != .all && p.architecture != archFilter { return false }
+                    if onlyHighLoad && !isHighLoad(p) { return false }
+                    if q.isEmpty { return true }
+                    return p.name.lowercased().contains(q)
+                        || p.appName.lowercased().contains(q)
+                        || "\(p.pid)".contains(q)
+                        || p.user.lowercased().contains(q)
+                }
+                guard !kids.isEmpty else { return nil }
+                let totalRead = kids.reduce(0) { $0 + $1.diskReadBytesPerSec }
+                let totalWrite = kids.reduce(0) { $0 + $1.diskWriteBytesPerSec }
+                return AppProcessGroup(
+                    groupKey: grp.groupKey,
+                    appName: grp.appName,
+                    bundlePath: grp.bundlePath,
+                    primaryPid: kids.first!.pid,
+                    totalCPU: kids.reduce(0) { $0 + $1.cpuPercent },
+                    totalMemoryBytes: kids.reduce(0) { $0 + $1.memoryBytes },
+                    totalDiskReadBytesPerSec: totalRead,
+                    totalDiskWriteBytesPerSec: totalWrite,
+                    totalDiskBytesPerSec: totalRead + totalWrite,
+                    totalThreads: kids.reduce(0) { $0 + $1.threadCount },
+                    totalHandles: kids.reduce(0) { $0 + $1.handleCount },
+                    processes: kids
+                )
+            }
+        }
+        let groups = baseGroups.sorted { a, b in
+            let asc = sortAscending
+            switch sortCol {
+            case .name:
+                let cmp = a.appName.localizedCaseInsensitiveCompare(b.appName)
+                return asc ? cmp == .orderedAscending : cmp == .orderedDescending
+            case .pid:
+                return asc ? a.primaryPid < b.primaryPid : a.primaryPid > b.primaryPid
+            case .cpu:
+                return asc ? a.totalCPU < b.totalCPU : a.totalCPU > b.totalCPU
+            case .memory:
+                return asc ? a.totalMemoryBytes < b.totalMemoryBytes : a.totalMemoryBytes > b.totalMemoryBytes
+            case .diskRead:
+                return asc ? a.totalDiskReadBytesPerSec < b.totalDiskReadBytesPerSec : a.totalDiskReadBytesPerSec > b.totalDiskReadBytesPerSec
+            case .diskWrite:
+                return asc ? a.totalDiskWriteBytesPerSec < b.totalDiskWriteBytesPerSec : a.totalDiskWriteBytesPerSec > b.totalDiskWriteBytesPerSec
+            case .threads:
+                return asc ? a.totalThreads < b.totalThreads : a.totalThreads > b.totalThreads
+            case .handles:
+                return asc ? a.totalHandles < b.totalHandles : a.totalHandles > b.totalHandles
+            }
+        }
+
+        return ForEach(groups) { grp in
+            let isMulti = grp.processes.count > 1
+            let isExpanded = expandedGroups.contains(grp.groupKey)
+            let isSelected = monitor.selectedPid == grp.primaryPid
+            let isHovered = hoveredRowPid == grp.primaryPid
+
+            HStack(spacing: 6) {
+                HStack(spacing: 6) {
+                    if isMulti {
+                        Button {
+                            if isExpanded { expandedGroups.remove(grp.groupKey) }
+                            else { expandedGroups.insert(grp.groupKey) }
+                        } label: {
+                            Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 14)
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        Spacer().frame(width: 14)
+                    }
+
+                    Image(nsImage: monitor.icon(for: grp.bundlePath, executablePath: grp.processes.first?.executablePath ?? ""))
+                        .resizable()
+                        .frame(width: 16, height: 16)
+
+                    Text(grp.appName)
+                        .font(.system(size: 12, weight: .medium))
+                        .lineLimit(1)
+
+                    if isMulti {
+                        Text("\(grp.processes.count)")
+                            .font(.system(size: 9.5, weight: .semibold).monospacedDigit())
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.primary.opacity(0.07), in: Capsule())
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if grp.processes.first?.architecture == .rosetta {
+                        Text("Rosetta")
+                            .font(.system(size: 9, weight: .semibold))
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(Color.orange.opacity(0.15), in: RoundedRectangle(cornerRadius: 4))
+                            .foregroundStyle(.orange)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                let groupRestricted = grp.processes.allSatisfy(\.isSystemRestricted)
+
+                Text(verbatim: isMulti ? "—" : "\(grp.primaryPid)")
+                    .font(.system(size: 11).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .frame(width: ProcessTableCol.pid, alignment: .trailing)
+
+                HeatMetricCell(
+                    text: groupRestricted ? "—" : String(format: "%.1f%%", grp.totalCPU),
+                    ratio: groupRestricted ? 0 : grp.totalCPU / 100.0,
+                    tint: grp.totalCPU > 50 ? TarsierPalette.disk : TarsierPalette.cpu,
+                    highlightText: !groupRestricted && grp.totalCPU > 20
+                )
+                .frame(width: ProcessTableCol.cpu)
+
+                HeatMetricCell(
+                    text: groupRestricted ? "—" : ByteFormat.memory(grp.totalMemoryBytes),
+                    ratio: groupRestricted ? 0 : Double(grp.totalMemoryBytes) / max(1, Double(monitor.memory.totalBytes) * 0.25),
+                    tint: TarsierPalette.memory
+                )
+                .frame(width: ProcessTableCol.memory)
+
+                Text(groupRestricted ? "—" : ByteFormat.speedCompact(grp.totalDiskReadBytesPerSec))
+                    .font(.system(size: 11).monospacedDigit())
+                    .foregroundStyle(!groupRestricted && grp.totalDiskReadBytesPerSec > 1024 ? .primary : .secondary)
+                    .frame(width: ProcessTableCol.diskRead, alignment: .trailing)
+
+                Text(groupRestricted ? "—" : ByteFormat.speedCompact(grp.totalDiskWriteBytesPerSec))
+                    .font(.system(size: 11).monospacedDigit())
+                    .foregroundStyle(!groupRestricted && grp.totalDiskWriteBytesPerSec > 1024 ? .primary : .secondary)
+                    .frame(width: ProcessTableCol.diskWrite, alignment: .trailing)
+
+                Text(groupRestricted ? "—" : formatCount(Int(grp.totalThreads)))
+                    .font(.system(size: 11).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .frame(width: ProcessTableCol.threads, alignment: .trailing)
+
+                Text(groupRestricted ? "—" : formatCount(Int(grp.totalHandles)))
+                    .font(.system(size: 11).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .frame(width: ProcessTableCol.handles, alignment: .trailing)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4.5)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(
+                        isSelected
+                            ? TarsierPalette.cpu.opacity(colorScheme == .dark ? 0.22 : 0.12)
+                            : (isHovered ? TarsierPalette.subtleSurface : Color.clear)
+                    )
+            )
+            .padding(.horizontal, 6)
+            .contentShape(Rectangle())
+            .onHover { hovering in
+                hoveredRowPid = hovering ? grp.primaryPid : (hoveredRowPid == grp.primaryPid ? nil : hoveredRowPid)
+            }
+            .onTapGesture {
+                monitor.selectedPid = grp.primaryPid
+            }
+
+            if isMulti && isExpanded {
+                ForEach(grp.processes) { child in
+                    processRow(child, indent: 24)
+                }
+            }
+        }
+    }
+
+    private var treeRows: some View {
+        let nodes = monitor.buildProcessTree(filtered: filteredProcesses)
+        return ForEach(nodes) { node in
+            processRow(node.process, indent: CGFloat(node.depth) * 16)
+        }
+    }
+
+    private var flatRows: some View {
+        let sorted = filteredProcesses.sorted { a, b in
+            let asc = sortAscending
+            switch sortCol {
+            case .name:
+                let cmp = a.name.localizedCaseInsensitiveCompare(b.name)
+                return asc ? cmp == .orderedAscending : cmp == .orderedDescending
+            case .pid:
+                return asc ? a.pid < b.pid : a.pid > b.pid
+            case .cpu:
+                return asc ? a.cpuPercent < b.cpuPercent : a.cpuPercent > b.cpuPercent
+            case .memory:
+                return asc ? a.memoryBytes < b.memoryBytes : a.memoryBytes > b.memoryBytes
+            case .diskRead:
+                return asc ? a.diskReadBytesPerSec < b.diskReadBytesPerSec : a.diskReadBytesPerSec > b.diskReadBytesPerSec
+            case .diskWrite:
+                return asc ? a.diskWriteBytesPerSec < b.diskWriteBytesPerSec : a.diskWriteBytesPerSec > b.diskWriteBytesPerSec
+            case .threads:
+                return asc ? a.threadCount < b.threadCount : a.threadCount > b.threadCount
+            case .handles:
+                return asc ? a.handleCount < b.handleCount : a.handleCount > b.handleCount
+            }
+        }
+        return ForEach(sorted) { proc in
+            processRow(proc, indent: 0)
+        }
+    }
+
+    private func processRow(_ proc: ProcessItem, indent: CGFloat) -> some View {
+        let isSelected = monitor.selectedPid == proc.pid
+        let isHovered = hoveredRowPid == proc.pid
+
+        return HStack(spacing: 6) {
+            HStack(spacing: 6) {
+                if indent > 0 {
+                    Spacer().frame(width: indent)
+                    Text("└")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                }
+                Image(nsImage: monitor.icon(for: proc.bundlePath, executablePath: proc.executablePath))
+                    .resizable()
+                    .frame(width: 15, height: 15)
+                Text(proc.name)
+                    .font(.system(size: 12))
+                    .lineLimit(1)
+                if proc.isEfficiencyMode {
+                    Text("E-Core")
+                        .font(.system(size: 9, weight: .semibold))
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(TarsierPalette.battery.opacity(0.16), in: RoundedRectangle(cornerRadius: 4))
+                        .foregroundStyle(TarsierPalette.battery)
+                }
+                if proc.architecture == .rosetta {
+                    Text("Rosetta")
+                        .font(.system(size: 9, weight: .semibold))
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(Color.orange.opacity(0.15), in: RoundedRectangle(cornerRadius: 4))
+                        .foregroundStyle(.orange)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            Text(verbatim: "\(proc.pid)")
+                .font(.system(size: 11).monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(width: ProcessTableCol.pid, alignment: .trailing)
+
+            HeatMetricCell(
+                text: proc.isSystemRestricted ? "—" : String(format: "%.1f%%", proc.cpuPercent),
+                ratio: proc.isSystemRestricted ? 0 : proc.cpuPercent / 100.0,
+                tint: proc.cpuPercent > 50 ? TarsierPalette.disk : TarsierPalette.cpu,
+                highlightText: !proc.isSystemRestricted && proc.cpuPercent > 20
+            )
+            .frame(width: ProcessTableCol.cpu)
+
+            HeatMetricCell(
+                text: proc.isSystemRestricted ? "—" : ByteFormat.memory(proc.memoryBytes),
+                ratio: proc.isSystemRestricted ? 0 : Double(proc.memoryBytes) / max(1, Double(monitor.memory.totalBytes) * 0.25),
+                tint: TarsierPalette.memory
+            )
+            .frame(width: ProcessTableCol.memory)
+
+            Text(proc.isSystemRestricted ? "—" : ByteFormat.speedCompact(proc.diskReadBytesPerSec))
+                .font(.system(size: 11).monospacedDigit())
+                .foregroundStyle(!proc.isSystemRestricted && proc.diskReadBytesPerSec > 1024 ? .primary : .secondary)
+                .frame(width: ProcessTableCol.diskRead, alignment: .trailing)
+
+            Text(proc.isSystemRestricted ? "—" : ByteFormat.speedCompact(proc.diskWriteBytesPerSec))
+                .font(.system(size: 11).monospacedDigit())
+                .foregroundStyle(!proc.isSystemRestricted && proc.diskWriteBytesPerSec > 1024 ? .primary : .secondary)
+                .frame(width: ProcessTableCol.diskWrite, alignment: .trailing)
+
+            Text(proc.isSystemRestricted ? "—" : formatCount(Int(proc.threadCount)))
+                .font(.system(size: 11).monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(width: ProcessTableCol.threads, alignment: .trailing)
+
+            Text(proc.isSystemRestricted ? "—" : formatCount(Int(proc.handleCount)))
+                .font(.system(size: 11).monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(width: ProcessTableCol.handles, alignment: .trailing)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(
+                    isSelected
+                        ? TarsierPalette.cpu.opacity(colorScheme == .dark ? 0.22 : 0.12)
+                        : (isHovered ? TarsierPalette.subtleSurface : Color.clear)
+                )
+        )
+        .padding(.horizontal, 6)
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            hoveredRowPid = hovering ? proc.pid : (hoveredRowPid == proc.pid ? nil : hoveredRowPid)
+        }
+        .onTapGesture {
+            monitor.selectedPid = proc.pid
+        }
+    }
+
+    // MARK: - Inspector Card
+
+    private var inspectorPane: some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            if let proc = selectedProcess {
+                VStack(alignment: .leading, spacing: 14) {
+                    // 进程头信息
+                    HStack(spacing: 10) {
+                        Image(nsImage: monitor.icon(for: proc.bundlePath, executablePath: proc.executablePath))
+                            .resizable()
+                            .frame(width: 34, height: 34)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(proc.name)
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .lineLimit(2)
+                            Text(verbatim: "PID \(proc.pid) · PPID \(proc.ppid) · \(proc.user)")
+                                .font(.system(size: 10.5).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    // 精致操作块（按安全 -> 温和控制 -> 危险终止分层，红色操作置底）
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 7), GridItem(.flexible(), spacing: 7)], spacing: 7) {
+                        inspectorActionButton(title: "Finder 定位", icon: "folder", destructive: false) {
+                            let target = proc.bundlePath ?? proc.executablePath
+                            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: target)])
+                        }
+                        inspectorActionButton(title: "复制路径", icon: "doc.on.doc", destructive: false) {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(proc.executablePath, forType: .string)
+                            monitor.showToast("已复制可执行文件路径")
+                        }
+                        inspectorActionButton(
+                            title: proc.isEfficiencyMode ? "恢复默认核" : "后台能效核",
+                            icon: "leaf",
+                            destructive: false
+                        ) {
+                            monitor.toggleEfficiencyMode(for: proc)
+                        }
+                        inspectorActionButton(title: "优雅退出", icon: "power", destructive: false) {
+                            monitor.terminateProcess(pid: proc.pid, name: proc.name, force: false)
+                        }
+                        inspectorActionButton(title: "强制结束", icon: "xmark.octagon", destructive: true) {
+                            monitor.terminateProcess(pid: proc.pid, name: proc.name, force: true)
+                        }
+                        inspectorActionButton(title: "结束进程树", icon: "trash", destructive: true) {
+                            monitor.terminateProcessTree(pid: proc.pid, name: proc.name, force: false)
+                        }
+                    }
+
+                    Rectangle().fill(TarsierPalette.hairline).frame(height: 1)
+
+                    // 实时指标 2x2
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 7), GridItem(.flexible(), spacing: 7)], spacing: 7) {
+                        metricBox(title: "CPU", value: proc.isSystemRestricted ? "—" : String(format: "%.1f%%", proc.cpuPercent), tint: TarsierPalette.cpu)
+                        metricBox(title: "物理内存", value: proc.isSystemRestricted ? "—" : ByteFormat.memoryCompact(proc.memoryBytes), tint: TarsierPalette.memory)
+                        metricBox(title: "线程", value: proc.isSystemRestricted ? "—" : formatCount(Int(proc.threadCount)), tint: .primary)
+                        metricBox(title: "句柄", value: proc.isSystemRestricted ? "—" : formatCount(Int(proc.handleCount)), tint: .primary)
+                    }
+
+                    if proc.isSystemRestricted {
+                        Text("受系统保护的进程，当前权限仅可查看基本信息")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                    }
+
+                    // 调度属性标签
+                    HStack(spacing: 6) {
+                        inspectorChip("架构 \(proc.architecture.rawValue)", accent: proc.architecture == .rosetta ? .orange : .secondary)
+                        inspectorChip("Nice \(proc.niceValue)", accent: .secondary)
+                        if proc.isEfficiencyMode {
+                            inspectorChip("E-Core", accent: TarsierPalette.battery)
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("可执行文件路径")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        Text(proc.executablePath)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.primary.opacity(0.88))
+                            .textSelection(.enabled)
+                            .padding(8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(TarsierPalette.subtleSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+
+                    if !cachedCommandLine.isEmpty {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("启动命令行")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                            Text(cachedCommandLine)
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(.primary.opacity(0.88))
+                                .textSelection(.enabled)
+                                .padding(8)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(TarsierPalette.subtleSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        }
+                    }
+
+                    let procPorts = monitor.selectedProcessConnections
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("关联端口与连接 (\(procPorts.count))")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        if procPorts.isEmpty {
+                            Text("暂无网络连接")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.tertiary)
+                        } else {
+                            ForEach(procPorts.prefix(8)) { c in
+                                HStack {
+                                    Text(verbatim: "\(c.proto) :\(c.localPort)")
+                                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(TarsierPalette.cpu)
+                                    Spacer()
+                                    Text(c.state)
+                                        .font(.system(size: 10, weight: .medium))
+                                        .foregroundStyle(c.state == "LISTEN" ? TarsierPalette.battery : .secondary)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(TarsierPalette.subtleSurface, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            }
+                        }
+                    }
+                }
+                .padding(14)
+            } else {
+                VStack(spacing: 8) {
+                    Image(systemName: "sidebar.right")
+                        .font(.system(size: 22))
+                        .foregroundStyle(.tertiary)
+                    Text("选择一个进程查看详情")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 48)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .tarsierGlassCard(cornerRadius: 12)
+    }
+
+    private func inspectorActionButton(title: String, icon: String, destructive: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.system(size: 10.5, weight: .medium))
+                Text(title)
+                    .font(.system(size: 11, weight: .medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(destructive ? Color.red : Color.primary.opacity(0.88))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6.5)
+            .frame(maxWidth: .infinity)
+            .background(
+                destructive ? Color.red.opacity(0.10) : TarsierPalette.subtleSurface,
+                in: RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                    .strokeBorder(destructive ? Color.red.opacity(0.22) : TarsierPalette.hairline, lineWidth: 0.75)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func inspectorChip(_ text: String, accent: Color) -> some View {
+        Text(text)
+            .font(.system(size: 10, weight: .medium).monospacedDigit())
+            .foregroundStyle(accent)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2.5)
+            .background(accent.opacity(0.10), in: Capsule())
+    }
+
+    private func metricBox(title: String, value: String, tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.system(size: 13.5, weight: .bold).monospacedDigit())
+                .foregroundStyle(tint)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(TarsierPalette.subtleSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
+    private func updateCommandLine(for pid: Int32?) {
+        guard let pid else { cachedCommandLine = ""; return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let cmd = ProcessCollector.commandLine(for: pid)
+            Task { @MainActor in
+                if monitor.selectedPid == pid {
+                    cachedCommandLine = cmd
+                }
+            }
+        }
+    }
+}

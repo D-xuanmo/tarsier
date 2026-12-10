@@ -1,0 +1,1378 @@
+import SwiftUI
+
+private enum CPUChartDisplayMode: String, CaseIterable {
+    case combined = "综合视图"
+    case logicalCores = "逻辑处理器"
+}
+
+struct PerformanceView: View {
+    @Bindable var monitor: SystemMonitor
+    @State private var hoveredTab: PerformanceSubTab? = nil
+    @State private var cpuChartMode: CPUChartDisplayMode = .combined
+
+    private var timeWindowLabel: String {
+        let secs = Int(round(Double(monitor.ringCapacity) * max(0.5, AppSettings.shared.refreshInterval)))
+        return "\(secs) 秒"
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            // 左侧硬件子项列表（带迷你实时折线图）
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: 8) {
+                    ForEach(PerformanceSubTab.allCases) { tab in
+                        sidebarMetricCard(for: tab)
+                    }
+                }
+                .padding(12)
+            }
+            .frame(width: 244)
+
+            Rectangle()
+                .fill(TarsierPalette.hairline)
+                .frame(width: 1)
+
+            // 右侧硬件详情面板
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    switch monitor.activePerfTab {
+                    case .cpu: cpuDetail
+                    case .memory: memoryDetail
+                    case .disk: diskDetail
+                    case .network: networkDetail
+                    case .gpu: gpuDetail
+                    case .battery: batteryDetail
+                    }
+                }
+                .padding(18)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    // MARK: - Left Sidebar Subsystem Cards (Argus Style with Sparklines)
+
+    private func sidebarMetricCard(for tab: PerformanceSubTab) -> some View {
+        let isSelected = monitor.activePerfTab == tab
+        let isHovered = hoveredTab == tab
+        let accent = tabAccent(for: tab)
+
+        return Button {
+            monitor.activePerfTab = tab
+        } label: {
+            HStack(spacing: 10) {
+                sidebarMiniChart(for: tab, accent: accent)
+                    .frame(width: 50, height: 34)
+
+                VStack(alignment: .leading, spacing: 2.5) {
+                    HStack(spacing: 5) {
+                        Text(tab.rawValue)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(.primary)
+                        Spacer(minLength: 4)
+                        Text(summaryValue(for: tab))
+                            .font(.system(size: 12, weight: .bold).monospacedDigit())
+                            .foregroundStyle(isSelected ? accent : .primary)
+                            .lineLimit(1)
+                    }
+                    Text(summarySubtitle(for: tab))
+                        .font(.system(size: 10.5).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .tarsierGlassCard(cornerRadius: 10, interactive: isSelected)
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(
+                        isSelected ? accent.opacity(0.6) : (isHovered ? accent.opacity(0.28) : Color.clear),
+                        lineWidth: isSelected ? 1.25 : 1
+                    )
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            hoveredTab = hovering ? tab : (hoveredTab == tab ? nil : hoveredTab)
+        }
+    }
+
+    @ViewBuilder
+    private func sidebarMiniChart(for tab: PerformanceSubTab, accent: Color) -> some View {
+        switch tab {
+        case .cpu:
+            SmoothWaveChart(
+                primary: monitor.cpuHistory,
+                secondary: monitor.cpuSysHistory,
+                primaryColor: accent,
+                secondaryColor: TarsierPalette.cpuSystem,
+                maxValue: 100,
+                showBorder: true,
+                secondaryDashed: true,
+                lineWidth: 1.25
+            )
+        case .memory:
+            SmoothWaveChart(
+                primary: monitor.memHistory,
+                primaryColor: accent,
+                maxValue: 100,
+                showBorder: true,
+                lineWidth: 1.25
+            )
+        case .disk:
+            SmoothWaveChart(
+                primary: monitor.diskReadHistory,
+                secondary: monitor.diskWriteHistory,
+                primaryColor: accent,
+                secondaryColor: TarsierPalette.memory,
+                maxValue: 0,
+                showBorder: true,
+                secondaryDashed: true,
+                lineWidth: 1.25
+            )
+        case .network:
+            SmoothWaveChart(
+                primary: monitor.netDownHistory,
+                secondary: monitor.netUpHistory,
+                primaryColor: accent,
+                secondaryColor: TarsierPalette.cpu,
+                maxValue: 0,
+                showBorder: true,
+                secondaryDashed: true,
+                lineWidth: 1.25
+            )
+        case .gpu:
+            SmoothWaveChart(
+                primary: monitor.gpuHistory,
+                primaryColor: accent,
+                maxValue: 100,
+                showBorder: true,
+                lineWidth: 1.25
+            )
+        case .battery:
+            SmoothWaveChart(
+                primary: monitor.batteryPowerHistory,
+                primaryColor: accent,
+                maxValue: 0,
+                showBorder: true,
+                lineWidth: 1.25
+            )
+        }
+    }
+
+    private func tabAccent(for tab: PerformanceSubTab) -> Color {
+        switch tab {
+        case .cpu: return TarsierPalette.cpu
+        case .memory: return TarsierPalette.memory
+        case .disk: return TarsierPalette.disk
+        case .network: return TarsierPalette.network
+        case .gpu: return TarsierPalette.gpu
+        case .battery: return TarsierPalette.battery
+        }
+    }
+
+    // MARK: - 1. CPU Detail (Argus-Inspired Per-Core Line Graphs & Full Specs)
+
+    private var cpuDetail: some View {
+        let cpu = monitor.cpu
+        let eCount = cpu.efficiencyCoreCount
+        let pCount = cpu.performanceCoreCount
+        let hasHybrid = eCount > 0 && pCount > 0 && cpu.coreUsages.count >= (eCount + pCount)
+        let totalThreads = monitor.processes.reduce(0) { $0 + Int($1.threadCount) }
+        let totalHandles = monitor.processes.reduce(0) { $0 + Int($1.handleCount) }
+
+        return VStack(alignment: .leading, spacing: 14) {
+            // 顶部标题与模式切换
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 8) {
+                        Text("CPU")
+                            .font(.system(size: 20, weight: .bold))
+                        Text(cpu.brandName)
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    HStack(spacing: 8) {
+                        if hasHybrid {
+                            infoChip("\(pCount) 性能核 (P) + \(eCount) 能效核 (E)", accent: TarsierPalette.cpu)
+                        } else {
+                            infoChip("\(max(1, cpu.coreUsages.count)) 逻辑核心", accent: TarsierPalette.cpu)
+                        }
+                        if let temp = cpu.temperatureC {
+                            infoChip(String(format: "%.1f°C", temp), accent: tempTint(temp))
+                        }
+                        infoChip(cpu.architecture, accent: .secondary)
+                    }
+                }
+
+                Spacer()
+
+                // 视图模式切换：综合视图 / 逻辑处理器每核折线网格
+                TarsierSegmentedControl(
+                    options: CPUChartDisplayMode.allCases,
+                    selection: $cpuChartMode,
+                    title: \.rawValue,
+                    size: .compact
+                )
+
+                Text(String(format: "%.1f%%", cpu.totalUsage))
+                    .font(.system(size: 28, weight: .bold).monospacedDigit())
+                    .foregroundStyle(TarsierPalette.cpu)
+                    .frame(minWidth: 78, alignment: .trailing)
+            }
+
+            if cpuChartMode == .combined {
+                // 主总体利用率折线图（带网格、刻度、虚线内核态、末端点）
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("总利用率")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        HStack(spacing: 14) {
+                            legendItem(color: TarsierPalette.cpu, label: String(format: "总计 %.1f%%", cpu.totalUsage))
+                            legendItem(color: TarsierPalette.cpuSystem, label: String(format: "系统内核 %.1f%%", cpu.systemUsage), dashed: true)
+                            legendItem(color: .secondary, label: String(format: "用户态 %.1f%%", cpu.userUsage))
+                            legendItem(color: .secondary.opacity(0.45), label: String(format: "空闲 %.1f%%", cpu.idleUsage))
+                        }
+                        .font(.system(size: 11).monospacedDigit())
+                    }
+
+                    SmoothWaveChart(
+                        primary: monitor.cpuHistory,
+                        secondary: monitor.cpuSysHistory,
+                        primaryColor: TarsierPalette.cpu,
+                        secondaryColor: TarsierPalette.cpuSystem,
+                        maxValue: 100,
+                        showGrid: true,
+                        showVerticalGrid: true,
+                        showBorder: true,
+                        showScaleLabels: true,
+                        secondaryDashed: true,
+                        showEndpointDot: true,
+                        lineWidth: 1.8,
+                        unitLabel: "%",
+                        timeWindowLabel: timeWindowLabel
+                    )
+                    .frame(height: 185)
+                }
+                .padding(14)
+                .tarsierGlassCard(cornerRadius: 12)
+
+                // P-Core vs E-Core 实时对比曲线（仅混合架构芯片显示）
+                if hasHybrid {
+                    HStack(spacing: 12) {
+                        clusterCurveCard(
+                            title: "性能核集群 P-Core (\(pCount) 核)",
+                            valueText: String(format: "%.1f%%", cpu.pCoreAverage),
+                            history: monitor.pCoreHistory,
+                            color: TarsierPalette.cpu
+                        )
+                        clusterCurveCard(
+                            title: "能效核集群 E-Core (\(eCount) 核)",
+                            valueText: String(format: "%.1f%%", cpu.eCoreAverage),
+                            history: monitor.eCoreHistory,
+                            color: TarsierPalette.battery
+                        )
+                    }
+                }
+
+                // 每核心实时折线小图网格（紧凑展示全核折线）
+                if !cpu.coreUsages.isEmpty {
+                    perCoreLineChartsSection(hasHybrid: hasHybrid, pCount: pCount, eCount: eCount, largeMode: false)
+                }
+            } else {
+                // 逻辑处理器模式：全屏大号每核折线网格（Argus / 任务管理器风格）
+                if !cpu.coreUsages.isEmpty {
+                    perCoreLineChartsSection(hasHybrid: hasHybrid, pCount: pCount, eCount: eCount, largeMode: true)
+                }
+            }
+
+            // 下方左右分栏：左侧实时指标 KPI + 右侧硬件规格键值表
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("实时运行指标")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+                        statTile("利用率", String(format: "%.1f%%", cpu.totalUsage), TarsierPalette.cpu)
+                        statTile("CPU 温度", cpu.temperatureC.map { String(format: "%.1f°C", $0) } ?? "--", tempTint(cpu.temperatureC))
+                        statTile("进程数", monitor.processes.isEmpty ? "--" : formatCount(monitor.processes.count), .primary)
+                        statTile("线程总数", totalThreads > 0 ? formatCount(totalThreads) : "--", .primary)
+                        statTile("句柄总数", totalHandles > 0 ? formatCount(totalHandles) : "--", .primary)
+                        statTile("正常运行时间", formatUptime(cpu.uptimeSeconds), .primary)
+                        statTile("负载均值 (1/5/15m)", String(format: "%.2f / %.2f / %.2f", cpu.loadAverage.0, cpu.loadAverage.1, cpu.loadAverage.2), .secondary)
+                        statTile("用户态 / 内核态", String(format: "%.1f%% / %.1f%%", cpu.userUsage, cpu.systemUsage), TarsierPalette.cpuSystem)
+                    }
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .tarsierGlassCard(cornerRadius: 12)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("处理器硬件规格")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    specRow("型号", cpu.brandName)
+                    specRow("指令架构", cpu.architecture)
+                    specRow("核心拓扑", hasHybrid ? "\(pCount)P + \(eCount)E（共 \(pCount + eCount) 核）" : "\(max(1, cpu.coreUsages.count)) 核")
+                    if cpu.pCoreL1ICacheBytes > 0 || cpu.pCoreL1DCacheBytes > 0 {
+                        specRow(
+                            hasHybrid ? "P-Core L1 缓存" : "L1 缓存",
+                            "指令 \(formatCache(cpu.pCoreL1ICacheBytes)) / 数据 \(formatCache(cpu.pCoreL1DCacheBytes))"
+                        )
+                    }
+                    if cpu.pCoreL2CacheBytes > 0 {
+                        specRow(hasHybrid ? "P-Core L2 缓存" : "L2 缓存", formatCache(cpu.pCoreL2CacheBytes))
+                    }
+                    if hasHybrid && (cpu.eCoreL1ICacheBytes > 0 || cpu.eCoreL1DCacheBytes > 0) {
+                        specRow(
+                            "E-Core L1 缓存",
+                            "指令 \(formatCache(cpu.eCoreL1ICacheBytes)) / 数据 \(formatCache(cpu.eCoreL1DCacheBytes))"
+                        )
+                    }
+                    if hasHybrid && cpu.eCoreL2CacheBytes > 0 {
+                        specRow("E-Core L2 缓存", formatCache(cpu.eCoreL2CacheBytes))
+                    }
+                    specRow("内核页大小", formatCache(monitor.memory.pageSizeBytes))
+                }
+                .padding(14)
+                .frame(width: 310, alignment: .leading)
+                .tarsierGlassCard(cornerRadius: 12)
+            }
+        }
+    }
+
+    private func clusterCurveCard(title: String, valueText: String, history: [Double], color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold))
+                Spacer()
+                Text(valueText)
+                    .font(.system(size: 13, weight: .bold).monospacedDigit())
+                    .foregroundStyle(color)
+            }
+            SmoothWaveChart(
+                primary: history,
+                primaryColor: color,
+                maxValue: 100,
+                showGrid: true,
+                showVerticalGrid: true,
+                showBorder: true,
+                showEndpointDot: true,
+                lineWidth: 1.5
+            )
+            .frame(height: 68)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity)
+        .tarsierGlassCard(cornerRadius: 11)
+    }
+
+    private func perCoreLineChartsSection(hasHybrid: Bool, pCount: Int, eCount: Int, largeMode: Bool) -> some View {
+        let total = monitor.cpu.coreUsages.count
+        let colsCount = largeMode ? (total <= 8 ? 2 : (total <= 12 ? 3 : 4)) : (total <= 8 ? 4 : 5)
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 8), count: colsCount)
+        let chartHeight: CGFloat = largeMode ? 88 : 52
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(largeMode ? "所有逻辑处理器实时折线 (\(total) 核)" : "各核心实时折线")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if hasHybrid {
+                    HStack(spacing: 12) {
+                        legendItem(color: TarsierPalette.cpu, label: "性能核 P-Core")
+                        legendItem(color: TarsierPalette.battery, label: "能效核 E-Core")
+                    }
+                    .font(.system(size: 10.5))
+                }
+            }
+
+            LazyVGrid(columns: columns, spacing: 8) {
+                if hasHybrid {
+                    // 先展示性能核 P1..Pn，再展示能效核 E1..Em
+                    ForEach(0..<pCount, id: \.self) { offset in
+                        let idx = eCount + offset
+                        coreLineChartTile(
+                            label: "P\(offset + 1)",
+                            badge: "性能核",
+                            usage: idx < monitor.cpu.coreUsages.count ? monitor.cpu.coreUsages[idx] : 0,
+                            history: idx < monitor.coreHistories.count ? monitor.coreHistories[idx] : [],
+                            color: TarsierPalette.cpu,
+                            chartHeight: chartHeight,
+                            showBadge: largeMode
+                        )
+                    }
+                    ForEach(0..<eCount, id: \.self) { offset in
+                        let idx = offset
+                        coreLineChartTile(
+                            label: "E\(offset + 1)",
+                            badge: "能效核",
+                            usage: idx < monitor.cpu.coreUsages.count ? monitor.cpu.coreUsages[idx] : 0,
+                            history: idx < monitor.coreHistories.count ? monitor.coreHistories[idx] : [],
+                            color: TarsierPalette.battery,
+                            chartHeight: chartHeight,
+                            showBadge: largeMode
+                        )
+                    }
+                } else {
+                    ForEach(0..<total, id: \.self) { idx in
+                        coreLineChartTile(
+                            label: "CPU \(idx)",
+                            badge: nil,
+                            usage: monitor.cpu.coreUsages[idx],
+                            history: idx < monitor.coreHistories.count ? monitor.coreHistories[idx] : [],
+                            color: TarsierPalette.cpu,
+                            chartHeight: chartHeight,
+                            showBadge: false
+                        )
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .tarsierGlassCard(cornerRadius: 12)
+    }
+
+    private func coreLineChartTile(
+        label: String,
+        badge: String?,
+        usage: Double,
+        history: [Double],
+        color: Color,
+        chartHeight: CGFloat,
+        showBadge: Bool
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 4) {
+                Text(label)
+                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(.primary)
+                if showBadge, let badge {
+                    Text(badge)
+                        .font(.system(size: 9, weight: .medium))
+                        .foregroundStyle(color)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(color.opacity(0.12), in: Capsule())
+                }
+                Spacer(minLength: 2)
+                Text(String(format: "%.0f%%", usage))
+                    .font(.system(size: 11, weight: .bold).monospacedDigit())
+                    .foregroundStyle(usage >= 80 ? .orange : color)
+            }
+
+            SmoothWaveChart(
+                primary: history,
+                primaryColor: usage >= 85 ? TarsierPalette.disk : color,
+                maxValue: 100,
+                showGrid: true,
+                showVerticalGrid: showBadge,
+                showBorder: true,
+                showEndpointDot: showBadge,
+                lineWidth: showBadge ? 1.55 : 1.3
+            )
+            .frame(height: chartHeight)
+        }
+        .padding(8)
+        .background(TarsierPalette.subtleSurface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+    }
+
+    // MARK: - 2. Memory Detail
+
+    private var memoryDetail: some View {
+        let mem = monitor.memory
+        let topMemProcs = Array(monitor.processes.sorted { $0.memoryBytes > $1.memoryBytes }.prefix(5))
+
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .center) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 8) {
+                        Text("内存")
+                            .font(.system(size: 20, weight: .bold))
+                        Text("统一内存 \(ByteFormat.memory(mem.totalBytes))")
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    HStack(spacing: 8) {
+                        infoChip("内存压力 \(mem.pressure.rawValue)", accent: pressureTint(mem.pressure))
+                        infoChip("Swap \(ByteFormat.memory(mem.swapUsedBytes)) / \(ByteFormat.memory(mem.swapTotalBytes))", accent: mem.swapUsedBytes > 0 ? .orange : .secondary)
+                    }
+                }
+                Spacer()
+                Text(String(format: "%.1f%%", mem.usedPercentage))
+                    .font(.system(size: 28, weight: .bold).monospacedDigit())
+                    .foregroundStyle(TarsierPalette.memory)
+            }
+
+            // 内存使用趋势折线图 + 内存构成条
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text("内存使用率趋势")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text("已用 \(ByteFormat.memory(mem.usedBytes)) · 可用 \(ByteFormat.memory(mem.availableBytes))")
+                        .font(.system(size: 11).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+
+                SmoothWaveChart(
+                    primary: monitor.memHistory,
+                    primaryColor: TarsierPalette.memory,
+                    maxValue: 100,
+                    showGrid: true,
+                    showVerticalGrid: true,
+                    showBorder: true,
+                    showScaleLabels: true,
+                    showEndpointDot: true,
+                    lineWidth: 1.8,
+                    unitLabel: "%",
+                    timeWindowLabel: timeWindowLabel
+                )
+                .frame(height: 170)
+
+                // 多段内存构成条（零 GeometryReader）
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("物理内存构成")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+
+                    segmentedCompositionBar(segments: [
+                        (Double(mem.appBytes), TarsierPalette.cpu),
+                        (Double(mem.wiredBytes), TarsierPalette.memory),
+                        (Double(mem.compressedBytes), TarsierPalette.disk),
+                        (Double(mem.cachedBytes), TarsierPalette.battery),
+                        (Double(mem.freeBytes), Color.primary.opacity(0.08))
+                    ])
+                    .frame(height: 12)
+
+                    HStack(spacing: 14) {
+                        legendItem(color: TarsierPalette.cpu, label: "App \(ByteFormat.memory(mem.appBytes))")
+                        legendItem(color: TarsierPalette.memory, label: "联动 \(ByteFormat.memory(mem.wiredBytes))")
+                        legendItem(color: TarsierPalette.disk, label: "压缩 \(ByteFormat.memory(mem.compressedBytes))")
+                        legendItem(color: TarsierPalette.battery, label: "缓存 \(ByteFormat.memory(mem.cachedBytes))")
+                        legendItem(color: .secondary.opacity(0.45), label: "空闲 \(ByteFormat.memory(mem.freeBytes))")
+                        Spacer()
+                    }
+                    .font(.system(size: 10.5).monospacedDigit())
+                }
+            }
+            .padding(14)
+            .tarsierGlassCard(cornerRadius: 12)
+
+            // 下方左右分栏：详细统计 + 虚拟内存/Swap 规格
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("内存明细")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+                        statTile("使用中", ByteFormat.memory(mem.usedBytes), TarsierPalette.memory)
+                        statTile("可用内存", ByteFormat.memory(mem.availableBytes), TarsierPalette.battery)
+                        statTile("App 内存", ByteFormat.memory(mem.appBytes), TarsierPalette.cpu)
+                        statTile("联动内存", ByteFormat.memory(mem.wiredBytes), TarsierPalette.memory)
+                        statTile("已压缩", ByteFormat.memory(mem.compressedBytes), TarsierPalette.disk)
+                        statTile("文件缓存", ByteFormat.memory(mem.cachedBytes), TarsierPalette.battery)
+                        statTile("可清除", ByteFormat.memory(mem.purgeableBytes), .secondary)
+                        statTile("Swap 已用", ByteFormat.memory(mem.swapUsedBytes), mem.swapUsedBytes > 0 ? .orange : .secondary)
+                    }
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .tarsierGlassCard(cornerRadius: 12)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("虚拟内存与分页统计")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    specRow("总物理内存", ByteFormat.memory(mem.totalBytes))
+                    specRow("内核页大小", formatCache(mem.pageSizeBytes))
+                    specRow("活跃内存", ByteFormat.memory(mem.activeBytes))
+                    specRow("非活跃内存", ByteFormat.memory(mem.inactiveBytes))
+                    specRow("Swap 总容量", ByteFormat.memory(mem.swapTotalBytes))
+                    specRow("页面换入", formatCount(Int(min(mem.pageIns, UInt64(Int.max)))))
+                    specRow("页面换出", formatCount(Int(min(mem.pageOuts, UInt64(Int.max)))))
+                    specRow("累计压缩 / 解压", "\(formatCompactInt(mem.compressions)) / \(formatCompactInt(mem.decompressions))")
+                }
+                .padding(14)
+                .frame(width: 310, alignment: .leading)
+                .tarsierGlassCard(cornerRadius: 12)
+            }
+
+            if !topMemProcs.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("内存占用 Top 5 进程")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    ForEach(topMemProcs) { proc in
+                        HStack(spacing: 8) {
+                            Image(nsImage: monitor.icon(for: proc.bundlePath, executablePath: proc.executablePath))
+                                .resizable()
+                                .frame(width: 15, height: 15)
+                            Text(proc.name)
+                                .font(.system(size: 12, weight: .medium))
+                                .lineLimit(1)
+                            Text(verbatim: "PID \(proc.pid)")
+                                .font(.system(size: 10.5).monospacedDigit())
+                                .foregroundStyle(.tertiary)
+                            Spacer()
+                            Text(ByteFormat.memory(proc.memoryBytes))
+                                .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                                .foregroundStyle(TarsierPalette.memory)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(TarsierPalette.subtleSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            monitor.selectedPid = proc.pid
+                            monitor.selectNav(.processes)
+                        }
+                    }
+                }
+                .padding(14)
+                .tarsierGlassCard(cornerRadius: 12)
+            }
+        }
+    }
+
+    // MARK: - 3. Disk Detail
+
+    private var diskDetail: some View {
+        let disk = monitor.disk
+        let totalIOPS = disk.readIOPS + disk.writeIOPS
+
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .center) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 8) {
+                        Text("磁盘")
+                            .font(.system(size: 20, weight: .bold))
+                        Text("\(disk.volumeName) · \(disk.smartStatus)")
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    HStack(spacing: 8) {
+                        infoChip(String(format: "已用 %.1f%%", disk.spaceUsedPercentage), accent: disk.spaceUsedPercentage > 85 ? .orange : TarsierPalette.disk)
+                        if let temp = disk.smartTemperatureC {
+                            infoChip(String(format: "SSD %.0f°C", temp), accent: tempTint(temp))
+                        }
+                        if let pct = disk.smartPercentageUsed {
+                            infoChip("SMART 磨损 \(pct)%", accent: pct > 80 ? .red : TarsierPalette.battery)
+                        }
+                    }
+                }
+                Spacer()
+                Text("读 \(ByteFormat.speedCompact(disk.readBytesPerSec)) · 写 \(ByteFormat.speedCompact(disk.writeBytesPerSec))")
+                    .font(.system(size: 18, weight: .bold).monospacedDigit())
+                    .foregroundStyle(TarsierPalette.disk)
+            }
+
+            // 磁盘吞吐量折线图
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("磁盘传输速率 (MB/s)")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    HStack(spacing: 14) {
+                        legendItem(color: TarsierPalette.disk, label: "读取 \(ByteFormat.speed(disk.readBytesPerSec))")
+                        legendItem(color: TarsierPalette.memory, label: "写入 \(ByteFormat.speed(disk.writeBytesPerSec))", dashed: true)
+                    }
+                    .font(.system(size: 11).monospacedDigit())
+                }
+
+                SmoothWaveChart(
+                    primary: monitor.diskReadHistory,
+                    secondary: monitor.diskWriteHistory,
+                    primaryColor: TarsierPalette.disk,
+                    secondaryColor: TarsierPalette.memory,
+                    maxValue: 0,
+                    showGrid: true,
+                    showVerticalGrid: true,
+                    showBorder: true,
+                    showScaleLabels: true,
+                    secondaryDashed: true,
+                    showEndpointDot: true,
+                    lineWidth: 1.75,
+                    unitLabel: "MB/s",
+                    timeWindowLabel: timeWindowLabel
+                )
+                .frame(height: 165)
+            }
+            .padding(14)
+            .tarsierGlassCard(cornerRadius: 12)
+
+            // IOPS 实时活动折线图 + 卷容量占比条
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("I/O 吞吐操作 (IOPS)")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text(String(format: "%.0f ops/s · 延迟 %.2f ms", totalIOPS, disk.avgLatencyMs))
+                            .font(.system(size: 11).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    SmoothWaveChart(
+                        primary: monitor.diskIOPSHistory,
+                        primaryColor: TarsierPalette.cpu,
+                        maxValue: 0,
+                        showGrid: true,
+                        showVerticalGrid: true,
+                        showBorder: true,
+                        showScaleLabels: true,
+                        showEndpointDot: true,
+                        lineWidth: 1.5,
+                        unitLabel: "IOPS",
+                        timeWindowLabel: timeWindowLabel
+                    )
+                    .frame(height: 110)
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity)
+                .tarsierGlassCard(cornerRadius: 12)
+
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("卷空间使用")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text(String(format: "%.1f%%", disk.spaceUsedPercentage))
+                            .font(.system(size: 12, weight: .bold).monospacedDigit())
+                            .foregroundStyle(TarsierPalette.disk)
+                    }
+                    segmentedCompositionBar(segments: [
+                        (Double(disk.usedSpaceBytes), TarsierPalette.disk),
+                        (Double(disk.availableSpaceBytes), Color.primary.opacity(0.08))
+                    ])
+                    .frame(height: 12)
+
+                    specRow("卷名称", disk.volumeName)
+                    specRow("已用空间", ByteFormat.memory(disk.usedSpaceBytes))
+                    specRow("可用空间", ByteFormat.memory(disk.availableSpaceBytes))
+                    specRow("总容量", ByteFormat.memory(disk.totalSpaceBytes))
+                }
+                .padding(14)
+                .frame(width: 310, alignment: .leading)
+                .tarsierGlassCard(cornerRadius: 12)
+            }
+
+            // 下方左右分栏：实时统计 + SMART 健康规格
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("实时 I/O 指标")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+                        statTile("读取速率", ByteFormat.speed(disk.readBytesPerSec), TarsierPalette.disk)
+                        statTile("写入速率", ByteFormat.speed(disk.writeBytesPerSec), TarsierPalette.memory)
+                        statTile("读取 / 写入 IOPS", String(format: "%.0f / %.0f", disk.readIOPS, disk.writeIOPS), TarsierPalette.cpu)
+                        statTile("平均响应延迟", String(format: "%.2f ms", disk.avgLatencyMs), disk.avgLatencyMs > 10 ? .orange : TarsierPalette.battery)
+                        statTile("本次开机累计读", ByteFormat.memory(disk.totalReadBytes), .primary)
+                        statTile("本次开机累计写", ByteFormat.memory(disk.totalWriteBytes), .primary)
+                    }
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .tarsierGlassCard(cornerRadius: 12)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("驱动器与 SMART 信息")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    specRow("控制器 / 型号", disk.smartStatus)
+                    specRow("文件系统", "APFS (NVMe)")
+                    specRow("SSD 温度", disk.smartTemperatureC.map { String(format: "%.0f°C", $0) } ?? "--")
+                    specRow("SMART 寿命已用", disk.smartPercentageUsed.map { "\($0)%" } ?? "良好")
+                    specRow("累计通电时长", disk.smartPowerOnHours.map { "\($0) 小时" } ?? "--")
+                    specRow("开机读 / 写操作数", "\(formatCompactInt(disk.totalReadOps)) / \(formatCompactInt(disk.totalWriteOps))")
+                }
+                .padding(14)
+                .frame(width: 310, alignment: .leading)
+                .tarsierGlassCard(cornerRadius: 12)
+            }
+        }
+    }
+
+    // MARK: - 4. Network Detail
+
+    private var networkDetail: some View {
+        let net = monitor.network
+
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .center) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 8) {
+                        Text("网络")
+                            .font(.system(size: 20, weight: .bold))
+                        Text(net.primaryInterface)
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    HStack(spacing: 8) {
+                        infoChip("IPv4 \(net.primaryIPv4)", accent: TarsierPalette.network)
+                        if net.primaryIPv6 != "--" {
+                            infoChip("IPv6 \(net.primaryIPv6)", accent: .secondary)
+                        }
+                    }
+                }
+                Spacer()
+                Text("↓ \(ByteFormat.speed(net.downBytesPerSec))")
+                    .font(.system(size: 22, weight: .bold).monospacedDigit())
+                    .foregroundStyle(TarsierPalette.network)
+            }
+
+            // 下载 / 上传双折线图
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("实时吞吐量 (MB/s)")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    HStack(spacing: 14) {
+                        legendItem(color: TarsierPalette.network, label: "接收 ↓ \(ByteFormat.speed(net.downBytesPerSec))")
+                        legendItem(color: TarsierPalette.cpu, label: "发送 ↑ \(ByteFormat.speed(net.upBytesPerSec))", dashed: true)
+                    }
+                    .font(.system(size: 11).monospacedDigit())
+                }
+
+                SmoothWaveChart(
+                    primary: monitor.netDownHistory,
+                    secondary: monitor.netUpHistory,
+                    primaryColor: TarsierPalette.network,
+                    secondaryColor: TarsierPalette.cpu,
+                    maxValue: 0,
+                    showGrid: true,
+                    showVerticalGrid: true,
+                    showBorder: true,
+                    showScaleLabels: true,
+                    secondaryDashed: true,
+                    showEndpointDot: true,
+                    lineWidth: 1.75,
+                    unitLabel: "MB/s",
+                    timeWindowLabel: timeWindowLabel
+                )
+                .frame(height: 175)
+            }
+            .padding(14)
+            .tarsierGlassCard(cornerRadius: 12)
+
+            // 关键吞吐指标
+            LazyVGrid(columns: [
+                GridItem(.flexible(), spacing: 8),
+                GridItem(.flexible(), spacing: 8),
+                GridItem(.flexible(), spacing: 8)
+            ], spacing: 8) {
+                statTile("实时下载", ByteFormat.speed(net.downBytesPerSec), TarsierPalette.network)
+                statTile("实时上传", ByteFormat.speed(net.upBytesPerSec), TarsierPalette.cpu)
+                statTile("收 / 发包速率", String(format: "%.0f / %.0f pkt/s", net.packetsInPerSec, net.packetsOutPerSec), .primary)
+                statTile("本次开机累计下载", ByteFormat.memory(net.totalDownBytes), .primary)
+                statTile("本次开机累计上传", ByteFormat.memory(net.totalUpBytes), .primary)
+                statTile("活跃网络接口", "\(net.interfaces.count) 个", .secondary)
+            }
+            .padding(14)
+            .tarsierGlassCard(cornerRadius: 12)
+
+            // 活跃接口明细
+            VStack(alignment: .leading, spacing: 8) {
+                Text("活跃网络适配器")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                ForEach(net.interfaces) { iface in
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text(iface.displayName)
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                if iface.mtu > 0 {
+                                    Text(verbatim: "MTU \(iface.mtu)")
+                                        .font(.system(size: 10).monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Color.primary.opacity(0.06), in: Capsule())
+                                }
+                                if iface.linkSpeedMbps > 0 {
+                                    Text(verbatim: "\(iface.linkSpeedMbps) Mbps")
+                                        .font(.system(size: 10).monospacedDigit())
+                                        .foregroundStyle(TarsierPalette.network)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(TarsierPalette.network.opacity(0.12), in: Capsule())
+                                }
+                            }
+                            HStack(spacing: 10) {
+                                Text(verbatim: "IPv4 \(iface.ipv4)")
+                                if iface.ipv6 != "--" {
+                                    Text(verbatim: "IPv6 \(iface.ipv6)")
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                            }
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        VStack(alignment: .trailing, spacing: 2) {
+                            Text("↓ \(ByteFormat.speed(iface.downBytesPerSec)) · ↑ \(ByteFormat.speed(iface.upBytesPerSec))")
+                                .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                            Text("累计 ↓ \(ByteFormat.memoryCompact(iface.totalDownBytes)) · ↑ \(ByteFormat.memoryCompact(iface.totalUpBytes)) · \(String(format: "%.0f", iface.packetsInPerSec + iface.packetsOutPerSec)) pkt/s")
+                                .font(.system(size: 10).monospacedDigit())
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    .padding(10)
+                    .background(TarsierPalette.subtleSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+            }
+            .padding(14)
+            .tarsierGlassCard(cornerRadius: 12)
+        }
+    }
+
+    // MARK: - 5. GPU Detail (Argus 2x2 Multi-Engine View)
+
+    private var gpuDetail: some View {
+        let gpu = monitor.gpu
+
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .center) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 8) {
+                        Text("GPU")
+                            .font(.system(size: 20, weight: .bold))
+                        Text(gpu.modelName)
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    HStack(spacing: 8) {
+                        if let cores = gpu.coreCount {
+                            infoChip("\(cores) 核 GPU", accent: TarsierPalette.gpu)
+                        }
+                        infoChip("Metal / 统一内存", accent: .secondary)
+                        if let temp = gpu.temperatureC {
+                            infoChip(String(format: "%.1f°C", temp), accent: tempTint(temp))
+                        }
+                    }
+                }
+                Spacer()
+                Text(String(format: "%.0f%%", gpu.utilizationPercent))
+                    .font(.system(size: 28, weight: .bold).monospacedDigit())
+                    .foregroundStyle(TarsierPalette.gpu)
+            }
+
+            // 2x2 图形引擎多图网格（对标 Argus GPU 监控页）
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
+                gpuEngineCard(
+                    title: "设备总利用率",
+                    valueText: String(format: "%.0f%%", gpu.utilizationPercent),
+                    history: monitor.gpuHistory,
+                    color: TarsierPalette.gpu,
+                    maxValue: 100,
+                    unitLabel: "%"
+                )
+                gpuEngineCard(
+                    title: "渲染引擎",
+                    valueText: String(format: "%.0f%%", gpu.rendererPercent),
+                    history: monitor.gpuRendererHistory,
+                    color: TarsierPalette.memory,
+                    maxValue: 100,
+                    unitLabel: "%"
+                )
+                gpuEngineCard(
+                    title: "几何处理引擎",
+                    valueText: String(format: "%.0f%%", gpu.tilerPercent),
+                    history: monitor.gpuTilerHistory,
+                    color: TarsierPalette.disk,
+                    maxValue: 100,
+                    unitLabel: "%"
+                )
+                gpuEngineCard(
+                    title: "显存已用",
+                    valueText: ByteFormat.memory(gpu.inUseMemoryBytes),
+                    history: monitor.gpuMemoryGBHistory,
+                    color: TarsierPalette.cpu,
+                    maxValue: 0,
+                    unitLabel: "GB"
+                )
+            }
+
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("实时图形指标")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+                        statTile("设备总负载", String(format: "%.0f%%", gpu.utilizationPercent), TarsierPalette.gpu)
+                        statTile("渲染 / 几何引擎", String(format: "%.0f%% / %.0f%%", gpu.rendererPercent, gpu.tilerPercent), TarsierPalette.memory)
+                        statTile("显存已用", ByteFormat.memory(gpu.inUseMemoryBytes), TarsierPalette.cpu)
+                        statTile("显存已分配", ByteFormat.memory(gpu.allocMemoryBytes), .secondary)
+                    }
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .tarsierGlassCard(cornerRadius: 12)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("图形处理器规格")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    specRow("图形型号", gpu.modelName)
+                    if let cores = gpu.coreCount {
+                        specRow("GPU 核心数", "\(cores) 核")
+                    }
+                    specRow("GPU 温度", gpu.temperatureC.map { String(format: "%.1f°C", $0) } ?? "--")
+                    specRow("显存架构", "Apple 统一内存共享")
+                }
+                .padding(14)
+                .frame(width: 310, alignment: .leading)
+                .tarsierGlassCard(cornerRadius: 12)
+            }
+        }
+    }
+
+    private func gpuEngineCard(
+        title: String,
+        valueText: String,
+        history: [Double],
+        color: Color,
+        maxValue: Double,
+        unitLabel: String
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(valueText)
+                    .font(.system(size: 13.5, weight: .bold).monospacedDigit())
+                    .foregroundStyle(color)
+            }
+            SmoothWaveChart(
+                primary: history,
+                primaryColor: color,
+                maxValue: maxValue,
+                showGrid: true,
+                showVerticalGrid: true,
+                showBorder: true,
+                showScaleLabels: true,
+                showEndpointDot: true,
+                lineWidth: 1.6,
+                unitLabel: unitLabel,
+                timeWindowLabel: timeWindowLabel
+            )
+            .frame(height: 118)
+        }
+        .padding(12)
+        .tarsierGlassCard(cornerRadius: 12)
+    }
+
+    // MARK: - 6. Battery Detail
+
+    private var batteryDetail: some View {
+        let bat = monitor.battery
+        let voltageV = Double(bat.voltageMV) / 1000.0
+        let healthRatio = (bat.designCapacityMAh > 0 && bat.maxCapacityMAh > 0)
+            ? min(1.0, Double(bat.maxCapacityMAh) / Double(bat.designCapacityMAh))
+            : Double(bat.healthPercentage) / 100.0
+
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .center) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 8) {
+                        Text("电池与电源")
+                            .font(.system(size: 20, weight: .bold))
+                        Text(bat.isPresent ? batteryDetailSubtitle : "桌面 Mac（无内置电池）")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    if bat.isPresent {
+                        HStack(spacing: 8) {
+                            infoChip(bat.isCharging ? "充电中" : (bat.isPluggedIn ? "外接电源" : "电池供电"), accent: bat.isCharging ? TarsierPalette.battery : .secondary)
+                            infoChip("健康 \(bat.healthPercentage)% · \(bat.condition)", accent: bat.healthPercentage < 80 ? .orange : TarsierPalette.cpu)
+                            if let adapterW = bat.adapterWatts {
+                                infoChip("\(adapterW)W 适配器", accent: .secondary)
+                            }
+                            if let rem = bat.timeRemainingMinutes, rem > 0 {
+                                infoChip("预计剩余 \(rem / 60)h \(rem % 60)m", accent: .secondary)
+                            }
+                        }
+                    }
+                }
+                Spacer()
+                Text(bat.isPresent ? "\(bat.percentage)%" : "--")
+                    .font(.system(size: 28, weight: .bold).monospacedDigit())
+                    .foregroundStyle(bat.percentage <= 20 ? .red : TarsierPalette.battery)
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("实时充放电功率 (W)")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(String(format: "%.1f W (%@)", abs(bat.powerWatts), bat.powerWatts >= 0 ? "充电" : "放电"))
+                        .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(TarsierPalette.battery)
+                }
+                SmoothWaveChart(
+                    primary: monitor.batteryPowerHistory,
+                    primaryColor: TarsierPalette.battery,
+                    maxValue: 0,
+                    showGrid: true,
+                    showVerticalGrid: true,
+                    showBorder: true,
+                    showScaleLabels: true,
+                    showEndpointDot: true,
+                    lineWidth: 1.75,
+                    unitLabel: "W",
+                    timeWindowLabel: timeWindowLabel
+                )
+                .frame(height: 155)
+            }
+            .padding(14)
+            .tarsierGlassCard(cornerRadius: 12)
+
+            if bat.isPresent {
+                HStack(alignment: .top, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("实时电源状态")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+                            statTile("实时功率", String(format: "%.1f W", bat.powerWatts), TarsierPalette.battery)
+                            statTile("电池电压", voltageV > 0 ? String(format: "%.2f V", voltageV) : "--", TarsierPalette.cpu)
+                            statTile("实时电流", bat.amperageMA != 0 ? "\(bat.amperageMA) mA" : "--", TarsierPalette.memory)
+                            statTile("电池温度", bat.temperatureC.map { String(format: "%.1f°C", $0) } ?? "--", tempTint(bat.temperatureC))
+                        }
+
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack {
+                                Text("电池最大容量健康度")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Text("\(bat.healthPercentage)%")
+                                    .font(.system(size: 11.5, weight: .bold).monospacedDigit())
+                                    .foregroundStyle(bat.healthPercentage < 80 ? .orange : TarsierPalette.battery)
+                            }
+                            segmentedCompositionBar(segments: [
+                                (healthRatio, bat.healthPercentage < 80 ? .orange : TarsierPalette.battery),
+                                (max(0, 1.0 - healthRatio), Color.primary.opacity(0.08))
+                            ])
+                            .frame(height: 9)
+                        }
+                        .padding(.top, 2)
+                    }
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .tarsierGlassCard(cornerRadius: 12)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("电池规格与健康")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        specRow("官方健康度", "\(bat.healthPercentage)%（\(bat.condition)）")
+                        specRow("充电循环次数", "\(bat.cycleCount) 次")
+                        if bat.maxCapacityMAh > 0 {
+                            specRow("当前满充容量", "\(bat.maxCapacityMAh) mAh")
+                        }
+                        if bat.nominalCapacityMAh > 0 {
+                            specRow("标称充电容量", "\(bat.nominalCapacityMAh) mAh")
+                        }
+                        if bat.designCapacityMAh > 0 {
+                            specRow("出厂设计容量", "\(bat.designCapacityMAh) mAh")
+                        }
+                        specRow("电源适配器", bat.adapterWatts.map { "\($0) W" } ?? (bat.isPluggedIn ? "已连接" : "未连接"))
+                    }
+                    .padding(14)
+                    .frame(width: 310, alignment: .leading)
+                    .tarsierGlassCard(cornerRadius: 12)
+                }
+            }
+        }
+    }
+
+    // MARK: - Shared Reusable UI Building Blocks
+
+    private func segmentedCompositionBar(segments: [(Double, Color)]) -> some View {
+        Canvas { ctx, size in
+            let total = segments.reduce(0.0) { $0 + max(0, $1.0) }
+            guard total > 0, size.width > 0, size.height > 0 else { return }
+            let clipPath = Path(roundedRect: CGRect(origin: .zero, size: size), cornerRadius: size.height / 2)
+            ctx.clip(to: clipPath)
+            var x: CGFloat = 0
+            for (val, color) in segments {
+                let w = size.width * CGFloat(max(0, val) / total)
+                if w > 0.2 {
+                    ctx.fill(Path(CGRect(x: x, y: 0, width: w, height: size.height)), with: .color(color))
+                    x += w
+                }
+            }
+        }
+    }
+
+    private func infoChip(_ text: String, accent: Color) -> some View {
+        Text(verbatim: text)
+            .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+            .foregroundStyle(accent)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2.5)
+            .background(accent.opacity(0.11), in: Capsule())
+    }
+
+    private func legendItem(color: Color, label: String, dashed: Bool = false) -> some View {
+        HStack(spacing: 5) {
+            if dashed {
+                HStack(spacing: 2) {
+                    Capsule().fill(color).frame(width: 5, height: 2)
+                    Capsule().fill(color).frame(width: 5, height: 2)
+                }
+            } else {
+                Capsule().fill(color).frame(width: 11, height: 2.5)
+            }
+            Text(verbatim: label)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func statTile(_ title: String, _ value: String, _ tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Text(verbatim: value)
+                .font(.system(size: 14, weight: .bold).monospacedDigit())
+                .foregroundStyle(tint)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8.5)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(TarsierPalette.subtleSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
+    private func specRow(_ label: String, _ value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(label)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 8)
+            Text(verbatim: value)
+                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+        .padding(.vertical, 2)
+    }
+
+    // MARK: - Formatting & Summary Helpers
+
+    private var batteryDetailSubtitle: String {
+        let state = monitor.battery.isCharging ? "正在充电" : (monitor.battery.isPluggedIn ? "电源适配器供电" : "使用电池供电")
+        if monitor.battery.designCapacityMAh > 0 && monitor.battery.maxCapacityMAh > 0 {
+            return "\(state) · 满充 \(monitor.battery.maxCapacityMAh) / 设计 \(monitor.battery.designCapacityMAh) mAh"
+        }
+        return state
+    }
+
+    private func summaryValue(for tab: PerformanceSubTab) -> String {
+        switch tab {
+        case .cpu: return String(format: "%.1f%%", monitor.cpu.totalUsage)
+        case .memory: return String(format: "%.0f%%", monitor.memory.usedPercentage)
+        case .disk: return ByteFormat.speedCompact(monitor.disk.readBytesPerSec + monitor.disk.writeBytesPerSec)
+        case .network: return "↓\(ByteFormat.speedCompact(monitor.network.downBytesPerSec))"
+        case .gpu: return String(format: "%.0f%%", monitor.gpu.utilizationPercent)
+        case .battery: return monitor.battery.isPresent ? "\(monitor.battery.percentage)%" : "AC"
+        }
+    }
+
+    private func summarySubtitle(for tab: PerformanceSubTab) -> String {
+        switch tab {
+        case .cpu:
+            let cores = "\(monitor.cpu.performanceCoreCount)P+\(monitor.cpu.efficiencyCoreCount)E"
+            if let temp = monitor.cpu.temperatureC {
+                return "\(cores) · \(String(format: "%.0f°C", temp))"
+            }
+            return cores
+        case .memory:
+            return "\(ByteFormat.memoryCompact(monitor.memory.usedBytes))/\(ByteFormat.memoryCompact(monitor.memory.totalBytes)) · \(monitor.memory.pressure.rawValue)"
+        case .disk:
+            return "R \(ByteFormat.speedCompact(monitor.disk.readBytesPerSec)) · W \(ByteFormat.speedCompact(monitor.disk.writeBytesPerSec))"
+        case .network:
+            return "↑\(ByteFormat.speedCompact(monitor.network.upBytesPerSec)) · \(monitor.network.primaryIPv4)"
+        case .gpu:
+            if let temp = monitor.gpu.temperatureC {
+                return "\(ByteFormat.memoryCompact(monitor.gpu.inUseMemoryBytes)) · \(String(format: "%.0f°C", temp))"
+            }
+            return "显存 \(ByteFormat.memoryCompact(monitor.gpu.inUseMemoryBytes))"
+        case .battery:
+            return monitor.battery.isPresent ? String(format: "%.1fW · 健康 %d%%", abs(monitor.battery.powerWatts), monitor.battery.healthPercentage) : "交流电"
+        }
+    }
+
+    private func tempTint(_ tempC: Double?) -> Color {
+        guard let tempC else { return .secondary }
+        if tempC >= 82 { return .red }
+        if tempC >= 68 { return .orange }
+        return TarsierPalette.cpu
+    }
+
+    private func pressureTint(_ p: MemoryPressureLevel) -> Color {
+        switch p {
+        case .normal: return TarsierPalette.battery
+        case .warning: return .orange
+        case .critical: return .red
+        }
+    }
+
+    private func formatCount(_ value: Int) -> String {
+        value.formatted(.number.grouping(.automatic))
+    }
+
+    private func formatCompactInt(_ value: UInt64) -> String {
+        if value >= 1_000_000_000 {
+            return String(format: "%.1fB", Double(value) / 1_000_000_000.0)
+        } else if value >= 1_000_000 {
+            return String(format: "%.1fM", Double(value) / 1_000_000.0)
+        } else if value >= 1_000 {
+            return String(format: "%.1fK", Double(value) / 1_000.0)
+        }
+        return "\(value)"
+    }
+
+    private func formatCache(_ bytes: UInt64) -> String {
+        if bytes >= 1_048_576 {
+            return String(format: "%.0f MB", Double(bytes) / 1_048_576.0)
+        } else if bytes >= 1024 {
+            return String(format: "%.0f KB", Double(bytes) / 1024.0)
+        }
+        return "\(bytes) B"
+    }
+
+    private func formatUptime(_ seconds: TimeInterval) -> String {
+        let total = max(0, Int(seconds))
+        let days = total / 86400
+        let hours = (total % 86400) / 3600
+        let mins = (total % 3600) / 60
+        let secs = total % 60
+        if days > 0 {
+            return String(format: "%d天 %02d:%02d:%02d", days, hours, mins, secs)
+        }
+        return String(format: "%02d:%02d:%02d", hours, mins, secs)
+    }
+}

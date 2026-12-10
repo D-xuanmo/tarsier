@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="ts-night-bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1B2340"/>
+      <stop offset="100%" stop-color="#0C1122"/>
+    </linearGradient>
+    <radialGradient id="ts-amber-iris" cx="50%" cy="42%" r="72%">
+      <stop offset="0%" stop-color="#FFD98F"/>
+      <stop offset="55%" stop-color="#F2A93B"/>
+      <stop offset="100%" stop-color="#C9761B"/>
+    </radialGradient>
+  </defs>
+  <!-- macOS Rounded Square Container -->
+  <rect x="100" y="100" width="824" height="824" rx="185" ry="185" fill="url(#ts-night-bg)"/>
+  <!-- Ears -->
+  <circle cx="296" cy="330" r="54" fill="#232E52"/>
+  <circle cx="728" cy="330" r="54" fill="#232E52"/>
+  <!-- Eyes (Outer Amber Iris) -->
+  <circle cx="372" cy="512" r="148" fill="url(#ts-amber-iris)"/>
+  <circle cx="652" cy="512" r="148" fill="url(#ts-amber-iris)"/>
+  <!-- Pupils -->
+  <circle cx="372" cy="512" r="60" fill="#0C1122"/>
+  <circle cx="652" cy="512" r="60" fill="#0C1122"/>
+  <!-- Catchlights -->
+  <circle cx="340" cy="470" r="20" fill="#FFF6E3"/>
+  <circle cx="620" cy="470" r="20" fill="#FFF6E3"/>
+  <!-- Subtle Nose / Mouth Curve -->
+  <path d="M492 640 Q512 664 532 640" fill="none" stroke="#3A4670" stroke-width="18" stroke-linecap="round"/>
+</svg>

@@ -1,0 +1,154 @@
+import SwiftUI
+
+struct ConnectionsView: View {
+    @Bindable var monitor: SystemMonitor
+
+    @State private var listenOnly: Bool = true
+    @State private var protoFilter: String = "ALL"
+    @State private var searchText: String = ""
+
+    private var filtered: [PortConnection] {
+        let q = searchText.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ":", with: "").lowercased()
+        return monitor.connections.filter { c in
+            if listenOnly && c.state != "LISTEN" { return false }
+            if protoFilter != "ALL" && c.proto != protoFilter { return false }
+            if q.isEmpty { return true }
+            return "\(c.localPort)".contains(q)
+                || "\(c.remotePort)".contains(q)
+                || c.processName.lowercased().contains(q)
+                || c.localAddress.lowercased().contains(q)
+                || "\(c.pid)".contains(q)
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                TarsierSegmentedControl(
+                    items: [("监听端口", true), ("全部连接", false)],
+                    selection: $listenOnly
+                )
+
+                TarsierSegmentedControl(
+                    items: [("全部", "ALL"), ("TCP", "TCP"), ("UDP", "UDP")],
+                    selection: $protoFilter
+                )
+
+                Button {
+                    monitor.refreshConnectionsNow()
+                } label: {
+                    Label("刷新", systemImage: "arrow.clockwise")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5.5)
+                        .background(TarsierPalette.subtleSurface, in: RoundedRectangle(cornerRadius: 7.5, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                                .strokeBorder(TarsierPalette.hairline, lineWidth: 0.75)
+                        )
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                    TextField("端口号 (如 3000) 或进程名", text: $searchText)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12))
+                        .frame(width: 190)
+                    if !searchText.isEmpty {
+                        Button {
+                            searchText = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    TarsierPalette.cardBackground,
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(TarsierPalette.hairline, lineWidth: 0.75)
+                )
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+
+            Divider()
+
+            HStack(spacing: 8) {
+                Text("协议").frame(width: 48, alignment: .leading)
+                Text("本地地址 : 端口").frame(width: 180, alignment: .leading)
+                Text("远端地址").frame(maxWidth: .infinity, alignment: .leading)
+                Text("状态").frame(width: 96, alignment: .leading)
+                Text("归属进程 / PID").frame(width: 180, alignment: .leading)
+                Text("操作").frame(width: 72, alignment: .trailing)
+            }
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 7)
+            .background(Color.primary.opacity(0.03))
+
+            Divider()
+
+            ScrollView {
+                LazyVStack(spacing: 1) {
+                    if filtered.isEmpty {
+                        Text("暂无匹配的端口连接（当前仅显示本用户的进程端口）")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .padding(.vertical, 36)
+                    } else {
+                        ForEach(filtered) { conn in
+                            HStack(spacing: 8) {
+                                Text(conn.proto)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .frame(width: 48, alignment: .leading)
+                                Text(verbatim: "\(conn.localAddress):\(conn.localPort)")
+                                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(Color.accentColor)
+                                    .frame(width: 180, alignment: .leading)
+                                    .lineLimit(1)
+                                Text(verbatim: conn.remotePort > 0 ? "\(conn.remoteAddress):\(conn.remotePort)" : "*:*")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .lineLimit(1)
+                                Text(conn.state)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(conn.state == "LISTEN" ? .green : .secondary)
+                                    .frame(width: 96, alignment: .leading)
+                                Text(verbatim: "\(conn.processName) (\(conn.pid))")
+                                    .font(.system(size: 12))
+                                    .frame(width: 180, alignment: .leading)
+                                    .lineLimit(1)
+                                TarsierActionButton("释放端口", variant: .destructive, size: .compact) {
+                                    monitor.terminateProcess(pid: conn.pid, name: conn.processName, force: false)
+                                }
+                                .frame(width: 72, alignment: .trailing)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 6)
+                            Divider().opacity(0.4)
+                        }
+                    }
+                }
+            }
+        }
+        .onAppear {
+            monitor.refreshConnectionsNow()
+        }
+    }
+}

@@ -1,0 +1,268 @@
+import SwiftUI
+
+struct MainShellView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Bindable var monitor: SystemMonitor
+    @Bindable var settings: AppSettings
+    private let updateManager = AppUpdateManager.shared
+
+    @State private var hoveredNav: MainNavTab? = nil
+
+    private struct NavSection: Identifiable {
+        let id: String
+        let title: String
+        let tabs: [MainNavTab]
+    }
+
+    private let navSections: [NavSection] = [
+        NavSection(id: "monitor", title: "核心监控", tabs: [.processes, .performance, .history]),
+        NavSection(id: "inspect", title: "系统排查", tabs: [.connections, .fileLocks, .startup, .rules]),
+        NavSection(id: "prefs", title: "偏好", tabs: [.settings])
+    ]
+
+    var body: some View {
+        HStack(spacing: 0) {
+            sidebarRail
+                .frame(width: 214)
+
+            Rectangle()
+                .fill(TarsierPalette.hairline)
+                .frame(width: 1)
+                .ignoresSafeArea()
+
+            detailWorkspace
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .ignoresSafeArea(.container, edges: .top)
+    }
+
+    // MARK: - Custom Native Sidebar
+
+    private var sidebarRail: some View {
+        ZStack {
+            SidebarVisualEffectBackdrop()
+                .ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                // 品牌头部（位于红黄绿交通灯下方，自然留白）
+                HStack(spacing: 10) {
+                    TarsierAppLogoMark(size: 32)
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Tarsier")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(.primary)
+                        Text(chipBrief)
+                            .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.top, 38)
+                .padding(.horizontal, 14)
+                .padding(.bottom, 16)
+
+                // 分组导航列表
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 16) {
+                        ForEach(navSections) { section in
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(section.title)
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(.tertiary)
+                                    .padding(.horizontal, 16)
+                                    .padding(.bottom, 3)
+
+                                ForEach(section.tabs) { tab in
+                                    sidebarRow(for: tab)
+                                }
+                            }
+                        }
+                    }
+                    .padding(.top, 4)
+                    .padding(.bottom, 12)
+                }
+            }
+        }
+    }
+
+    private func sidebarRow(for tab: MainNavTab) -> some View {
+        let isSelected = monitor.activeNav == tab
+        let isHovered = hoveredNav == tab
+        let accent = navAccent(for: tab)
+
+        let selectedFill: Color = colorScheme == .dark
+            ? Color.white.opacity(0.11)
+            : Color.white
+        let selectedBorder: Color = colorScheme == .dark
+            ? Color.white.opacity(0.12)
+            : Color(red: 0.06, green: 0.09, blue: 0.16).opacity(0.065)
+
+        return Button {
+            monitor.selectNav(tab)
+        } label: {
+            HStack(spacing: 9) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(isSelected ? accent : accent.opacity(0.13))
+                        .frame(width: 22, height: 22)
+                    Image(systemName: tab.symbolName)
+                        .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(isSelected ? Color.white : accent)
+                }
+
+                Text(tab.rawValue)
+                    .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? Color.primary : Color.primary.opacity(0.82))
+                    .lineLimit(1)
+
+                Spacer(minLength: 4)
+
+                if let badge = sidebarBadge(for: tab) {
+                    let isUpdateBadge = tab == .settings && updateManager.hasUpdateAvailable
+                    Text(badge)
+                        .font(.system(size: 10, weight: isUpdateBadge ? .semibold : .medium).monospacedDigit())
+                        .foregroundStyle(
+                            isUpdateBadge
+                                ? TarsierPalette.network
+                                : (isSelected ? Color.primary.opacity(0.75) : Color.secondary)
+                        )
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(
+                            isUpdateBadge
+                                ? TarsierPalette.network.opacity(0.14)
+                                : Color.primary.opacity(isSelected ? 0.08 : 0.055),
+                            in: Capsule()
+                        )
+                }
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(isSelected ? selectedFill : (isHovered ? TarsierPalette.hoverSurface : Color.clear))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(isSelected ? selectedBorder : Color.clear, lineWidth: 0.75)
+            )
+            .shadow(
+                color: isSelected ? Color.black.opacity(colorScheme == .dark ? 0.20 : 0.045) : .clear,
+                radius: 2.5,
+                y: 1
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 10)
+        .onHover { hovering in
+            hoveredNav = hovering ? tab : (hoveredNav == tab ? nil : hoveredNav)
+        }
+    }
+
+    // MARK: - Detail Workspace
+
+    private var detailWorkspace: some View {
+        ZStack(alignment: .bottomTrailing) {
+            TarsierPalette.canvasBackground
+                .ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                // 统一顶栏（与左侧交通灯等高对齐）
+                HStack(spacing: 10) {
+                    Text(monitor.activeNav.rawValue)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.primary)
+
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .frame(height: 40)
+
+                Rectangle()
+                    .fill(TarsierPalette.hairline)
+                    .frame(height: 1)
+
+                Group {
+                    switch monitor.activeNav {
+                    case .processes:
+                        ProcessesView(monitor: monitor)
+                    case .performance:
+                        PerformanceView(monitor: monitor)
+                    case .connections:
+                        ConnectionsView(monitor: monitor)
+                    case .fileLocks:
+                        FileLocksView(monitor: monitor)
+                    case .history:
+                        HistoryView(monitor: monitor)
+                    case .startup:
+                        StartupView(monitor: monitor)
+                    case .rules:
+                        RulesView(monitor: monitor, settings: settings)
+                    case .settings:
+                        SettingsView(monitor: monitor, settings: settings)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+
+            if let toast = monitor.toastMessage {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(TarsierPalette.cpu)
+                    Text(toast)
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .padding(.horizontal, 13)
+                .padding(.vertical, 8)
+                .tarsierToastSurface(cornerRadius: 10)
+                .padding(16)
+                .transition(.opacity.combined(with: .move(edge: .bottom)))
+            }
+        }
+        .animation(.easeInOut(duration: 0.18), value: monitor.toastMessage)
+    }
+
+    // MARK: - Helpers
+
+    private var chipBrief: String {
+        let cores = monitor.cpu.performanceCoreCount + monitor.cpu.efficiencyCoreCount
+        if cores > 0 {
+            return "\(monitor.cpu.brandName) · \(cores)核"
+        }
+        return monitor.cpu.brandName
+    }
+
+    private func navAccent(for tab: MainNavTab) -> Color {
+        switch tab {
+        case .processes: return TarsierPalette.cpu
+        case .performance: return TarsierPalette.memory
+        case .connections: return Color(red: 0.16, green: 0.62, blue: 0.90)
+        case .fileLocks: return TarsierPalette.disk
+        case .history: return TarsierPalette.network
+        case .startup: return TarsierPalette.battery
+        case .rules: return TarsierPalette.gpu
+        case .settings: return Color.secondary
+        }
+    }
+
+    private func sidebarBadge(for tab: MainNavTab) -> String? {
+        switch tab {
+        case .processes:
+            return monitor.processes.isEmpty ? nil : "\(monitor.processes.count)"
+        case .performance:
+            return monitor.cpu.temperatureC.map { String(format: "%.0f°C", $0) }
+        case .connections:
+            return monitor.listenPortCount > 0 ? "\(monitor.listenPortCount)" : nil
+        case .rules:
+            let active = settings.automationRules.filter(\.isEnabled).count
+            return active > 0 ? "\(active)" : nil
+        case .settings:
+            return updateManager.hasUpdateAvailable ? "有更新" : nil
+        default:
+            return nil
+        }
+    }
+}

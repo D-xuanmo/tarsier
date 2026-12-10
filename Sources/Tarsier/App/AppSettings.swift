@@ -1,0 +1,108 @@
+import Foundation
+import Observation
+import ServiceManagement
+import AppKit
+
+enum AppAppearanceMode: String, CaseIterable, Identifiable {
+    case system = "跟随系统"
+    case light = "浅色"
+    case dark = "深色"
+
+    var id: String { rawValue }
+}
+
+@MainActor
+@Observable
+final class AppSettings {
+    static let shared = AppSettings()
+
+    private let defaults = UserDefaults.standard
+
+    var showMenuBarCPU: Bool { didSet { defaults.set(showMenuBarCPU, forKey: "mb_cpu") } }
+    var showMenuBarTemp: Bool { didSet { defaults.set(showMenuBarTemp, forKey: "mb_temp") } }
+    var showMenuBarSparkline: Bool { didSet { defaults.set(showMenuBarSparkline, forKey: "mb_spark") } }
+    var showMenuBarMemory: Bool { didSet { defaults.set(showMenuBarMemory, forKey: "mb_mem") } }
+    var showMenuBarNetwork: Bool { didSet { defaults.set(showMenuBarNetwork, forKey: "mb_net") } }
+    var showMenuBarBattery: Bool { didSet { defaults.set(showMenuBarBattery, forKey: "mb_bat") } }
+
+    var appearanceMode: AppAppearanceMode {
+        didSet {
+            defaults.set(appearanceMode.rawValue, forKey: "appearance_mode")
+            applyAppearance()
+        }
+    }
+
+    var refreshInterval: Double { didSet { defaults.set(refreshInterval, forKey: "refresh_interval") } }
+    var historyRetentionDays: Int { didSet { defaults.set(historyRetentionDays, forKey: "history_days") } }
+    var hideDockWhenMainWindowClosed: Bool { didSet { defaults.set(hideDockWhenMainWindowClosed, forKey: "hide_dock") } }
+    var autoCheckUpdates: Bool { didSet { defaults.set(autoCheckUpdates, forKey: "auto_check_updates") } }
+    var launchAtLogin: Bool {
+        didSet {
+            defaults.set(launchAtLogin, forKey: "launch_at_login")
+            applyLaunchAtLogin()
+        }
+    }
+
+    var automationRules: [AutomationRule] {
+        didSet { saveRules() }
+    }
+
+    private init() {
+        self.showMenuBarCPU = defaults.object(forKey: "mb_cpu") as? Bool ?? true
+        self.showMenuBarTemp = defaults.object(forKey: "mb_temp") as? Bool ?? true
+        self.showMenuBarSparkline = defaults.object(forKey: "mb_spark") as? Bool ?? true
+        self.showMenuBarMemory = defaults.object(forKey: "mb_mem") as? Bool ?? true
+        self.showMenuBarNetwork = defaults.object(forKey: "mb_net") as? Bool ?? true
+        self.showMenuBarBattery = defaults.object(forKey: "mb_bat") as? Bool ?? false
+        if let rawAppearance = defaults.string(forKey: "appearance_mode"),
+           let mode = AppAppearanceMode(rawValue: rawAppearance) {
+            self.appearanceMode = mode
+        } else {
+            self.appearanceMode = .system
+        }
+        self.refreshInterval = defaults.object(forKey: "refresh_interval") as? Double ?? 1.0
+        self.historyRetentionDays = defaults.object(forKey: "history_days") as? Int ?? 7
+        self.hideDockWhenMainWindowClosed = defaults.object(forKey: "hide_dock") as? Bool ?? true
+        self.autoCheckUpdates = defaults.object(forKey: "auto_check_updates") as? Bool ?? true
+        self.launchAtLogin = defaults.object(forKey: "launch_at_login") as? Bool ?? false
+
+        if let data = defaults.data(forKey: "automation_rules"),
+           let decoded = try? JSONDecoder().decode([AutomationRule].self, from: data) {
+            self.automationRules = decoded
+        } else {
+            self.automationRules = [
+                AutomationRule(matchPattern: "swift-frontend", action: .efficiencyMode, isEnabled: false),
+                AutomationRule(matchPattern: "mds_stores", action: .lowPriority, isEnabled: false)
+            ]
+        }
+    }
+
+    func applyAppearance() {
+        switch appearanceMode {
+        case .system:
+            NSApp.appearance = nil
+        case .light:
+            NSApp.appearance = NSAppearance(named: .aqua)
+        case .dark:
+            NSApp.appearance = NSAppearance(named: .darkAqua)
+        }
+    }
+
+    private func saveRules() {
+        if let data = try? JSONEncoder().encode(automationRules) {
+            defaults.set(data, forKey: "automation_rules")
+        }
+    }
+
+    private func applyLaunchAtLogin() {
+        do {
+            if launchAtLogin {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+        } catch {
+            // 在未签名或非 /Applications 路径开发运行时可能抛出，安全忽略
+        }
+    }
+}
