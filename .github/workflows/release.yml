@@ -140,9 +140,7 @@ jobs:
             echo "==> Loaded release notes from annotated tag ${TAG}"
             PREV_TAG="$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)"
             if [[ -n "${PREV_TAG}" ]]; then
-              RELEASE_NOTES="${RELEASE_NOTES}
-
-**Full Changelog**: https://github.com/${GITHUB_REPOSITORY}/compare/${PREV_TAG}...${TAG}"
+              RELEASE_NOTES="$(printf '%s\n\n**Full Changelog**: https://github.com/%s/compare/%s...%s' "${RELEASE_NOTES}" "${GITHUB_REPOSITORY}" "${PREV_TAG}" "${TAG}")"
             fi
           else
             echo "==> Annotated tag notes empty, falling back to GitHub generate-notes API"
