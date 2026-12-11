@@ -27,6 +27,7 @@ private enum ThermalSensorDisplayMode: String, CaseIterable {
 }
 
 struct PerformanceView: View {
+    @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var monitor: SystemMonitor
     @ObservedObject var navigation: SystemMonitor.NavigationState
     @ObservedObject private var settings = AppSettings.shared
@@ -50,23 +51,21 @@ struct PerformanceView: View {
     }
 
     var body: some View {
-        HStack(spacing: 0) {
-            // 左侧硬件子项列表（带迷你实时折线图）
-            ScrollView(.vertical, showsIndicators: false) {
-                VStack(spacing: 8) {
-                    ForEach(PerformanceSubTab.allCases) { tab in
-                        sidebarMetricCard(for: tab)
-                    }
+        VStack(spacing: 0) {
+            // 顶部横向硬件子项切换条（吸顶固定，带迷你实时折线图）
+            HStack(spacing: 8) {
+                ForEach(PerformanceSubTab.allCases) { tab in
+                    subsystemTabCard(for: tab)
                 }
-                .padding(12)
             }
-            .frame(width: 244)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 10)
 
             Rectangle()
                 .fill(TarsierPalette.hairline)
-                .frame(width: 1)
+                .frame(height: 1)
 
-            // 右侧硬件详情面板
+            // 下方全宽硬件详情面板
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     switch navigation.activePerfTab {
@@ -85,45 +84,62 @@ struct PerformanceView: View {
         }
     }
 
-    // MARK: - Left Sidebar Subsystem Cards (Argus Style with Sparklines)
+    // MARK: - Top Horizontal Subsystem Switcher (with Live Sparklines)
 
-    private func sidebarMetricCard(for tab: PerformanceSubTab) -> some View {
+    private func subsystemTabCard(for tab: PerformanceSubTab) -> some View {
         let isSelected = navigation.activePerfTab == tab
         let isHovered = hoveredTab == tab
         let accent = tabAccent(for: tab)
+        let valueText = summaryValue(for: tab)
+        let subtitleText = summarySubtitle(for: tab)
 
         return Button {
             navigation.activePerfTab = tab
         } label: {
-            HStack(spacing: 10) {
-                sidebarMiniChart(for: tab, accent: accent)
-                    .frame(width: 50, height: 34)
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(accent.opacity(isSelected ? 1.0 : 0.65))
+                        .frame(width: 6, height: 6)
 
-                VStack(alignment: .leading, spacing: 2.5) {
-                    HStack(spacing: 5) {
-                        Text(tab.localizedTitle)
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(.primary)
-                        Spacer(minLength: 4)
-                        Text(summaryValue(for: tab))
-                            .font(.system(size: 12, weight: .bold).monospacedDigit())
-                            .foregroundStyle(isSelected ? accent : .primary)
-                            .lineLimit(1)
-                    }
-                    Text(summarySubtitle(for: tab))
-                        .font(.system(size: 10.5).monospacedDigit())
-                        .foregroundStyle(.secondary)
+                    Text(tab.localizedTitle)
+                        .font(.system(size: 11.5, weight: isSelected ? .bold : .semibold))
+                        .foregroundStyle(isSelected ? .primary : .secondary)
                         .lineLimit(1)
+                        .minimumScaleFactor(0.82)
+
+                    Spacer(minLength: 3)
+
+                    Text(valueText)
+                        .font(.system(size: 12, weight: .bold).monospacedDigit())
+                        .foregroundStyle(isSelected ? accent : .primary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                        .layoutPriority(1)
                 }
+
+                subsystemMiniChart(for: tab, accent: accent)
+                    .frame(height: 24)
+
+                Text(subtitleText)
+                    .font(.system(size: 10).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 9)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
             .tarsierGlassCard(cornerRadius: 10, interactive: isSelected)
             .overlay(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(isSelected ? accent.opacity(colorScheme == .dark ? 0.08 : 0.055) : Color.clear)
+                    .allowsHitTesting(false)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .strokeBorder(
-                        isSelected ? accent.opacity(0.6) : (isHovered ? accent.opacity(0.28) : Color.clear),
+                        isSelected ? accent.opacity(0.65) : (isHovered ? accent.opacity(0.32) : Color.clear),
                         lineWidth: isSelected ? 1.25 : 1
                     )
             )
@@ -133,10 +149,11 @@ struct PerformanceView: View {
         .onHover { hovering in
             hoveredTab = hovering ? tab : (hoveredTab == tab ? nil : hoveredTab)
         }
+        .help("\(tab.localizedTitle) · \(valueText) · \(subtitleText)")
     }
 
     @ViewBuilder
-    private func sidebarMiniChart(for tab: PerformanceSubTab, accent: Color) -> some View {
+    private func subsystemMiniChart(for tab: PerformanceSubTab, accent: Color) -> some View {
         switch tab {
         case .cpu:
             SmoothWaveChart(
@@ -145,17 +162,15 @@ struct PerformanceView: View {
                 primaryColor: accent,
                 secondaryColor: TarsierPalette.cpuSystem,
                 maxValue: 100,
-                showBorder: true,
                 secondaryDashed: true,
-                lineWidth: 1.25
+                lineWidth: 1.3
             )
         case .memory:
             SmoothWaveChart(
                 primary: monitor.memHistory,
                 primaryColor: accent,
                 maxValue: 100,
-                showBorder: true,
-                lineWidth: 1.25
+                lineWidth: 1.3
             )
         case .disk:
             SmoothWaveChart(
@@ -164,9 +179,8 @@ struct PerformanceView: View {
                 primaryColor: accent,
                 secondaryColor: TarsierPalette.memory,
                 maxValue: 0,
-                showBorder: true,
                 secondaryDashed: true,
-                lineWidth: 1.25
+                lineWidth: 1.3
             )
         case .network:
             SmoothWaveChart(
@@ -175,33 +189,29 @@ struct PerformanceView: View {
                 primaryColor: accent,
                 secondaryColor: TarsierPalette.cpu,
                 maxValue: 0,
-                showBorder: true,
                 secondaryDashed: true,
-                lineWidth: 1.25
+                lineWidth: 1.3
             )
         case .gpu:
             SmoothWaveChart(
                 primary: monitor.gpuHistory,
                 primaryColor: accent,
                 maxValue: 100,
-                showBorder: true,
-                lineWidth: 1.25
+                lineWidth: 1.3
             )
         case .battery:
             SmoothWaveChart(
                 primary: monitor.batteryPowerHistory,
                 primaryColor: accent,
                 maxValue: 0,
-                showBorder: true,
-                lineWidth: 1.25
+                lineWidth: 1.3
             )
         case .thermal:
             SmoothWaveChart(
                 primary: monitor.thermal.hasFans ? monitor.fanSpeedHistory : monitor.cpuTempHistory,
                 primaryColor: accent,
                 maxValue: monitor.thermal.hasFans ? 0 : 100,
-                showBorder: true,
-                lineWidth: 1.25
+                lineWidth: 1.3
             )
         }
     }
@@ -1421,114 +1431,15 @@ struct PerformanceView: View {
                     .foregroundStyle(bat.percentage <= 20 ? TarsierPalette.danger : TarsierPalette.battery)
             }
 
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text(L10n.t("电池功率 (W)", "Battery Power (W)"))
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Text(bat.isPresent ? bat.detailedPowerBadgeText : L10n.t("交流电", "AC Power"))
-                        .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(TarsierPalette.battery)
-                        .help(bat.isPresent ? bat.powerTooltipText : "")
-                }
-                SmoothWaveChart(
-                    primary: monitor.batteryPowerHistory,
-                    primaryColor: TarsierPalette.battery,
-                    maxValue: 0,
-                    showGrid: true,
-                    showVerticalGrid: true,
-                    showBorder: true,
-                    showScaleLabels: true,
-                    showEndpointDot: true,
-                    lineWidth: 1.75,
-                    unitLabel: "W",
-                    timeWindowLabel: timeWindowLabel,
-                    enableHoverTooltip: true,
-                    primaryLabel: L10n.t("电池功率", "Battery Power"),
-                    sampleIntervalSeconds: max(2.0, sampleIntervalSeconds)
-                )
-                .frame(height: 155)
-
-                if bat.isPresent && bat.isPassthrough {
-                    HStack(spacing: 6) {
-                        Image(systemName: "bolt.shield")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(TarsierPalette.battery)
-                        Text(L10n.t(
-                            "电源直通中：适配器直接供电，电池不充不放（0W）",
-                            "AC Direct: Powered by adapter, battery idle (0W)"
-                        ))
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(TarsierPalette.battery.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                }
-            }
-            .padding(14)
-            .tarsierGlassCard(cornerRadius: 12)
-
             if bat.isPresent {
-                HStack(alignment: .top, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text(L10n.t("实时电源状态", "Live Power Status"))
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
-                            statTile(L10n.t("电池功率", "Battery Power"), bat.powerTileValueText, TarsierPalette.battery)
-                                .help(bat.powerTooltipText)
-                            statTile(L10n.t("电池电压", "Voltage"), voltageV > 0 ? String(format: "%.2f V", voltageV) : "--", TarsierPalette.cpu)
-                            statTile(L10n.t("电池电流", "Current"), formatBatteryCurrent(bat), TarsierPalette.memory)
-                            statTile(L10n.t("电池温度", "Temperature"), bat.temperatureC.map { String(format: "%.1f°C", $0) } ?? "--", tempTint(bat.temperatureC))
-                        }
-
-                        VStack(alignment: .leading, spacing: 5) {
-                            HStack {
-                                Text(L10n.t("电池最大容量健康度", "Maximum Capacity Health"))
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                                Text("\(bat.healthPercentage)%")
-                                    .font(.system(size: 11.5, weight: .bold).monospacedDigit())
-                                    .foregroundStyle(bat.healthPercentage < 80 ? TarsierPalette.warning : TarsierPalette.battery)
-                            }
-                            segmentedCompositionBar(segments: [
-                                (healthRatio, bat.healthPercentage < 80 ? TarsierPalette.warning : TarsierPalette.battery),
-                                (max(0, 1.0 - healthRatio), Color.primary.opacity(0.08))
-                            ])
-                            .frame(height: 9)
-                        }
-                        .padding(.top, 2)
-                    }
-                    .padding(14)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .tarsierGlassCard(cornerRadius: 12)
-
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(L10n.t("电池规格与健康", "Battery Specs & Health"))
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                        specRow(L10n.t("官方健康度", "Official Health"), L10n.t("\(bat.healthPercentage)%（\(bat.condition.localizedTitle)）", "\(bat.healthPercentage)% (\(bat.condition.localizedTitle))"))
-                        specRow(L10n.t("充电循环次数", "Cycle Count"), L10n.t("\(bat.cycleCount) 次", "\(bat.cycleCount)"))
-                        if bat.maxCapacityMAh > 0 {
-                            specRow(L10n.t("当前满充容量", "Full Charge Capacity"), "\(bat.maxCapacityMAh) mAh")
-                        }
-                        if bat.nominalCapacityMAh > 0 {
-                            specRow(L10n.t("标称充电容量", "Nominal Capacity"), "\(bat.nominalCapacityMAh) mAh")
-                        }
-                        if bat.designCapacityMAh > 0 {
-                            specRow(L10n.t("出厂设计容量", "Design Capacity"), "\(bat.designCapacityMAh) mAh")
-                        }
-                        specRow(L10n.t("电源适配器", "Power Adapter"), bat.adapterWatts.map { "\($0) W" } ?? (bat.isPluggedIn ? L10n.t("已连接", "Connected") : L10n.t("未连接", "Disconnected")))
-                    }
-                    .padding(14)
-                    .frame(width: 310, alignment: .leading)
-                    .tarsierGlassCard(cornerRadius: 12)
+                // 顶部三张核心展示卡动态自适应排布：宽屏 3 列等高并排，窄屏自动折行且尾行铺满，让下方应用耗电排行更早露出
+                AdaptiveCardGridLayout(minCardWidth: 320, spacing: 12) {
+                    batteryPowerCard(bat: bat)
+                    batteryLiveStatusCard(bat: bat, voltageV: voltageV, healthRatio: healthRatio)
+                    batterySpecsCard(bat: bat)
                 }
+            } else {
+                batteryPowerCard(bat: bat)
             }
 
             AppEnergyRankingCard(monitor: monitor, energyState: monitor.appEnergyState)
@@ -1536,6 +1447,141 @@ struct PerformanceView: View {
         .onAppear {
             monitor.refreshBatteryEnergyNow()
         }
+    }
+
+    private func batteryPowerCard(bat: BatteryMetrics) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text(L10n.t("电池功率", "Battery Power"))
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text(bat.isPresent ? bat.detailedPowerBadgeText : L10n.t("交流电", "AC Power"))
+                    .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(TarsierPalette.battery)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                    .help(bat.isPresent ? bat.powerTooltipText : "")
+            }
+
+            SmoothWaveChart(
+                primary: monitor.batteryPowerHistory,
+                primaryColor: TarsierPalette.battery,
+                maxValue: 0,
+                showGrid: true,
+                showVerticalGrid: true,
+                showBorder: true,
+                showScaleLabels: true,
+                showEndpointDot: true,
+                lineWidth: 1.75,
+                unitLabel: "W",
+                timeWindowLabel: timeWindowLabel,
+                enableHoverTooltip: true,
+                primaryLabel: L10n.t("电池功率", "Battery Power"),
+                sampleIntervalSeconds: max(2.0, sampleIntervalSeconds)
+            )
+            .frame(minHeight: bat.isPresent ? 132 : 120, idealHeight: bat.isPresent ? 142 : 128, maxHeight: .infinity)
+
+            if bat.isPresent && bat.isPassthrough {
+                HStack(spacing: 6) {
+                    Image(systemName: "bolt.shield")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(TarsierPalette.battery)
+                    Text(L10n.t(
+                        "电源直通中：适配器直接供电，电池不充不放（0W）",
+                        "AC Direct: Powered by adapter, battery idle (0W)"
+                    ))
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5.5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(TarsierPalette.battery.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .tarsierGlassCard(cornerRadius: 12)
+    }
+
+    private func batteryLiveStatusCard(bat: BatteryMetrics, voltageV: Double, healthRatio: Double) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(L10n.t("实时电源状态", "Live Power Status"))
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+
+            LazyVGrid(
+                columns: [GridItem(.adaptive(minimum: 125, maximum: 260), spacing: 8)],
+                spacing: 8
+            ) {
+                statTile(L10n.t("电池功率", "Battery Power"), bat.powerTileValueText, TarsierPalette.battery)
+                    .help(bat.powerTooltipText)
+                statTile(L10n.t("电池电压", "Voltage"), voltageV > 0 ? String(format: "%.2f V", voltageV) : "--", TarsierPalette.cpu)
+                statTile(L10n.t("电池电流", "Current"), formatBatteryCurrent(bat), TarsierPalette.memory)
+                statTile(L10n.t("电池温度", "Temperature"), bat.temperatureC.map { String(format: "%.1f°C", $0) } ?? "--", tempTint(bat.temperatureC))
+            }
+
+            Spacer(minLength: 0)
+
+            VStack(alignment: .leading, spacing: 5) {
+                HStack {
+                    Text(L10n.t("电池最大容量健康度", "Maximum Capacity Health"))
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Text("\(bat.healthPercentage)%")
+                        .font(.system(size: 11.5, weight: .bold).monospacedDigit())
+                        .foregroundStyle(bat.healthPercentage < 80 ? TarsierPalette.warning : TarsierPalette.battery)
+                }
+                segmentedCompositionBar(segments: [
+                    (healthRatio, bat.healthPercentage < 80 ? TarsierPalette.warning : TarsierPalette.battery),
+                    (max(0, 1.0 - healthRatio), Color.primary.opacity(0.08))
+                ])
+                .frame(height: 8.5)
+            }
+            .padding(.top, 2)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .tarsierGlassCard(cornerRadius: 12)
+    }
+
+    private func batterySpecsCard(bat: BatteryMetrics) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(L10n.t("电池规格与健康", "Battery Specs & Health"))
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+
+            LazyVGrid(
+                columns: [GridItem(.adaptive(minimum: 220), spacing: 18)],
+                spacing: 6
+            ) {
+                specRow(L10n.t("官方健康度", "Official Health"), L10n.t("\(bat.healthPercentage)%（\(bat.condition.localizedTitle)）", "\(bat.healthPercentage)% (\(bat.condition.localizedTitle))"))
+                specRow(L10n.t("充电循环次数", "Cycle Count"), L10n.t("\(bat.cycleCount) 次", "\(bat.cycleCount)"))
+                if bat.maxCapacityMAh > 0 {
+                    specRow(L10n.t("当前满充容量", "Full Charge Capacity"), "\(bat.maxCapacityMAh) mAh")
+                }
+                if bat.nominalCapacityMAh > 0 {
+                    specRow(L10n.t("标称充电容量", "Nominal Capacity"), "\(bat.nominalCapacityMAh) mAh")
+                }
+                if bat.designCapacityMAh > 0 {
+                    specRow(L10n.t("出厂设计容量", "Design Capacity"), "\(bat.designCapacityMAh) mAh")
+                }
+                specRow(L10n.t("电源适配器", "Power Adapter"), bat.adapterWatts.map { "\($0) W" } ?? (bat.isPluggedIn ? L10n.t("已连接", "Connected") : L10n.t("未连接", "Disconnected")))
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .tarsierGlassCard(cornerRadius: 12)
     }
 
     // MARK: - 7. Thermal & Sensors Detail
@@ -1593,376 +1639,424 @@ struct PerformanceView: View {
                     )
             }
 
-            // 风扇转速曲线、逐扇状态与温控调节（或无风扇提示卡）
-            if hasFans {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 8) {
-                        Text(L10n.t("风扇转速 (RPM)", "Fan Speed (RPM)"))
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.secondary)
-
-                        Text(
-                            thermal.hasManualFanMode
-                                ? L10n.t("手动调速", "Manual")
-                                : L10n.t("系统自动", "Auto")
-                        )
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(thermal.hasManualFanMode ? TarsierPalette.warning : TarsierPalette.battery)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1.5)
-                            .background(
-                                (thermal.hasManualFanMode ? TarsierPalette.warning : TarsierPalette.battery).opacity(0.13),
-                                in: Capsule()
-                            )
-
-                        Spacer()
-                        HStack(spacing: 14) {
-                            if fans.indices.contains(0) {
-                                legendItem(
-                                    color: TarsierPalette.thermal,
-                                    label: "\(fans[0].localizedName) \(formatRPM(fans[0].currentRPM))"
-                                )
-                            }
-                            if fans.indices.contains(1) {
-                                legendItem(
-                                    color: TarsierPalette.cpu,
-                                    label: "\(fans[1].localizedName) \(formatRPM(fans[1].currentRPM))",
-                                    dashed: true
-                                )
-                            }
-                        }
-                        .font(.system(size: 11).monospacedDigit())
+            // 首行左右自适应并排：左侧风扇温控（无风扇时为被动散热+核心温度），右侧机身热力分布/传感器列表，自动等高对齐
+            EqualHeightSplitRow(trailingWidth: 310, spacing: 12) {
+                if hasFans {
+                    thermalFanControlCard(thermal: thermal, fans: fans, allFansIdle: allFansIdle)
+                } else {
+                    VStack(spacing: 12) {
+                        thermalPassiveCoolingCard
+                        thermalCoreTempCard(thermal: thermal, hasGPUHistory: hasGPUHistory)
                     }
-
-                    if monitor.isHighTempManualFanWarning {
-                        HStack(spacing: 8) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.system(size: 12))
-                                .foregroundStyle(TarsierPalette.danger)
-                            Text(L10n.t(
-                                "核心温度已超过 88°C，当前处于手动低速模式，建议立即交还系统自动温控。",
-                                "Core temperature exceeded 88°C while in manual low-speed mode. Restoring automatic control is recommended."
-                            ))
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(TarsierPalette.danger)
-                            Spacer(minLength: 6)
-                            Button {
-                                monitor.applyFanPreset(.auto)
-                            } label: {
-                                Text(L10n.t("立即恢复自动", "Restore Auto"))
-                                    .font(.system(size: 10.5, weight: .semibold))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3.5)
-                                    .background(TarsierPalette.dangerSolid, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(monitor.isUpdatingFanControl)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .background(TarsierPalette.dangerPillFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .strokeBorder(TarsierPalette.dangerPillBorder, lineWidth: 0.75)
-                        )
-                    }
-
-                    let primaryFanHist = monitor.fanHistories.indices.contains(0) ? monitor.fanHistories[0] : monitor.fanSpeedHistory
-                    let secondaryFanHist: [Double]? = (fans.count >= 2 && monitor.fanHistories.indices.contains(1)) ? monitor.fanHistories[1] : nil
-                    let maxRatedRPM = fans.compactMap(\.maxRPM).max() ?? 0
-
-                    SmoothWaveChart(
-                        primary: primaryFanHist,
-                        secondary: secondaryFanHist,
-                        primaryColor: TarsierPalette.thermal,
-                        secondaryColor: TarsierPalette.cpu,
-                        maxValue: maxRatedRPM > 0 ? maxRatedRPM : 0,
-                        showGrid: true,
-                        showVerticalGrid: true,
-                        showBorder: true,
-                        showScaleLabels: true,
-                        secondaryDashed: true,
-                        showEndpointDot: true,
-                        lineWidth: 1.75,
-                        unitLabel: "RPM",
-                        timeWindowLabel: timeWindowLabel,
-                        enableHoverTooltip: true,
-                        primaryLabel: fans.first?.localizedName ?? L10n.t("风扇 1", "Fan 1"),
-                        secondaryLabel: fans.count >= 2 ? fans[1].localizedName : nil,
-                        sampleIntervalSeconds: sampleIntervalSeconds
-                    )
-                    .frame(height: 126)
-
-                    let fanColumns = fans.count == 1
-                        ? [GridItem(.flexible())]
-                        : [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)]
-                    LazyVGrid(columns: fanColumns, spacing: 10) {
-                        ForEach(fans) { fan in
-                            fanCard(fan)
-                        }
-                    }
-
-                    Divider().opacity(0.45)
-
-                    fanControlBar(fans: fans, hasManual: thermal.hasManualFanMode, allFansIdle: allFansIdle)
                 }
-                .padding(14)
-                .tarsierGlassCard(cornerRadius: 12)
-            } else {
-                HStack(spacing: 10) {
-                    Image(systemName: "wind")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(TarsierPalette.thermal)
-                        .frame(width: 28, height: 28)
-                        .background(TarsierPalette.thermal.opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(L10n.t("当前机型未配备物理风扇（被动散热）", "This Mac has no physical fans (Passive Cooling)"))
-                            .font(.system(size: 12.5, weight: .semibold))
-                        Text(L10n.t(
-                            "温度、整机功耗与热状态仍会实时监控展示。",
-                            "Temperatures, system power, and thermal state are still monitored in real time below."
-                        ))
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                }
-                .padding(12)
-                .tarsierGlassCard(cornerRadius: 12)
+
+                thermalChassisSensorsCard(thermal: thermal)
             }
 
-            // 核心温度趋势曲线（CPU + GPU）
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text(L10n.t("核心温度趋势 (°C)", "Core Temperature Trend (°C)"))
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    HStack(spacing: 14) {
-                        legendItem(
-                            color: TarsierPalette.disk,
-                            label: "CPU \(thermal.cpuTemperatureC.map { String(format: "%.1f°C", $0) } ?? "--")"
-                        )
-                        if hasGPUHistory {
-                            legendItem(
-                                color: TarsierPalette.gpu,
-                                label: "GPU \(thermal.gpuTemperatureC.map { String(format: "%.1f°C", $0) } ?? "--")",
-                                dashed: true
-                            )
-                        }
-                    }
-                    .font(.system(size: 11).monospacedDigit())
+            // 下方纯展示卡片采用动态响应式网格：宽屏自动多列并排、窄屏自动折行且尾行铺满，同行等高对齐
+            AdaptiveCardGridLayout(minCardWidth: 330, spacing: 12) {
+                if hasFans {
+                    thermalCoreTempCard(thermal: thermal, hasGPUHistory: hasGPUHistory)
                 }
 
-                SmoothWaveChart(
-                    primary: monitor.cpuTempHistory,
-                    secondary: hasGPUHistory ? monitor.gpuTempHistory : nil,
-                    primaryColor: TarsierPalette.disk,
-                    secondaryColor: TarsierPalette.gpu,
-                    maxValue: 100,
-                    showGrid: true,
-                    showVerticalGrid: true,
-                    showBorder: true,
-                    showScaleLabels: true,
-                    secondaryDashed: true,
-                    showEndpointDot: true,
-                    lineWidth: 1.75,
-                    unitLabel: "°C",
-                    timeWindowLabel: timeWindowLabel,
-                    enableHoverTooltip: true,
-                    primaryLabel: "CPU",
-                    secondaryLabel: hasGPUHistory ? "GPU" : nil,
-                    sampleIntervalSeconds: sampleIntervalSeconds
-                )
-                .frame(height: 150)
-            }
-            .padding(14)
-            .tarsierGlassCard(cornerRadius: 12)
-
-            // 下方左右分栏：左栏（整机功耗曲线 + 实时传感指标） / 右栏（全部温度传感器清单）
-            HStack(alignment: .top, spacing: 12) {
-                VStack(spacing: 12) {
-                    if hasSysPower {
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                Text(L10n.t("整机实时功耗 (W)", "Total System Power (W)"))
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundStyle(.secondary)
-                                Image(systemName: "info.circle")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(.tertiary)
-                                    .help(L10n.t(
-                                        "反映整机当前总功耗，即使在外接电源直通状态下也能实时显示。",
-                                        "Reflects total whole-machine power draw, even when powered directly by AC adapter."
-                                    ))
-                                Spacer()
-                                Text(
-                                    (thermal.systemPowerWatts ?? thermal.dcInPowerWatts)
-                                        .map { String(format: "%.1f W", $0) } ?? "--"
-                                )
-                                    .font(.system(size: 12, weight: .bold).monospacedDigit())
-                                    .foregroundStyle(TarsierPalette.battery)
-                            }
-                            SmoothWaveChart(
-                                primary: monitor.systemPowerHistory,
-                                primaryColor: TarsierPalette.battery,
-                                maxValue: 0,
-                                showGrid: true,
-                                showVerticalGrid: true,
-                                showBorder: true,
-                                showScaleLabels: true,
-                                showEndpointDot: true,
-                                lineWidth: 1.55,
-                                unitLabel: "W",
-                                timeWindowLabel: timeWindowLabel,
-                                enableHoverTooltip: true,
-                                primaryLabel: L10n.t("整机功耗", "System Power"),
-                                sampleIntervalSeconds: sampleIntervalSeconds
-                            )
-                            .frame(height: 122)
-                        }
-                        .padding(14)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .tarsierGlassCard(cornerRadius: 12)
-                    }
-
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text(L10n.t("实时热控与供电指标", "Live Thermal & Power Metrics"))
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
-                            statTile(
-                                L10n.t("系统热状态", "Thermal State"),
-                                thermal.thermalPressure.localizedTitle,
-                                thermalPressureTint(thermal.thermalPressure),
-                                help: thermal.thermalPressure.localizedDescription
-                            )
-                            statTile(
-                                L10n.t("最高传感温度", "Peak Sensor Temp"),
-                                thermal.highestTemperatureC.map { String(format: "%.1f°C", $0) } ?? "--",
-                                tempTint(thermal.highestTemperatureC),
-                                help: L10n.t("当前所有已探测温度传感器中的最高实时读数", "Highest real-time reading across all detected temperature sensors")
-                            )
-                            statTile(
-                                L10n.t("CPU 温度", "CPU Temp"),
-                                thermal.cpuTemperatureC.map { String(format: "%.1f°C", $0) } ?? "--",
-                                tempTint(thermal.cpuTemperatureC),
-                                help: L10n.t("处理器核心平均温度", "Average CPU core temperature")
-                            )
-                            statTile(
-                                L10n.t("GPU 温度", "GPU Temp"),
-                                thermal.gpuTemperatureC.map { String(format: "%.1f°C", $0) } ?? "--",
-                                tempTint(thermal.gpuTemperatureC),
-                                help: L10n.t("图形处理器核心平均温度", "Average GPU core temperature")
-                            )
-                            statTile(
-                                L10n.t("SSD / NAND 温度", "SSD / NAND Temp"),
-                                thermal.nandTemperatureC.map { String(format: "%.1f°C", $0) } ?? "--",
-                                tempTint(thermal.nandTemperatureC),
-                                help: L10n.t("内置固态硬盘闪存颗粒或控制器温度", "Internal SSD NAND flash / controller temperature")
-                            )
-                            statTile(
-                                L10n.t("电池温度", "Battery Temp"),
-                                thermal.batteryTemperatureC.map { String(format: "%.1f°C", $0) } ?? "--",
-                                tempTint(thermal.batteryTemperatureC),
-                                help: L10n.t("电池模组实时温度", "Battery pack temperature")
-                            )
-                            if let sysW = thermal.systemPowerWatts {
-                                statTile(
-                                    L10n.t("整机功耗", "System Power"),
-                                    String(format: "%.1f W", sysW),
-                                    TarsierPalette.battery,
-                                    help: L10n.t("整机实时总功耗", "Whole-machine real-time power draw")
-                                )
-                            }
-                            if let dcW = thermal.dcInPowerWatts {
-                                statTile(
-                                    L10n.t("直流输入功率", "DC-In Power"),
-                                    String(format: "%.1f W", dcW),
-                                    TarsierPalette.cpu,
-                                    help: L10n.t("电源适配器当前向主板提供的直流输入功率", "Live DC power delivered from power adapter to logic board")
-                                )
-                            }
-                            if let dcV = thermal.dcInVoltageV, let dcA = thermal.dcInCurrentA {
-                                statTile(
-                                    L10n.t("输入电压 / 电流", "DC-In V / A"),
-                                    String(format: "%.1f V · %.2f A", dcV, dcA),
-                                    .secondary,
-                                    help: L10n.t("电源适配器输入端实时电压与电流", "Live adapter DC-in voltage and current")
-                                )
-                            }
-                        }
-                    }
-                    .padding(14)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .tarsierGlassCard(cornerRadius: 12)
+                if hasSysPower {
+                    thermalSystemPowerCard(thermal: thermal)
                 }
-                .frame(maxWidth: .infinity)
 
-                // 右栏：机身热力图 / 温度传感器列表
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 8) {
-                        Text(
-                            thermalSensorMode == .chassis
-                                ? L10n.t("机身温度分布", "Chassis Thermals")
-                                : L10n.t("温度传感器", "Temperature Sensors")
-                        )
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        TarsierSegmentedControl(
-                            options: ThermalSensorDisplayMode.allCases,
-                            selection: $thermalSensorMode,
-                            title: \.localizedTitle,
-                            size: .compact
-                        )
-                    }
-
-                    if thermal.temperatureSensors.isEmpty {
-                        Text(L10n.t("正在探测本机硬件温度传感器…", "Probing hardware temperature sensors…"))
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(.secondary)
-                            .padding(.vertical, 8)
-                    } else if thermalSensorMode == .chassis {
-                        MacThermalChassisView(
-                            thermal: thermal,
-                            isLaptop: monitor.battery.isPresent
-                        )
-                    } else {
-                        VStack(spacing: 2) {
-                            ForEach(thermal.temperatureSensors) { sensor in
-                                VStack(alignment: .leading, spacing: 4) {
-                                    HStack(spacing: 6) {
-                                        Text(sensor.localizedName)
-                                            .font(.system(size: 11.5, weight: .medium))
-                                            .foregroundStyle(.primary)
-                                            .lineLimit(1)
-                                        Spacer(minLength: 4)
-                                        Text(verbatim: String(format: "%.1f°C", sensor.temperatureC))
-                                            .font(.system(size: 12, weight: .bold).monospacedDigit())
-                                            .foregroundStyle(tempTint(sensor.temperatureC))
-                                    }
-                                    segmentedCompositionBar(segments: [
-                                        (min(100, max(0, sensor.temperatureC)), tempTint(sensor.temperatureC)),
-                                        (max(0, 100 - min(100, max(0, sensor.temperatureC))), Color.primary.opacity(0.07))
-                                    ])
-                                    .frame(height: 4.5)
-                                }
-                                .padding(.vertical, 2.5)
-                                .help(L10n.t(
-                                    "\(sensor.localizedName)：\(String(format: "%.1f°C", sensor.temperatureC))（数据源：\(sensor.source)）",
-                                    "\(sensor.localizedName): \(String(format: "%.1f°C", sensor.temperatureC)) (Source: \(sensor.source))"
-                                ))
-                            }
-                        }
-                    }
-                }
-                .padding(14)
-                .frame(width: 310, alignment: .leading)
-                .tarsierGlassCard(cornerRadius: 12)
+                thermalLiveMetricsCard(thermal: thermal)
             }
         }
+    }
+
+    private func thermalFanControlCard(thermal: ThermalMetrics, fans: [FanSensorMetrics], allFansIdle: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text(L10n.t("风扇转速 (RPM)", "Fan Speed (RPM)"))
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+
+                Text(
+                    thermal.hasManualFanMode
+                        ? L10n.t("手动调速", "Manual")
+                        : L10n.t("系统自动", "Auto")
+                )
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(thermal.hasManualFanMode ? TarsierPalette.warning : TarsierPalette.battery)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1.5)
+                    .background(
+                        (thermal.hasManualFanMode ? TarsierPalette.warning : TarsierPalette.battery).opacity(0.13),
+                        in: Capsule()
+                    )
+
+                Spacer(minLength: 4)
+
+                HStack(spacing: 12) {
+                    if fans.indices.contains(0) {
+                        legendItem(
+                            color: TarsierPalette.thermal,
+                            label: "\(fans[0].localizedName) \(formatRPM(fans[0].currentRPM))"
+                        )
+                    }
+                    if fans.indices.contains(1) {
+                        legendItem(
+                            color: TarsierPalette.cpu,
+                            label: "\(fans[1].localizedName) \(formatRPM(fans[1].currentRPM))",
+                            dashed: true
+                        )
+                    }
+                }
+                .font(.system(size: 11).monospacedDigit())
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+            }
+
+            if monitor.isHighTempManualFanWarning {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(TarsierPalette.danger)
+                    Text(L10n.t(
+                        "核心温度已超过 88°C，当前处于手动低速模式，建议立即交还系统自动温控。",
+                        "Core temperature exceeded 88°C while in manual low-speed mode. Restoring automatic control is recommended."
+                    ))
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(TarsierPalette.danger)
+                    Spacer(minLength: 6)
+                    Button {
+                        monitor.applyFanPreset(.auto)
+                    } label: {
+                        Text(L10n.t("立即恢复自动", "Restore Auto"))
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3.5)
+                            .background(TarsierPalette.dangerSolid, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(monitor.isUpdatingFanControl)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(TarsierPalette.dangerPillFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(TarsierPalette.dangerPillBorder, lineWidth: 0.75)
+                )
+            }
+
+            let primaryFanHist = monitor.fanHistories.indices.contains(0) ? monitor.fanHistories[0] : monitor.fanSpeedHistory
+            let secondaryFanHist: [Double]? = (fans.count >= 2 && monitor.fanHistories.indices.contains(1)) ? monitor.fanHistories[1] : nil
+            let maxRatedRPM = fans.compactMap(\.maxRPM).max() ?? 0
+
+            SmoothWaveChart(
+                primary: primaryFanHist,
+                secondary: secondaryFanHist,
+                primaryColor: TarsierPalette.thermal,
+                secondaryColor: TarsierPalette.cpu,
+                maxValue: maxRatedRPM > 0 ? maxRatedRPM : 0,
+                showGrid: true,
+                showVerticalGrid: true,
+                showBorder: true,
+                showScaleLabels: true,
+                secondaryDashed: true,
+                showEndpointDot: true,
+                lineWidth: 1.75,
+                unitLabel: "RPM",
+                timeWindowLabel: timeWindowLabel,
+                enableHoverTooltip: true,
+                primaryLabel: fans.first?.localizedName ?? L10n.t("风扇 1", "Fan 1"),
+                secondaryLabel: fans.count >= 2 ? fans[1].localizedName : nil,
+                sampleIntervalSeconds: sampleIntervalSeconds
+            )
+            .frame(minHeight: 126, idealHeight: 136, maxHeight: .infinity)
+
+            let fanColumns = fans.count == 1
+                ? [GridItem(.flexible())]
+                : [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)]
+            LazyVGrid(columns: fanColumns, spacing: 10) {
+                ForEach(fans) { fan in
+                    fanCard(fan)
+                }
+            }
+
+            Divider().opacity(0.45)
+
+            fanControlBar(fans: fans, hasManual: thermal.hasManualFanMode, allFansIdle: allFansIdle)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .tarsierGlassCard(cornerRadius: 12)
+    }
+
+    private var thermalPassiveCoolingCard: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "wind")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(TarsierPalette.thermal)
+                .frame(width: 28, height: 28)
+                .background(TarsierPalette.thermal.opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(L10n.t("当前机型未配备物理风扇（被动散热）", "This Mac has no physical fans (Passive Cooling)"))
+                    .font(.system(size: 12.5, weight: .semibold))
+                Text(L10n.t(
+                    "温度、整机功耗与热状态仍会实时监控展示。",
+                    "Temperatures, system power, and thermal state are still monitored in real time."
+                ))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .tarsierGlassCard(cornerRadius: 12)
+    }
+
+    private func thermalCoreTempCard(thermal: ThermalMetrics, hasGPUHistory: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text(L10n.t("核心温度趋势", "Core Temperature"))
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                HStack(spacing: 10) {
+                    legendItem(
+                        color: TarsierPalette.disk,
+                        label: "CPU \(thermal.cpuTemperatureC.map { String(format: "%.1f°C", $0) } ?? "--")"
+                    )
+                    if hasGPUHistory {
+                        legendItem(
+                            color: TarsierPalette.gpu,
+                            label: "GPU \(thermal.gpuTemperatureC.map { String(format: "%.1f°C", $0) } ?? "--")",
+                            dashed: true
+                        )
+                    }
+                }
+                .font(.system(size: 11).monospacedDigit())
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+            }
+
+            SmoothWaveChart(
+                primary: monitor.cpuTempHistory,
+                secondary: hasGPUHistory ? monitor.gpuTempHistory : nil,
+                primaryColor: TarsierPalette.disk,
+                secondaryColor: TarsierPalette.gpu,
+                maxValue: 100,
+                showGrid: true,
+                showVerticalGrid: true,
+                showBorder: true,
+                showScaleLabels: true,
+                secondaryDashed: true,
+                showEndpointDot: true,
+                lineWidth: 1.75,
+                unitLabel: "°C",
+                timeWindowLabel: timeWindowLabel,
+                enableHoverTooltip: true,
+                primaryLabel: "CPU",
+                secondaryLabel: hasGPUHistory ? "GPU" : nil,
+                sampleIntervalSeconds: sampleIntervalSeconds
+            )
+            .frame(minHeight: 150, idealHeight: 156, maxHeight: .infinity)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .tarsierGlassCard(cornerRadius: 12)
+    }
+
+    private func thermalSystemPowerCard(thermal: ThermalMetrics) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text(L10n.t("整机实时功耗", "System Power"))
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Image(systemName: "info.circle")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.tertiary)
+                    .help(L10n.t(
+                        "反映整机当前总功耗，即使在外接电源直通状态下也能实时显示。",
+                        "Reflects total whole-machine power draw, even when powered directly by AC adapter."
+                    ))
+                Spacer(minLength: 4)
+                Text(
+                    (thermal.systemPowerWatts ?? thermal.dcInPowerWatts)
+                        .map { String(format: "%.1f W", $0) } ?? "--"
+                )
+                    .font(.system(size: 12, weight: .bold).monospacedDigit())
+                    .foregroundStyle(TarsierPalette.battery)
+                    .lineLimit(1)
+            }
+            SmoothWaveChart(
+                primary: monitor.systemPowerHistory,
+                primaryColor: TarsierPalette.battery,
+                maxValue: 0,
+                showGrid: true,
+                showVerticalGrid: true,
+                showBorder: true,
+                showScaleLabels: true,
+                showEndpointDot: true,
+                lineWidth: 1.55,
+                unitLabel: "W",
+                timeWindowLabel: timeWindowLabel,
+                enableHoverTooltip: true,
+                primaryLabel: L10n.t("整机功耗", "System Power"),
+                sampleIntervalSeconds: sampleIntervalSeconds
+            )
+            .frame(minHeight: 150, idealHeight: 156, maxHeight: .infinity)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .tarsierGlassCard(cornerRadius: 12)
+    }
+
+    private func thermalLiveMetricsCard(thermal: ThermalMetrics) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(L10n.t("实时热控与供电指标", "Live Thermal & Power Metrics"))
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+
+            LazyVGrid(
+                columns: [GridItem(.adaptive(minimum: 104, maximum: 220), spacing: 8)],
+                spacing: 8
+            ) {
+                statTile(
+                    L10n.t("系统热状态", "Thermal State"),
+                    thermal.thermalPressure.localizedTitle,
+                    thermalPressureTint(thermal.thermalPressure),
+                    help: thermal.thermalPressure.localizedDescription
+                )
+                statTile(
+                    L10n.t("最高传感温度", "Peak Sensor Temp"),
+                    thermal.highestTemperatureC.map { String(format: "%.1f°C", $0) } ?? "--",
+                    tempTint(thermal.highestTemperatureC),
+                    help: L10n.t("当前所有已探测温度传感器中的最高实时读数", "Highest real-time reading across all detected temperature sensors")
+                )
+                statTile(
+                    L10n.t("CPU 温度", "CPU Temp"),
+                    thermal.cpuTemperatureC.map { String(format: "%.1f°C", $0) } ?? "--",
+                    tempTint(thermal.cpuTemperatureC),
+                    help: L10n.t("处理器核心平均温度", "Average CPU core temperature")
+                )
+                statTile(
+                    L10n.t("GPU 温度", "GPU Temp"),
+                    thermal.gpuTemperatureC.map { String(format: "%.1f°C", $0) } ?? "--",
+                    tempTint(thermal.gpuTemperatureC),
+                    help: L10n.t("图形处理器核心平均温度", "Average GPU core temperature")
+                )
+                statTile(
+                    L10n.t("SSD / NAND 温度", "SSD / NAND Temp"),
+                    thermal.nandTemperatureC.map { String(format: "%.1f°C", $0) } ?? "--",
+                    tempTint(thermal.nandTemperatureC),
+                    help: L10n.t("内置固态硬盘闪存颗粒或控制器温度", "Internal SSD NAND flash / controller temperature")
+                )
+                statTile(
+                    L10n.t("电池温度", "Battery Temp"),
+                    thermal.batteryTemperatureC.map { String(format: "%.1f°C", $0) } ?? "--",
+                    tempTint(thermal.batteryTemperatureC),
+                    help: L10n.t("电池模组实时温度", "Battery pack temperature")
+                )
+                if let sysW = thermal.systemPowerWatts {
+                    statTile(
+                        L10n.t("整机功耗", "System Power"),
+                        String(format: "%.1f W", sysW),
+                        TarsierPalette.battery,
+                        help: L10n.t("整机实时总功耗", "Whole-machine real-time power draw")
+                    )
+                }
+                if let dcW = thermal.dcInPowerWatts {
+                    statTile(
+                        L10n.t("直流输入功率", "DC-In Power"),
+                        String(format: "%.1f W", dcW),
+                        TarsierPalette.cpu,
+                        help: L10n.t("电源适配器当前向主板提供的直流输入功率", "Live DC power delivered from power adapter to logic board")
+                    )
+                }
+                if let dcV = thermal.dcInVoltageV, let dcA = thermal.dcInCurrentA {
+                    statTile(
+                        L10n.t("输入电压 / 电流", "DC-In V / A"),
+                        String(format: "%.1f V · %.2f A", dcV, dcA),
+                        .secondary,
+                        help: L10n.t("电源适配器输入端实时电压与电流", "Live adapter DC-in voltage and current")
+                    )
+                }
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .tarsierGlassCard(cornerRadius: 12)
+    }
+
+    private func thermalChassisSensorsCard(thermal: ThermalMetrics) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text(
+                    thermalSensorMode == .chassis
+                        ? L10n.t("机身温度分布", "Chassis Thermals")
+                        : L10n.t("温度传感器", "Temperature Sensors")
+                )
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                TarsierSegmentedControl(
+                    options: ThermalSensorDisplayMode.allCases,
+                    selection: $thermalSensorMode,
+                    title: \.localizedTitle,
+                    size: .compact
+                )
+            }
+
+            if thermal.temperatureSensors.isEmpty {
+                Text(L10n.t("正在探测本机硬件温度传感器…", "Probing hardware temperature sensors…"))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 8)
+            } else if thermalSensorMode == .chassis {
+                MacThermalChassisView(
+                    thermal: thermal,
+                    isLaptop: monitor.battery.isPresent
+                )
+            } else {
+                VStack(spacing: 2) {
+                    ForEach(thermal.temperatureSensors) { sensor in
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Text(sensor.localizedName)
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Spacer(minLength: 4)
+                                Text(verbatim: String(format: "%.1f°C", sensor.temperatureC))
+                                    .font(.system(size: 12, weight: .bold).monospacedDigit())
+                                    .foregroundStyle(tempTint(sensor.temperatureC))
+                            }
+                            segmentedCompositionBar(segments: [
+                                (min(100, max(0, sensor.temperatureC)), tempTint(sensor.temperatureC)),
+                                (max(0, 100 - min(100, max(0, sensor.temperatureC))), Color.primary.opacity(0.07))
+                            ])
+                            .frame(height: 4.5)
+                        }
+                        .padding(.vertical, 2.5)
+                        .help(L10n.t(
+                            "\(sensor.localizedName)：\(String(format: "%.1f°C", sensor.temperatureC))（数据源：\(sensor.source)）",
+                            "\(sensor.localizedName): \(String(format: "%.1f°C", sensor.temperatureC)) (Source: \(sensor.source))"
+                        ))
+                    }
+                }
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .tarsierGlassCard(cornerRadius: 12)
     }
 
     private func fanControlBar(fans: [FanSensorMetrics], hasManual: Bool, allFansIdle: Bool) -> some View {
@@ -2141,14 +2235,14 @@ struct PerformanceView: View {
             ])
             .frame(height: 5.5)
 
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 if let target = fan.targetRPM {
                     Text(L10n.t("目标 \(formatRPM(target))", "Target \(formatRPM(target))"))
                 }
                 if let minR = fan.minRPM, let maxR = fan.maxRPM {
                     Text(L10n.t("区间 \(Int(round(minR)))–\(Int(round(maxR)))", "Range \(Int(round(minR)))–\(Int(round(maxR)))"))
                 }
-                Spacer()
+                Spacer(minLength: 4)
                 if fan.maxRPM != nil {
                     Text("\(fan.speedPercentage)%")
                         .fontWeight(.semibold)
@@ -2157,6 +2251,8 @@ struct PerformanceView: View {
             }
             .font(.system(size: 10).monospacedDigit())
             .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .minimumScaleFactor(0.85)
         }
         .padding(10)
         .background(TarsierPalette.subtleSurface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
@@ -2225,11 +2321,12 @@ struct PerformanceView: View {
                 .font(.system(size: 10.5))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
+                .minimumScaleFactor(0.85)
             Text(verbatim: value)
                 .font(.system(size: 14, weight: .bold).monospacedDigit())
                 .foregroundStyle(tint)
                 .lineLimit(1)
-                .minimumScaleFactor(0.8)
+                .minimumScaleFactor(0.75)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8.5)
@@ -3015,5 +3112,143 @@ private struct AsyncAppIconView: View {
                     asyncImage = img
                 }
             }
+    }
+}
+
+/// 两侧分栏等高布局：右侧定宽、左侧弹性铺满，自动对齐两者高度；空间过窄时自动切换为纵向堆叠
+private struct EqualHeightSplitRow: Layout {
+    var trailingWidth: CGFloat
+    var spacing: CGFloat = 12
+    var minLeadingWidth: CGFloat = 340
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard !subviews.isEmpty else { return .zero }
+        let totalWidth = proposal.width ?? (minLeadingWidth + trailingWidth + spacing)
+
+        guard subviews.count == 2 else {
+            var y: CGFloat = 0
+            for (idx, subview) in subviews.enumerated() {
+                if idx > 0 { y += spacing }
+                y += subview.sizeThatFits(ProposedViewSize(width: totalWidth, height: nil)).height
+            }
+            return CGSize(width: totalWidth, height: y)
+        }
+
+        let leadingWidth = totalWidth - trailingWidth - spacing
+        if leadingWidth < minLeadingWidth {
+            let h0 = subviews[0].sizeThatFits(ProposedViewSize(width: totalWidth, height: nil)).height
+            let h1 = subviews[1].sizeThatFits(ProposedViewSize(width: totalWidth, height: nil)).height
+            return CGSize(width: totalWidth, height: h0 + spacing + h1)
+        }
+
+        let h0 = subviews[0].sizeThatFits(ProposedViewSize(width: leadingWidth, height: nil)).height
+        let h1 = subviews[1].sizeThatFits(ProposedViewSize(width: trailingWidth, height: nil)).height
+        return CGSize(width: totalWidth, height: max(h0, h1))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard !subviews.isEmpty else { return }
+        let totalWidth = bounds.width
+
+        guard subviews.count == 2 else {
+            var y = bounds.minY
+            for (idx, subview) in subviews.enumerated() {
+                if idx > 0 { y += spacing }
+                let h = subview.sizeThatFits(ProposedViewSize(width: totalWidth, height: nil)).height
+                subview.place(at: CGPoint(x: bounds.minX, y: y), anchor: .topLeading, proposal: ProposedViewSize(width: totalWidth, height: h))
+                y += h
+            }
+            return
+        }
+
+        let leadingWidth = totalWidth - trailingWidth - spacing
+        if leadingWidth < minLeadingWidth {
+            let h0 = subviews[0].sizeThatFits(ProposedViewSize(width: totalWidth, height: nil)).height
+            let h1 = subviews[1].sizeThatFits(ProposedViewSize(width: totalWidth, height: nil)).height
+            subviews[0].place(at: CGPoint(x: bounds.minX, y: bounds.minY), anchor: .topLeading, proposal: ProposedViewSize(width: totalWidth, height: h0))
+            subviews[1].place(at: CGPoint(x: bounds.minX, y: bounds.minY + h0 + spacing), anchor: .topLeading, proposal: ProposedViewSize(width: totalWidth, height: h1))
+            return
+        }
+
+        let rowHeight = bounds.height
+        subviews[0].place(
+            at: CGPoint(x: bounds.minX, y: bounds.minY),
+            anchor: .topLeading,
+            proposal: ProposedViewSize(width: leadingWidth, height: rowHeight)
+        )
+        subviews[1].place(
+            at: CGPoint(x: bounds.minX + leadingWidth + spacing, y: bounds.minY),
+            anchor: .topLeading,
+            proposal: ProposedViewSize(width: trailingWidth, height: rowHeight)
+        )
+    }
+}
+
+/// 动态卡片网格布局：根据容器宽度自动计算列数（最多不超过卡片数），同行等高对齐，尾行不足自动平铺拉满不留白
+private struct AdaptiveCardGridLayout: Layout {
+    var minCardWidth: CGFloat = 330
+    var spacing: CGFloat = 12
+
+    private func computeRows(count: Int, totalWidth: CGFloat) -> [Range<Int>] {
+        guard count > 0 else { return [] }
+        let maxCols = max(1, Int(floor((totalWidth + spacing) / (minCardWidth + spacing))))
+        let cols = min(count, maxCols)
+        var rows: [Range<Int>] = []
+        var start = 0
+        while start < count {
+            let end = min(count, start + cols)
+            rows.append(start..<end)
+            start = end
+        }
+        return rows
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard !subviews.isEmpty else { return .zero }
+        let totalWidth = proposal.width ?? minCardWidth
+        let rows = computeRows(count: subviews.count, totalWidth: totalWidth)
+
+        var totalHeight: CGFloat = 0
+        for (rowIdx, range) in rows.enumerated() {
+            if rowIdx > 0 { totalHeight += spacing }
+            let rowCount = range.count
+            let cellWidth = (totalWidth - spacing * CGFloat(rowCount - 1)) / CGFloat(rowCount)
+            var rowHeight: CGFloat = 0
+            for i in range {
+                let h = subviews[i].sizeThatFits(ProposedViewSize(width: cellWidth, height: nil)).height
+                rowHeight = max(rowHeight, h)
+            }
+            totalHeight += rowHeight
+        }
+        return CGSize(width: totalWidth, height: totalHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard !subviews.isEmpty else { return }
+        let totalWidth = bounds.width
+        let rows = computeRows(count: subviews.count, totalWidth: totalWidth)
+
+        var y = bounds.minY
+        for (rowIdx, range) in rows.enumerated() {
+            if rowIdx > 0 { y += spacing }
+            let rowCount = range.count
+            let cellWidth = (totalWidth - spacing * CGFloat(rowCount - 1)) / CGFloat(rowCount)
+            var rowHeight: CGFloat = 0
+            for i in range {
+                let h = subviews[i].sizeThatFits(ProposedViewSize(width: cellWidth, height: nil)).height
+                rowHeight = max(rowHeight, h)
+            }
+
+            var x = bounds.minX
+            for i in range {
+                subviews[i].place(
+                    at: CGPoint(x: x, y: y),
+                    anchor: .topLeading,
+                    proposal: ProposedViewSize(width: cellWidth, height: rowHeight)
+                )
+                x += cellWidth + spacing
+            }
+            y += rowHeight
+        }
     }
 }
