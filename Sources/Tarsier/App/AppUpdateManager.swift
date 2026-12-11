@@ -144,7 +144,7 @@ final class AppUpdateManager: ObservableObject {
     private var activeCheckTask: Task<Void, Never>?
     private var activeUpdateTask: Task<Void, Never>?
     private var activeDownloader: ReleaseAssetDownloader?
-    private var isPresentingRestartAlert = false
+    private var restartWindowController: UpdateConfirmationWindowController?
 
     var currentVersion: String {
         (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?
@@ -265,6 +265,8 @@ final class AppUpdateManager: ObservableObject {
                 case .upToDate(let latest, let note):
                     self.lastCheckedAt = now
                     self.defaults.set(now.timeIntervalSince1970, forKey: self.lastCheckKey)
+                    self.restartWindowController?.close()
+                    self.restartWindowController = nil
                     if let existingStaged {
                         Self.cleanupDirectory(existingStaged.stagingDirectory)
                     }
@@ -278,6 +280,8 @@ final class AppUpdateManager: ObservableObject {
                        FileManager.default.fileExists(atPath: existingStaged.appBundleURL.path) {
                         self.status = .readyToInstall(existingStaged)
                     } else {
+                        self.restartWindowController?.close()
+                        self.restartWindowController = nil
                         if let existingStaged {
                             Self.cleanupDirectory(existingStaged.stagingDirectory)
                         }
@@ -320,6 +324,8 @@ final class AppUpdateManager: ObservableObject {
         }
 
         if let existingStaged = stagedUpdate {
+            restartWindowController?.close()
+            restartWindowController = nil
             Self.cleanupDirectory(existingStaged.stagingDirectory)
         }
 
@@ -438,55 +444,33 @@ final class AppUpdateManager: ObservableObject {
         }
     }
 
-    /// 弹出原生确认重启框
+    /// 弹出原生风格的确认重启窗口（支持 Markdown 渲染与滚动浏览）
     func presentRestartConfirmation() {
         guard case .readyToInstall(let staged) = status else { return }
-        guard !isPresentingRestartAlert else { return }
 
         guard FileManager.default.fileExists(atPath: staged.appBundleURL.path) else {
+            restartWindowController?.close()
+            restartWindowController = nil
             status = .installFailed(staged.release, error: .invalidAppBundle)
             return
         }
 
-        isPresentingRestartAlert = true
-        defer { isPresentingRestartAlert = false }
+        let controller = restartWindowController ?? UpdateConfirmationWindowController()
+        restartWindowController = controller
 
-        NSApp.activate(ignoringOtherApps: true)
-
-        let alert = NSAlert()
-        alert.alertStyle = .informational
-        if let appIcon = NSApp.applicationIconImage {
-            alert.icon = appIcon
-        }
-        alert.messageText = L10n.t(
-            "新版本 v\(staged.release.version) 已下载完成",
-            "Tarsier v\(staged.release.version) Is Ready"
+        controller.show(
+            staged: staged,
+            currentVersion: currentVersion,
+            onOpenReleasePage: { [weak self] in
+                self?.openReleasePage(for: staged.release)
+            },
+            onConfirmRestart: { [weak self] in
+                self?.installAndRelaunch(staged)
+            },
+            onDismiss: { [weak self] in
+                self?.restartWindowController = nil
+            }
         )
-
-        var details = L10n.t(
-            "当前版本 v\(currentVersion) → 新版本 v\(staged.release.version)。\n确认后将自动替换应用并重新启动 Tarsier。",
-            "Current v\(currentVersion) → New v\(staged.release.version).\nTarsier will replace the app and restart automatically."
-        )
-
-        if !staged.replacesCurrentBundle {
-            details += L10n.t(
-                "\n\n当前运行位置不可直接覆盖，将自动安装到 \(staged.targetInstallURL.path) 并启动新版本。",
-                "\n\nThe current location is read-only. The update will be installed to \(staged.targetInstallURL.path) and relaunched."
-            )
-        }
-
-        if let summary = Self.briefReleaseNotes(from: staged.release.notes) {
-            details += L10n.t("\n\n更新内容：\n\(summary)", "\n\nWhat's New:\n\(summary)")
-        }
-
-        alert.informativeText = details
-        alert.addButton(withTitle: L10n.t("立即重启并更新", "Restart & Update"))
-        alert.addButton(withTitle: L10n.t("稍后重启", "Later"))
-
-        let response = alert.runModal()
-        if response == .alertFirstButtonReturn {
-            installAndRelaunch(staged)
-        }
     }
 
     private func installAndRelaunch(_ staged: StagedAppUpdate) {
@@ -1163,24 +1147,6 @@ final class AppUpdateManager: ObservableObject {
 
     nonisolated private static func cleanupDirectory(_ url: URL) {
         try? FileManager.default.removeItem(at: url)
-    }
-
-    private static func briefReleaseNotes(from notes: String) -> String? {
-        let trimmed = notes.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        // 去掉 Release 自动附带的安装说明与校验和区块（位于 --- 分隔线之后）
-        let mainSection = trimmed.components(separatedBy: "\n---").first ?? trimmed
-        let lines = mainSection
-            .components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-        guard !lines.isEmpty else { return nil }
-        let preview = Array(lines.prefix(5))
-        var result = preview.joined(separator: "\n")
-        if lines.count > 5 {
-            result += "\n..."
-        }
-        return result
     }
 
     // MARK: - Semver Comparison

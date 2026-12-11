@@ -9,6 +9,7 @@ struct SettingsView: View {
 
     @State private var dbSizeBytes: UInt64 = 0
     @State private var isRepoLinkHovered: Bool = false
+    @State private var isReleaseNotesExpanded: Bool = false
 
     private var refreshOptions: [(label: String, value: Double)] {
         [
@@ -394,12 +395,38 @@ struct SettingsView: View {
                                     .buttonStyle(.plain)
                                 }
 
-                                if !release.notes.isEmpty {
-                                    Text(release.notes)
-                                        .font(.system(size: 11))
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(5)
-                                        .textSelection(.enabled)
+                                let cleanedNotes = ReleaseNotesFormatter.cleanedMarkdown(from: release.notes)
+                                if !cleanedNotes.isEmpty {
+                                    let totalBlocks = ReleaseNotesFormatter.parseBlocks(from: cleanedNotes).count
+                                    let previewLimit = 4
+
+                                    ReleaseNotesMarkdownView(
+                                        markdown: cleanedNotes,
+                                        compact: true,
+                                        maxBlocks: isReleaseNotesExpanded ? nil : previewLimit
+                                    )
+                                    .padding(.top, 2)
+
+                                    if totalBlocks > previewLimit {
+                                        Button {
+                                            withAnimation(.easeInOut(duration: 0.18)) {
+                                                isReleaseNotesExpanded.toggle()
+                                            }
+                                        } label: {
+                                            HStack(spacing: 4) {
+                                                Text(isReleaseNotesExpanded
+                                                    ? L10n.t("收起更新内容", "Show Less")
+                                                    : L10n.t("展开全部更新内容（共 \(totalBlocks) 项）", "Show All (\(totalBlocks) items)")
+                                                )
+                                                Image(systemName: isReleaseNotesExpanded ? "chevron.up" : "chevron.down")
+                                                    .font(.system(size: 9, weight: .semibold))
+                                            }
+                                            .font(.system(size: 10.5, weight: .medium))
+                                            .foregroundStyle(TarsierPalette.accent)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .padding(.top, 2)
+                                    }
                                 }
                             }
                             .padding(10)
