@@ -1,6 +1,8 @@
 import SwiftUI
 
 struct SmoothWaveChart: View {
+    @Environment(\.colorScheme) private var colorScheme
+
     var primary: [Double]
     var secondary: [Double]? = nil
     var primaryColor: Color = TarsierPalette.cpu
@@ -16,6 +18,15 @@ struct SmoothWaveChart: View {
     var unitLabel: String = "%"
     var timeWindowLabel: String? = nil
 
+    // 悬停交互配置（大面板图表按需开启，迷你缩略图默认关闭）
+    var enableHoverTooltip: Bool = false
+    var primaryLabel: String? = nil
+    var secondaryLabel: String? = nil
+    var sampleIntervalSeconds: Double = 1.0
+    var valueFormatter: ((Double) -> String)? = nil
+
+    @State private var hoverLocation: CGPoint? = nil
+
     private var effectiveMax: Double {
         let peak1 = primary.max() ?? 0
         let peak2 = secondary?.max() ?? 0
@@ -27,12 +38,22 @@ struct SmoothWaveChart: View {
         if raw < 1 { return ceil(raw * 10) / 10 }
         if raw < 10 { return ceil(raw) }
         if raw < 100 { return ceil(raw / 5) * 5 }
-        return ceil(raw / 25) * 25
+        if raw < 1000 { return ceil(raw / 25) * 25 }
+        return ceil(raw / 250) * 250
     }
 
     private func formatScale(_ val: Double) -> String {
         if unitLabel == "%" {
             return String(format: "%.0f%%", val)
+        }
+        if unitLabel == "°C" {
+            return String(format: "%.0f°C", val)
+        }
+        if unitLabel == "RPM" {
+            return String(format: "%.0f RPM", val)
+        }
+        if unitLabel == "MHz" {
+            return String(format: "%.0f MHz", val)
         }
         if val >= 100 {
             return String(format: "%.0f %@", val, unitLabel)
@@ -43,9 +64,67 @@ struct SmoothWaveChart: View {
         }
     }
 
+    private func formatTooltipValue(_ val: Double) -> String {
+        if let valueFormatter {
+            return valueFormatter(val)
+        }
+        switch unitLabel {
+        case "%":
+            return String(format: "%.1f%%", val)
+        case "°C":
+            return String(format: "%.1f°C", val)
+        case "RPM":
+            return String(format: "%.0f RPM", val)
+        case "MHz":
+            return String(format: "%.0f MHz", val)
+        case "IOPS":
+            return String(format: "%.0f IOPS", val)
+        case "W":
+            return String(format: "%.1f W", val)
+        case "GB":
+            return String(format: "%.2f GB", val)
+        case "MB/s":
+            return ByteFormat.speed(max(0, val) * 1_048_576.0)
+        default:
+            return formatScale(val)
+        }
+    }
+
+    private func formatTimeAgo(index: Int, count: Int) -> String {
+        let stepsAgo = max(0, (count - 1) - index)
+        if stepsAgo == 0 {
+            return L10n.t("当前", "Now")
+        }
+        let secs = Int(round(Double(stepsAgo) * max(0.5, sampleIntervalSeconds)))
+        if secs < 60 {
+            return L10n.t("\(secs) 秒前", "\(secs)s ago")
+        }
+        let mins = secs / 60
+        let rem = secs % 60
+        if rem == 0 {
+            return L10n.t("\(mins) 分钟前", "\(mins)m ago")
+        }
+        return L10n.t("\(mins) 分 \(rem) 秒前", "\(mins)m \(rem)s ago")
+    }
+
+    private func hoverIndex(for x: CGFloat, width: CGFloat, count: Int) -> Int {
+        guard count >= 2, width > 0 else { return 0 }
+        let ratio = min(1.0, max(0.0, x / width))
+        return min(count - 1, max(0, Int(round(ratio * Double(count - 1)))))
+    }
+
+    private func yPosition(for val: Double, maxVal: Double, height: CGFloat) -> CGFloat {
+        let padTop: CGFloat = 3
+        let padBottom: CGFloat = 2
+        let usableH = max(1, height - padTop - padBottom)
+        let clamped = min(maxVal, max(0, val))
+        let ratio = maxVal > 0 ? clamped / maxVal : 0
+        return height - padBottom - CGFloat(ratio) * usableH
+    }
+
     var body: some View {
         let topMax = effectiveMax
-        ZStack {
+        let baseChart = ZStack {
             Canvas { ctx, size in
                 let w = size.width
                 let h = size.height
@@ -98,6 +177,30 @@ struct SmoothWaveChart: View {
                         drawDot: false
                     )
                 }
+
+                // 悬停十字准线与数据高亮圆点
+                if enableHoverTooltip, let loc = hoverLocation, primary.count >= 2 {
+                    let idx = hoverIndex(for: loc.x, width: w, count: primary.count)
+                    let stepX = w / CGFloat(primary.count - 1)
+                    let snappedX = CGFloat(idx) * stepX
+
+                    var guide = Path()
+                    guide.move(to: CGPoint(x: snappedX, y: 0))
+                    guide.addLine(to: CGPoint(x: snappedX, y: h))
+                    ctx.stroke(
+                        guide,
+                        with: .color(Color.primary.opacity(colorScheme == .dark ? 0.34 : 0.24)),
+                        style: StrokeStyle(lineWidth: 1, dash: [3, 2])
+                    )
+
+                    let pY = yPosition(for: primary[idx], maxVal: topMax, height: h)
+                    drawHoverDot(ctx: ctx, center: CGPoint(x: snappedX, y: pY), color: primaryColor)
+
+                    if let secondary, idx < secondary.count {
+                        let sY = yPosition(for: secondary[idx], maxVal: topMax, height: h)
+                        drawHoverDot(ctx: ctx, center: CGPoint(x: snappedX, y: sY), color: secondaryColor)
+                    }
+                }
             }
 
             if showScaleLabels {
@@ -135,6 +238,126 @@ struct SmoothWaveChart: View {
                     .strokeBorder(primaryColor.opacity(0.24), lineWidth: 0.85)
             }
         }
+
+        if enableHoverTooltip {
+            baseChart
+                .overlay {
+                    if let loc = hoverLocation, primary.count >= 2 {
+                        hoverTooltipOverlay(location: loc, topMax: topMax)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .contentShape(Rectangle())
+                .onContinuousHover(coordinateSpace: .local) { phase in
+                    switch phase {
+                    case .active(let location):
+                        hoverLocation = location
+                    case .ended:
+                        hoverLocation = nil
+                    }
+                }
+        } else {
+            baseChart
+        }
+    }
+
+    private func hoverTooltipOverlay(location: CGPoint, topMax: Double) -> some View {
+        GeometryReader { geo in
+            let w = geo.size.width
+            let h = geo.size.height
+            let count = primary.count
+            let idx = hoverIndex(for: location.x, width: w, count: count)
+            let snappedX = CGFloat(idx) * (w / CGFloat(max(1, count - 1)))
+            let pVal = primary[idx]
+            let sVal: Double? = (secondary != nil && idx < (secondary?.count ?? 0)) ? secondary?[idx] : nil
+            let pY = yPosition(for: pVal, maxVal: topMax, height: h)
+            let isCompact = (w < 175 || h < 76)
+            let showOnLeft = snappedX > w * 0.52
+            let placeAtBottom = !isCompact && pY < h * 0.44
+            let gap: CGFloat = isCompact ? 5 : 9
+
+            let tooltipCard = VStack(alignment: .leading, spacing: isCompact ? 1.5 : 3) {
+                Text(formatTimeAgo(index: idx, count: count))
+                    .font(.system(size: isCompact ? 8.5 : 9.5, weight: .medium).monospacedDigit())
+                    .foregroundStyle(.secondary)
+
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(primaryColor)
+                        .frame(width: isCompact ? 5 : 6, height: isCompact ? 5 : 6)
+                    if let primaryLabel, !primaryLabel.isEmpty, !isCompact {
+                        Text(primaryLabel)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
+                    Text(formatTooltipValue(pVal))
+                        .font(.system(size: isCompact ? 10 : 11, weight: .bold).monospacedDigit())
+                        .foregroundStyle(.primary)
+                }
+
+                if let sVal {
+                    HStack(spacing: 4) {
+                        if secondaryDashed {
+                            HStack(spacing: 1) {
+                                Capsule().fill(secondaryColor).frame(width: 2.5, height: 2)
+                                Capsule().fill(secondaryColor).frame(width: 2.5, height: 2)
+                            }
+                        } else {
+                            Circle()
+                                .fill(secondaryColor)
+                                .frame(width: isCompact ? 5 : 6, height: isCompact ? 5 : 6)
+                        }
+                        if let secondaryLabel, !secondaryLabel.isEmpty, !isCompact {
+                            Text(secondaryLabel)
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                        }
+                        Text(formatTooltipValue(sVal))
+                            .font(.system(size: isCompact ? 10 : 11, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(.primary)
+                    }
+                }
+            }
+            .fixedSize()
+            .padding(.horizontal, isCompact ? 6 : 8)
+            .padding(.vertical, isCompact ? 3.5 : 5.5)
+            .background(
+                RoundedRectangle(cornerRadius: isCompact ? 6 : 7.5, style: .continuous)
+                    .fill(.regularMaterial)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: isCompact ? 6 : 7.5, style: .continuous)
+                    .strokeBorder(
+                        colorScheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.09),
+                        lineWidth: 0.75
+                    )
+            )
+            .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.32 : 0.10), radius: 6, x: 0, y: 2)
+
+            let verticalAlign: VerticalAlignment = isCompact ? .center : (placeAtBottom ? .bottom : .top)
+            let horizontalAlign: HorizontalAlignment = showOnLeft ? .trailing : .leading
+            let topPad: CGFloat = isCompact ? 0 : (placeAtBottom ? 0 : 7)
+            let bottomPad: CGFloat = isCompact ? 0 : (placeAtBottom ? 18 : 0)
+
+            ZStack(alignment: Alignment(horizontal: horizontalAlign, vertical: verticalAlign)) {
+                Color.clear
+                tooltipCard
+                    .padding(.top, topPad)
+                    .padding(.bottom, bottomPad)
+                    .padding(.leading, showOnLeft ? 4 : min(max(4, w - 16), snappedX + gap))
+                    .padding(.trailing, showOnLeft ? min(max(4, w - 16), max(4, w - snappedX + gap)) : 4)
+            }
+            .frame(width: w, height: h)
+        }
+    }
+
+    private func drawHoverDot(ctx: GraphicsContext, center: CGPoint, color: Color) {
+        let haloRect = CGRect(x: center.x - 5.5, y: center.y - 5.5, width: 11, height: 11)
+        ctx.fill(Path(ellipseIn: haloRect), with: .color(color.opacity(0.24)))
+        let ringRect = CGRect(x: center.x - 3.6, y: center.y - 3.6, width: 7.2, height: 7.2)
+        ctx.fill(Path(ellipseIn: ringRect), with: .color(TarsierPalette.cardBackground))
+        let dotRect = CGRect(x: center.x - 2.4, y: center.y - 2.4, width: 4.8, height: 4.8)
+        ctx.fill(Path(ellipseIn: dotRect), with: .color(color))
     }
 
     private func drawSeries(

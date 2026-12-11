@@ -1,7 +1,7 @@
 <div align="center">
   <img src="Resources/Brand/app-icon-a.svg" alt="Tarsier Logo" width="108" height="108" />
   <h1>Tarsier</h1>
-  <p><strong>轻量、零第三方依赖的原生 macOS 菜单栏系统监控与排查工具</strong></p>
+  <p><strong>轻量、零第三方依赖的原生 macOS 系统监控与排查工具</strong></p>
 
   <p>
     <a href="https://github.com/D-xuanmo/tarsier/releases"><img src="https://img.shields.io/github/v/release/D-xuanmo/tarsier?include_prereleases&label=Release" alt="Release" /></a>
@@ -22,63 +22,131 @@
 
 ## 界面预览
 
+### 深色模式
+
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/screenshots/processes.png" alt="进程管理与硬件概览" /><br />
+      <img src="docs/screenshots/processes.png" alt="进程管理与硬件概览（深色模式）" /><br />
       <sub><strong>主窗口 · 进程列表与检查器</strong></sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/screenshots/performance-cpu.png" alt="CPU 性能监控" /><br />
+      <img src="docs/screenshots/performance-cpu.png" alt="CPU 性能监控（深色模式）" /><br />
       <sub><strong>性能监控 · CPU 与各核心实时折线</strong></sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/screenshots/performance-memory.png" alt="内存性能监控" /><br />
+      <img src="docs/screenshots/performance-memory.png" alt="内存性能监控（深色模式）" /><br />
       <sub><strong>性能监控 · 内存构成与分页统计</strong></sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/screenshots/performance-disk.png" alt="磁盘与 SMART 监控" /><br />
+      <img src="docs/screenshots/performance-disk.png" alt="磁盘与 SMART 监控（深色模式）" /><br />
       <sub><strong>性能监控 · 磁盘 I/O 与 SMART 信息</strong></sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/screenshots/performance-gpu.png" alt="GPU 多引擎性能监控" /><br />
-      <sub><strong>性能监控 · GPU 多引擎与显存</strong></sub>
+      <img src="docs/screenshots/performance-network.png" alt="网络与活跃网卡监控（深色模式）" /><br />
+      <sub><strong>性能监控 · 网络吞吐与活跃网卡</strong></sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/screenshots/settings.png" alt="偏好设置与菜单栏实时预览" /><br />
+      <img src="docs/screenshots/performance-gpu.png" alt="GPU 多引擎与功耗主频监控（深色模式）" /><br />
+      <sub><strong>性能监控 · GPU 多引擎、功耗主频与分区温度</strong></sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/performance-sensors.png" alt="散热与传感器监控（深色模式）" /><br />
+      <sub><strong>性能监控 · 散热风扇控制、整机功耗与传感器</strong></sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/settings.png" alt="偏好设置与菜单栏实时预览（深色模式）" /><br />
       <sub><strong>偏好设置 · 菜单栏实时预览与多语言切换</strong></sub>
     </td>
   </tr>
 </table>
 
-<p align="center">
-  <img src="docs/screenshots/popover.png" alt="菜单栏悬浮面板" width="360" /><br />
-  <sub><strong>菜单栏悬浮面板</strong></sub>
-</p>
+### 浅色模式
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/processes-light.png" alt="进程管理与硬件概览（浅色模式）" /><br />
+      <sub><strong>主窗口 · 进程列表与检查器</strong></sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/performance-cpu-light.png" alt="CPU 性能监控（浅色模式）" /><br />
+      <sub><strong>性能监控 · CPU 与各核心实时折线</strong></sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/performance-memory-light.png" alt="内存性能监控（浅色模式）" /><br />
+      <sub><strong>性能监控 · 内存构成与分页统计</strong></sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/performance-disk-light.png" alt="磁盘与 SMART 监控（浅色模式）" /><br />
+      <sub><strong>性能监控 · 磁盘 I/O 与 SMART 信息</strong></sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/performance-network-light.png" alt="网络与活跃网卡监控（浅色模式）" /><br />
+      <sub><strong>性能监控 · 网络吞吐与活跃网卡</strong></sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/performance-gpu-light.png" alt="GPU 多引擎与功耗主频监控（浅色模式）" /><br />
+      <sub><strong>性能监控 · GPU 多引擎、功耗主频与分区温度</strong></sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/performance-sensors-light.png" alt="散热与传感器监控（浅色模式）" /><br />
+      <sub><strong>性能监控 · 散热风扇控制、整机功耗与传感器</strong></sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/settings-light.png" alt="偏好设置与菜单栏实时预览（浅色模式）" /><br />
+      <sub><strong>偏好设置 · 菜单栏实时预览与多语言切换</strong></sub>
+    </td>
+  </tr>
+</table>
+
+### 菜单栏悬浮面板
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/popover.png" alt="菜单栏悬浮面板（深色模式）" width="340" /><br />
+      <sub><strong>菜单栏悬浮面板 · 深色模式</strong></sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/popover-light.png" alt="菜单栏悬浮面板（浅色模式）" width="340" /><br />
+      <sub><strong>菜单栏悬浮面板 · 浅色模式</strong></sub>
+    </td>
+  </tr>
+</table>
 
 ## 核心特性
 
 ### 1. 菜单栏状态与悬浮面板
 - **可定制状态栏读数**：自由组合显示 CPU 迷你波形（近 18 秒趋势）、CPU 利用率、CPU 温度、已用内存、实时下载网速与电池电量，并可在设置页实时预览。
 - **异常状态提示**：当 CPU 占用 ≥ 85% 或温度 ≥ 82°C 时，菜单栏图标自动切换告警样式。
-- **快捷悬浮窗**：左键点击状态栏图标展开浮窗（支持一键置顶），右键打开快捷菜单；内置 2×3 硬件概览卡片，以及 **Top 进程**、**监听端口**、**文件查占用**三个高频快捷面板。搜索框输入 `:端口号`（如 `:3000`）可自动切换到端口列表。
+- **快捷悬浮窗**：左键点击状态栏图标展开浮窗（支持一键置顶），右键打开快捷菜单；内置 2×3 硬件概览卡片、实时温控与风扇状态条，以及 **Top 进程**、**监听端口**、**文件查占用**、**散热传感**四个高频快捷面板。搜索框输入 `:端口号`（如 `:3000`）可自动切换到端口列表。
 
 ### 2. 进程管理与调度控制
 - **三种视图模式**：支持「应用视图（按 App 聚合）」「进程树」「平铺列表」自由切换，支持按名称、PID、CPU、内存、磁盘读写、线程数与句柄数排序，并支持按 **Apple / Rosetta** 架构及高负载进程过滤。
 - **进程详情检查器**：查看可执行路径、启动命令行、当前进程关联的 TCP/UDP 端口以及架构、Nice 值等调度属性。
 - **快捷操作**：支持 Finder 定位、复制路径、一键切换 **后台能效模式（E-Core）**、优雅退出、强制结束以及结束整个进程树。
 
-### 3. 六大硬件性能监控
+### 3. 七大硬件性能监控
 - **CPU**：综合 / 分逻辑处理器视图、P 核与 E 核独立利用率曲线、核心温度、负载均值、L1/L2 缓存与系统运行时长。
 - **内存**：应用 / 联动 / 压缩 / 缓存内存结构分布、内存压力等级、Swap 占用与换入/换出统计。
 - **磁盘**：实时读写速率、IOPS、平均延迟、卷空间容量以及 NVMe / APFS SMART 健康与温度信息。
 - **网络**：多网卡实时上下行速率、包速率、累计流量以及 IPv4 / IPv6、MTU 与链路速率。
-- **GPU**：综合利用率、Renderer / Tiler 负载、显存使用量与核心温度。
+- **GPU**：综合利用率、Renderer / Tiler 负载、显存使用量、实时功耗与主频，以及多路 GPU 分区温度监测。
 - **电池**：电量、充放电实时功率（W）、电池健康度、循环次数、设计/最大容量、电压电流及电源适配器功率（台式 Mac 自动识别为交流电模式）。
+- **散热与传感器**：实时风扇转速（RPM）与预设/自定义调速（硬件安全范围内，需 Touch ID / 管理员授权）、CPU/GPU 核心温度曲线、整机总功耗（W）以及机身热力图与传感器列表。
 
 ### 4. 系统排查工具箱
 - **端口与连接**：扫描 TCP / UDP 监听端口及活跃网络连接，按端口号、地址、PID 或进程名快速检索，支持一键释放被占用的端口。

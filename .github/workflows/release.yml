@@ -28,6 +28,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          fetch-tags: true
 
       - name: Resolve release metadata
         id: meta
@@ -36,12 +37,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          git fetch --tags --force
           if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && -n "${INPUT_TAG}" ]]; then
             TAG="${INPUT_TAG}"
-            git fetch --tags --force
             git checkout "${TAG}"
           else
             TAG="${GITHUB_REF_NAME}"
+            git fetch origin "refs/tags/${TAG}:refs/tags/${TAG}" --force || true
           fi
 
           VERSION="${TAG#v}"
@@ -129,10 +131,21 @@ jobs:
           NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
 
           RELEASE_NOTES=""
-          if [[ "$(git cat-file -t "refs/tags/${TAG}" 2>/dev/null || true)" == "tag" ]]; then
+          TAG_OBJ_TYPE="$(git cat-file -t "refs/tags/${TAG}" 2>/dev/null || true)"
+          echo "==> Tag refs/tags/${TAG} object type: ${TAG_OBJ_TYPE}"
+          if [[ "${TAG_OBJ_TYPE}" == "tag" ]]; then
             RELEASE_NOTES="$(git tag -l --format='%(contents)' "${TAG}")"
           fi
-          if [[ -z "${RELEASE_NOTES}" ]]; then
+          if [[ -n "${RELEASE_NOTES}" ]]; then
+            echo "==> Loaded release notes from annotated tag ${TAG}"
+            PREV_TAG="$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)"
+            if [[ -n "${PREV_TAG}" ]]; then
+              RELEASE_NOTES="${RELEASE_NOTES}
+
+**Full Changelog**: https://github.com/${GITHUB_REPOSITORY}/compare/${PREV_TAG}...${TAG}"
+            fi
+          else
+            echo "==> Annotated tag notes empty, falling back to GitHub generate-notes API"
             RELEASE_NOTES="$(gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" -f tag_name="${TAG}" --jq '.body' 2>/dev/null || true)"
           fi
 

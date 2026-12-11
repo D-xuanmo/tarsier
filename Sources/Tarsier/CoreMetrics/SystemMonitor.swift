@@ -1,6 +1,7 @@
 import Foundation
 import Combine
 import AppKit
+import UniformTypeIdentifiers
 
 enum MainNavTab: String, CaseIterable, Identifiable {
     case processes = "进程"
@@ -49,6 +50,7 @@ enum PerformanceSubTab: String, CaseIterable, Identifiable {
     case network = "网络"
     case gpu = "GPU"
     case battery = "电池"
+    case thermal = "散热"
 
     var id: String { rawValue }
 
@@ -61,6 +63,7 @@ enum PerformanceSubTab: String, CaseIterable, Identifiable {
         case .network: return L10n.t("网络", "Network")
         case .gpu: return "GPU"
         case .battery: return L10n.t("电池", "Battery")
+        case .thermal: return L10n.t("散热传感", "Sensors")
         }
     }
 
@@ -72,6 +75,7 @@ enum PerformanceSubTab: String, CaseIterable, Identifiable {
         case .network: return "wifi"
         case .gpu: return "display"
         case .battery: return TarsierSymbols.batteryLevel
+        case .thermal: return "fanblades"
         }
     }
 }
@@ -115,11 +119,45 @@ final class SystemMonitor: ObservableObject {
         @Published var historySamples: [HistorySample] = []
     }
 
+    /// 电池页「应用耗电排行」独立低频子状态：
+    /// 后台已完成过滤与排序，避免被主 monitor 高频 0.5–1s 采样唤醒整张排行榜重绘。
+    @MainActor
+    final class AppEnergyState: ObservableObject {
+        var liveItems: [AppEnergyItem] = []
+        var cumulativeItems: [AppEnergyItem] = []
+        var hasHardware: Bool = false
+        var totalLiveWatts: Double = 0
+        var totalCumulativeWh: Double = 0
+        var sinceDate: Date? = nil
+
+        var isEmpty: Bool {
+            liveItems.isEmpty && cumulativeItems.isEmpty
+        }
+
+        func apply(
+            liveItems: [AppEnergyItem],
+            cumulativeItems: [AppEnergyItem],
+            hasHardware: Bool,
+            totalLiveWatts: Double,
+            totalCumulativeWh: Double,
+            sinceDate: Date?
+        ) {
+            objectWillChange.send()
+            self.liveItems = liveItems
+            self.cumulativeItems = cumulativeItems
+            self.hasHardware = hasHardware
+            self.totalLiveWatts = totalLiveWatts
+            self.totalCumulativeWh = totalCumulativeWh
+            self.sinceDate = sinceDate
+        }
+    }
+
     let navigation = NavigationState()
     let connectionsState = ConnectionsState()
     let fileLocksState = FileLocksState()
     let startupState = StartupState()
     let historyState = HistoryState()
+    let appEnergyState = AppEnergyState()
 
     // Live Metrics (高频采样字段：每次 tick 合并发送一次 objectWillChange，避免逐字段重复广播)
     var cpu = CPUMetrics()
@@ -128,6 +166,8 @@ final class SystemMonitor: ObservableObject {
     var network = NetworkMetrics()
     var gpu = GPUMetrics()
     var battery = BatteryMetrics()
+    var thermal = ThermalMetrics()
+    var isUpdatingFanControl: Bool = false
 
     // Ring buffers (60 points for smooth rolling charts)
     let ringCapacity = 60
@@ -147,17 +187,19 @@ final class SystemMonitor: ObservableObject {
     var gpuRendererHistory: [Double] = Array(repeating: 0, count: 60)
     var gpuTilerHistory: [Double] = Array(repeating: 0, count: 60)
     var gpuMemoryGBHistory: [Double] = Array(repeating: 0, count: 60)
+    var gpuPowerHistory: [Double] = Array(repeating: 0, count: 60)
+    var gpuFreqHistory: [Double] = Array(repeating: 0, count: 60)
     var batteryPowerHistory: [Double] = Array(repeating: 0, count: 60)
+    var fanSpeedHistory: [Double] = Array(repeating: 0, count: 60)
+    var fanHistories: [[Double]] = []
+    var cpuTempHistory: [Double] = Array(repeating: 0, count: 60)
+    var gpuTempHistory: [Double] = Array(repeating: 0, count: 60)
+    var systemPowerHistory: [Double] = Array(repeating: 0, count: 60)
 
     // Live Process Snapshot
     var processes: [ProcessItem] = []
     var appGroups: [AppProcessGroup] = []
     var runningAppCount: Int = 0
-    var appEnergyItems: [AppEnergyItem] = []
-    var hasHardwareAppEnergy: Bool = false
-    var totalObservedAppPowerWatts: Double = 0
-    var totalObservedAppEnergyWh: Double = 0
-    var appEnergySinceDate: Date? = nil
     var selectedProcessConnections: [PortConnection] = []
     var selectedPid: Int32? = nil {
         willSet {
@@ -216,6 +258,7 @@ final class SystemMonitor: ObservableObject {
 
     // Collectors (accessed exclusively on workerQueue)
     private let workerQueue = DispatchQueue(label: "com.tarsier.metrics.worker", qos: .utility)
+    private let iconLoaderQueue = DispatchQueue(label: "com.tarsier.icon.loader", qos: .userInitiated)
     private let cpuMemCollector = CPUAndMemoryCollector()
     private let processCollector = ProcessCollector()
     private let netDiskCollector = NetworkAndDiskCollector()
@@ -231,6 +274,7 @@ final class SystemMonitor: ObservableObject {
     nonisolated(unsafe) private var lastBatterySnap = BatteryMetrics()
     nonisolated(unsafe) private var lastTempSampleTime: TimeInterval = 0
     nonisolated(unsafe) private var lastBatterySampleTime: TimeInterval = 0
+    nonisolated(unsafe) private var lastEnergySampleTime: TimeInterval = 0
     nonisolated(unsafe) private var lastHistoryRecordTime: TimeInterval = 0
     nonisolated(unsafe) private var lastRuleProcessScanTime: TimeInterval = 0
     nonisolated(unsafe) private var lastConnectionsScanTime: TimeInterval = 0
@@ -250,7 +294,8 @@ final class SystemMonitor: ObservableObject {
         var isRosetta: Bool
     }
     private struct AppEnergySnapshot: Sendable {
-        let items: [AppEnergyItem]
+        let liveItems: [AppEnergyItem]
+        let cumulativeItems: [AppEnergyItem]
         let hasHardware: Bool
         let totalLiveWatts: Double
         let totalCumulativeWh: Double
@@ -267,6 +312,16 @@ final class SystemMonitor: ObservableObject {
     private var isSampling: Bool = false
     private var appliedRuleKeys: Set<String> = []
     private var iconCache: [String: NSImage] = [:]
+    private var iconCacheOrder: [String] = []
+    private var pendingIconCallbacks: [String: [@MainActor (NSImage) -> Void]] = [:]
+    private lazy var genericExecutableIcon: NSImage = {
+        let src = NSWorkspace.shared.icon(for: .unixExecutable)
+        return Self.rasterizedIcon(from: src, pointSize: 32, scale: 2)
+    }()
+    private lazy var selfAppIcon: NSImage = {
+        let src = NSApp.applicationIconImage ?? NSWorkspace.shared.icon(forFile: Bundle.main.bundlePath)
+        return Self.rasterizedIcon(from: src, pointSize: 32, scale: 2)
+    }()
 
     var onMenuBarUpdate: (() -> Void)?
     var onMenuBarLayoutChange: (() -> Void)?
@@ -369,30 +424,33 @@ final class SystemMonitor: ObservableObject {
         let perfTab = activePerfTab
         let viewingProcesses = popVisible || (mainVisible && nav == .processes)
         let viewingBatteryPerf = mainVisible && nav == .performance && perfTab == .battery
+        let viewingThermalPerf = mainVisible && nav == .performance && perfTab == .thermal
         let viewingPerfOrProcs = popVisible || (mainVisible && (nav == .processes || nav == .performance))
         let viewingPorts = (mainVisible && nav == .connections) || (popVisible && isPopoverShowingPorts)
-        let wantTemp = anyVisible || settings.showMenuBarTemp || forceAll
+        let wantTemp = anyVisible || settings.showMenuBarTemp || settings.showMenuBarFan || forceAll
         let wantNet = anyVisible || settings.showMenuBarNetwork || forceAll
         let wantBattery = popVisible || (mainVisible && nav == .performance) || settings.showMenuBarBattery || forceAll
         let currentSelectedPid = (mainVisible && nav == .processes) ? selectedPid : nil
         let existingProcs = processes
-        let existingEnergyEmpty = appEnergyItems.isEmpty
+        let existingEnergyEmpty = appEnergyState.isEmpty
 
         workerQueue.async { [weak self] in
             guard let self else { return }
             let now = Date().timeIntervalSinceReferenceDate
 
             let shouldRecordHistory = (self.lastHistoryRecordTime == 0) || ((now - self.lastHistoryRecordTime) >= 10.0)
-            let shouldScanTemp = wantTemp && (forceAll || self.lastTempSampleTime == 0 || (now - self.lastTempSampleTime) >= 2.0)
+            let tempInterval: TimeInterval = viewingThermalPerf ? 0.9 : 2.0
+            let shouldScanTemp = wantTemp && (forceAll || self.lastTempSampleTime == 0 || (now - self.lastTempSampleTime) >= tempInterval)
             let batteryInterval: TimeInterval = viewingBatteryPerf ? 2.0 : 5.0
             let shouldScanBattery = (wantBattery || shouldRecordHistory) && (forceAll || self.lastBatterySampleTime == 0 || (now - self.lastBatterySampleTime) >= batteryInterval)
+            let shouldScanEnergy = viewingBatteryPerf && (forceAll || existingEnergyEmpty || self.lastEnergySampleTime == 0 || (now - self.lastEnergySampleTime) >= 2.0)
             let shouldScanDisk = viewingPerfOrProcs || shouldRecordHistory || forceAll
             let shouldScanGPU = viewingPerfOrProcs || shouldRecordHistory || forceAll
             let shouldScanNet = wantNet || shouldRecordHistory
 
             let shouldScanConnections = includeConnections || (viewingPorts && (self.lastConnectionsScanTime == 0 || (now - self.lastConnectionsScanTime) >= 3.0))
             let shouldScanRules = !rules.isEmpty && (self.lastRuleProcessScanTime == 0 || (now - self.lastRuleProcessScanTime) >= 3.0)
-            let shouldScanProcesses = viewingProcesses || viewingBatteryPerf || shouldScanConnections || shouldRecordHistory || shouldScanRules || forceAll
+            let shouldScanProcesses = viewingProcesses || shouldScanEnergy || shouldScanConnections || shouldRecordHistory || shouldScanRules || forceAll
 
             // 1. 始终采集的轻量核心指标（CPU + 内存，< 0.1ms）
             var cpuSnap = self.cpuMemCollector.collectCPU()
@@ -424,6 +482,7 @@ final class SystemMonitor: ObservableObject {
             if shouldScanGPU {
                 var g = self.sensorCollector.collectGPU()
                 g.temperatureC = self.lastThermalSnap.gpuTemperatureC
+                g.zoneTemperatures = self.lastThermalSnap.gpuZoneTemperatures
                 self.lastGPUSnap = g
                 gpuSnap = g
             }
@@ -440,6 +499,25 @@ final class SystemMonitor: ObservableObject {
                 batSnap = b
             }
 
+            // 合并 IOKit 电池 / NVMe 温度到统一传感器视图，避免 SMC 未暴露时缺失
+            var thermalSnap = self.lastThermalSnap
+            if thermalSnap.batteryTemperatureC == nil, let batTemp = (batSnap ?? self.lastBatterySnap).temperatureC {
+                thermalSnap.batteryTemperatureC = batTemp
+                if !thermalSnap.temperatureSensors.contains(where: { $0.id == "battery" }) {
+                    thermalSnap.temperatureSensors.append(TemperatureSensorItem(
+                        id: "battery", category: .battery, nameZh: "电池模组", nameEn: "Battery Pack", temperatureC: batTemp, source: "AppleSmartBattery"
+                    ))
+                }
+            }
+            if thermalSnap.nandTemperatureC == nil, let ssdTemp = (diskSnap ?? self.lastDiskSnap).smartTemperatureC {
+                thermalSnap.nandTemperatureC = ssdTemp
+                if !thermalSnap.temperatureSensors.contains(where: { $0.id == "nand" }) {
+                    thermalSnap.temperatureSensors.append(TemperatureSensorItem(
+                        id: "nand", category: .nand, nameZh: "SSD / NAND", nameEn: "SSD / NAND", temperatureC: ssdTemp, source: "NVMe SMART"
+                    ))
+                }
+            }
+
             // 7. 按需采集进程列表（仅窗口在进程/电池页/浮窗、或每 10 秒写历史、或每 3 秒规则检查、或扫端口时）
             var procList: [ProcessItem]? = nil
             var groups: [AppProcessGroup]? = nil
@@ -452,8 +530,11 @@ final class SystemMonitor: ObservableObject {
                 if viewingProcesses || forceAll {
                     groups = Self.buildAppGroups(from: collected)
                 }
-                let shouldBuildEnergyList = viewingBatteryPerf || forceAll || existingEnergyEmpty
+                let shouldBuildEnergyList = shouldScanEnergy || forceAll || existingEnergyEmpty
                 energySnap = self.updateAndBuildAppEnergy(from: collected, buildList: shouldBuildEnergyList)
+                if shouldBuildEnergyList {
+                    self.lastEnergySampleTime = now
+                }
 
                 // 自动化规则检查
                 if !rules.isEmpty {
@@ -574,17 +655,54 @@ final class SystemMonitor: ObservableObject {
                     self.pushRing(&self.gpuRendererHistory, gpuSnap.rendererPercent)
                     self.pushRing(&self.gpuTilerHistory, gpuSnap.tilerPercent)
                     self.pushRing(&self.gpuMemoryGBHistory, Double(gpuSnap.inUseMemoryBytes) / 1_073_741_824.0)
+                    self.pushRing(&self.gpuPowerHistory, gpuSnap.powerWatts ?? 0)
+                    self.pushRing(&self.gpuFreqHistory, gpuSnap.frequencyMHz ?? 0)
                 }
                 if let batSnap {
                     self.battery = batSnap
                     self.pushRing(&self.batteryPowerHistory, abs(batSnap.powerWatts))
                 }
-                if let energySnap, (viewingBatteryPerf || forceAll || existingEnergyEmpty) {
-                    self.appEnergyItems = energySnap.items
-                    self.hasHardwareAppEnergy = energySnap.hasHardware
-                    self.totalObservedAppPowerWatts = energySnap.totalLiveWatts
-                    self.totalObservedAppEnergyWh = energySnap.totalCumulativeWh
-                    self.appEnergySinceDate = energySnap.sinceDate
+                self.thermal = thermalSnap
+                self.pushRing(&self.fanSpeedHistory, thermalSnap.maxFanRPM)
+                if !thermalSnap.fans.isEmpty {
+                    if self.fanHistories.count != thermalSnap.fans.count {
+                        self.fanHistories = Array(
+                            repeating: Array(repeating: 0, count: self.ringCapacity),
+                            count: thermalSnap.fans.count
+                        )
+                    }
+                    for idx in 0..<thermalSnap.fans.count {
+                        self.pushRing(&self.fanHistories[idx], thermalSnap.fans[idx].currentRPM)
+                    }
+                } else if !self.fanHistories.isEmpty {
+                    self.fanHistories = []
+                }
+                if let cpuTemp = thermalSnap.cpuTemperatureC {
+                    self.pushRing(&self.cpuTempHistory, cpuTemp)
+                } else {
+                    self.pushRing(&self.cpuTempHistory, 0)
+                }
+                if let gpuTemp = thermalSnap.gpuTemperatureC {
+                    self.pushRing(&self.gpuTempHistory, gpuTemp)
+                } else {
+                    self.pushRing(&self.gpuTempHistory, 0)
+                }
+                if let sysPower = thermalSnap.systemPowerWatts {
+                    self.pushRing(&self.systemPowerHistory, sysPower)
+                } else if let dcPower = thermalSnap.dcInPowerWatts {
+                    self.pushRing(&self.systemPowerHistory, dcPower)
+                } else {
+                    self.pushRing(&self.systemPowerHistory, 0)
+                }
+                if let energySnap, (shouldScanEnergy || forceAll || existingEnergyEmpty) {
+                    self.appEnergyState.apply(
+                        liveItems: energySnap.liveItems,
+                        cumulativeItems: energySnap.cumulativeItems,
+                        hasHardware: energySnap.hasHardware,
+                        totalLiveWatts: energySnap.totalLiveWatts,
+                        totalCumulativeWh: energySnap.totalCumulativeWh,
+                        sinceDate: energySnap.sinceDate
+                    )
                 }
                 if let procList {
                     // 仅当界面可见进程视图或尚无数据时发布到 Observable，避免后台纯写历史时唤醒无关视图
@@ -785,32 +903,138 @@ final class SystemMonitor: ObservableObject {
         }
     }
 
-    func icon(for bundlePath: String?, executablePath: String) -> NSImage {
-        let key = bundlePath ?? executablePath
-        if let cached = iconCache[key] { return cached }
-        if iconCache.count >= 300 {
-            iconCache.removeAll(keepingCapacity: true)
+    private func resolveAppIconPath(bundlePath: String?, executablePath: String) -> String? {
+        if let bundlePath, !bundlePath.isEmpty {
+            return bundlePath
         }
+        if let range = executablePath.range(of: ".app/") {
+            return String(executablePath[..<range.upperBound].dropLast())
+        }
+        if executablePath.hasSuffix(".app") || executablePath.hasSuffix(".appex") {
+            return executablePath
+        }
+        return nil
+    }
 
-        let source: NSImage
+    private func isSelfProcessPath(bundlePath: String?, executablePath: String) -> Bool {
         let selfBundlePath = Bundle.main.bundlePath
         let selfExecPath = Bundle.main.executablePath
-        let isSelfProcess = (bundlePath == selfBundlePath)
+        return (bundlePath == selfBundlePath)
             || (selfExecPath != nil && executablePath == selfExecPath)
             || executablePath.hasPrefix(selfBundlePath + "/")
+    }
 
-        if isSelfProcess, let selfIcon = NSApp.applicationIconImage {
-            // 自身进程直接复用启动时从本地 AppIcon.icns 加载的图标，避免原地覆盖构建后命中脏 IconServices 缓存
-            source = selfIcon
-        } else {
-            let pathToUse = bundlePath ?? executablePath
-            source = NSWorkspace.shared.icon(forFile: pathToUse)
+    private func storeCachedIcon(_ image: NSImage, forKey key: String) {
+        if iconCache[key] == nil {
+            if iconCache.count >= 512 {
+                // 淘汰最早一半条目，避免整池清空引发缓存雪崩
+                let evictCount = iconCacheOrder.count / 2
+                if evictCount > 0 {
+                    for oldKey in iconCacheOrder.prefix(evictCount) {
+                        iconCache.removeValue(forKey: oldKey)
+                    }
+                    iconCacheOrder.removeFirst(evictCount)
+                }
+            }
+            iconCacheOrder.append(key)
         }
+        iconCache[key] = image
+    }
 
+    /// 优先零开销返回已缓存图标或通用可执行图标；仅对未缓存的 .app 包返回 nil（供异步加载）
+    func cachedIcon(for bundlePath: String?, executablePath: String) -> NSImage? {
+        if isSelfProcessPath(bundlePath: bundlePath, executablePath: executablePath) {
+            return selfAppIcon
+        }
+        guard let resolvedPath = resolveAppIconPath(bundlePath: bundlePath, executablePath: executablePath) else {
+            return genericExecutableIcon
+        }
+        return iconCache[resolvedPath]
+    }
+
+    /// 占位通用可执行图标（零 I/O）
+    var placeholderExecutableIcon: NSImage {
+        genericExecutableIcon
+    }
+
+    /// 异步加载并光栅化 .app 图标，彻底避免展开长列表或快速滚动时阻塞主线程
+    func loadIconAsync(
+        for bundlePath: String?,
+        executablePath: String,
+        completion: @escaping @MainActor (NSImage) -> Void
+    ) {
+        if let immediate = cachedIcon(for: bundlePath, executablePath: executablePath) {
+            completion(immediate)
+            return
+        }
+        guard let resolvedPath = resolveAppIconPath(bundlePath: bundlePath, executablePath: executablePath) else {
+            completion(genericExecutableIcon)
+            return
+        }
+        if pendingIconCallbacks[resolvedPath] != nil {
+            pendingIconCallbacks[resolvedPath]?.append(completion)
+            return
+        }
+        pendingIconCallbacks[resolvedPath] = [completion]
+
+        iconLoaderQueue.async { [weak self] in
+            let source = NSWorkspace.shared.icon(forFile: resolvedPath)
+            let offThreadRendered = Self.rasterizedIconFromCGImage(from: source, pointSize: 32, scale: 2)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let finalImage = offThreadRendered ?? Self.rasterizedIcon(from: source, pointSize: 32, scale: 2)
+                self.storeCachedIcon(finalImage, forKey: resolvedPath)
+                let callbacks = self.pendingIconCallbacks.removeValue(forKey: resolvedPath) ?? []
+                for cb in callbacks {
+                    cb(finalImage)
+                }
+            }
+        }
+    }
+
+    func icon(for bundlePath: String?, executablePath: String) -> NSImage {
+        if isSelfProcessPath(bundlePath: bundlePath, executablePath: executablePath) {
+            return selfAppIcon
+        }
+        guard let resolvedPath = resolveAppIconPath(bundlePath: bundlePath, executablePath: executablePath) else {
+            return genericExecutableIcon
+        }
+        if let cached = iconCache[resolvedPath] { return cached }
+
+        let source = NSWorkspace.shared.icon(forFile: resolvedPath)
         // 光栅化为独立的 64x64 sRGB 位图，避免将 NSISIconImageRep 动态显存代理直接交给 SwiftUI 导致花屏
         let rendered = Self.rasterizedIcon(from: source, pointSize: 32, scale: 2)
-        iconCache[key] = rendered
+        storeCachedIcon(rendered, forKey: resolvedPath)
         return rendered
+    }
+
+    nonisolated private static func rasterizedIconFromCGImage(from source: NSImage, pointSize: CGFloat, scale: CGFloat) -> NSImage? {
+        let pixelSize = Int(pointSize * scale)
+        var proposed = NSRect(x: 0, y: 0, width: pointSize, height: pointSize)
+        guard let srcCG = source.cgImage(forProposedRect: &proposed, context: nil, hints: [
+            .ctm: AffineTransform(scale: scale)
+        ]) else {
+            return nil
+        }
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        guard let cgContext = CGContext(
+            data: nil,
+            width: pixelSize,
+            height: pixelSize,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            return nil
+        }
+        cgContext.interpolationQuality = .high
+        cgContext.draw(srcCG, in: CGRect(x: 0, y: 0, width: pixelSize, height: pixelSize))
+        guard let cgImage = cgContext.makeImage() else {
+            return nil
+        }
+        return NSImage(cgImage: cgImage, size: NSSize(width: pointSize, height: pointSize))
     }
 
     private static func rasterizedIcon(from source: NSImage, pointSize: CGFloat, scale: CGFloat) -> NSImage {
@@ -861,7 +1085,111 @@ final class SystemMonitor: ObservableObject {
     }
 
     func refreshBatteryEnergyNow() {
+        workerQueue.async { [weak self] in
+            self?.lastEnergySampleTime = 0
+        }
         sampleNow(includeConnections: false, forceAll: false)
+    }
+
+    func refreshThermalNow() {
+        workerQueue.async { [weak self] in
+            self?.lastTempSampleTime = 0
+        }
+        sampleNow(includeConnections: false, forceAll: true)
+    }
+
+    var isHighTempManualFanWarning: Bool {
+        guard thermal.hasManualFanMode else { return false }
+        let maxCore = max(thermal.cpuTemperatureC ?? 0, thermal.gpuTemperatureC ?? 0)
+        guard maxCore >= 88.0 else { return false }
+        // 若全部手动风扇均已处于高转速 (>=80%)，则已全速散热，无需反复告警
+        let anyLowSpeed = thermal.fans.contains { $0.isManualMode && $0.speedRatio < 0.80 }
+        return anyLowSpeed
+    }
+
+    func applyFanPreset(_ preset: FanControlPreset) {
+        guard !isUpdatingFanControl else { return }
+        objectWillChange.send()
+        isUpdatingFanControl = true
+        Task { @MainActor in
+            let res: FanControlResult
+            if let pct = preset.speedPercent {
+                res = await FanControlService.setAllPercent(pct)
+            } else {
+                res = await FanControlService.restoreAllAuto()
+            }
+            self.objectWillChange.send()
+            self.isUpdatingFanControl = false
+            self.handleFanControlResult(
+                res,
+                successMessage: preset == .auto
+                    ? L10n.t("已恢复 macOS 系统自动温控", "Restored macOS automatic fan control")
+                    : L10n.t("已切换风扇至「\(preset.localizedTitle)」档位", "Fan speed set to \(preset.localizedTitle)")
+            )
+        }
+    }
+
+    func applyAllFanPercent(_ percent: Double) {
+        guard !isUpdatingFanControl else { return }
+        let clamped = min(100, max(0, Int(round(percent))))
+        objectWillChange.send()
+        isUpdatingFanControl = true
+        Task { @MainActor in
+            let res = await FanControlService.setAllPercent(Double(clamped))
+            self.objectWillChange.send()
+            self.isUpdatingFanControl = false
+            self.handleFanControlResult(
+                res,
+                successMessage: L10n.t("已将全部风扇设为 \(clamped)% 转速", "All fans set to \(clamped)% speed")
+            )
+        }
+    }
+
+    func applyFanRPM(index: Int, rpm: Double) {
+        guard !isUpdatingFanControl else { return }
+        let rounded = Int(round(rpm))
+        objectWillChange.send()
+        isUpdatingFanControl = true
+        Task { @MainActor in
+            let res = await FanControlService.setFanRPM(index: index, rpm: rpm)
+            self.objectWillChange.send()
+            self.isUpdatingFanControl = false
+            self.handleFanControlResult(
+                res,
+                successMessage: L10n.t("风扇 \(index + 1) 目标转速已设为 \(rounded) RPM", "Fan \(index + 1) target set to \(rounded) RPM")
+            )
+        }
+    }
+
+    func restoreFanAuto(index: Int) {
+        guard !isUpdatingFanControl else { return }
+        objectWillChange.send()
+        isUpdatingFanControl = true
+        Task { @MainActor in
+            let res = await FanControlService.restoreFanAuto(index: index)
+            self.objectWillChange.send()
+            self.isUpdatingFanControl = false
+            self.handleFanControlResult(
+                res,
+                successMessage: L10n.t("风扇 \(index + 1) 已恢复系统自动温控", "Fan \(index + 1) restored to automatic control")
+            )
+        }
+    }
+
+    private func handleFanControlResult(_ result: FanControlResult, successMessage: String) {
+        switch result {
+        case .success:
+            showToast(successMessage)
+            refreshThermalNow()
+            // 风扇物理加减速需 1–2 秒响应，补一次延迟刷新让曲线与读数更快同步
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                self?.refreshThermalNow()
+            }
+        case .cancelled:
+            break
+        case .failure(let msg):
+            showToast(L10n.t("风扇调速失败：\(msg)", "Fan control failed: \(msg)"))
+        }
     }
 
     func resetAppEnergyStats() {
@@ -882,13 +1210,16 @@ final class SystemMonitor: ObservableObject {
             self.energyAccumulatorSinceDate = resetDate
 
             let snap = self.updateAndBuildAppEnergy(from: baseline, buildList: true, skipAccumulation: true)
+            self.lastEnergySampleTime = Date().timeIntervalSinceReferenceDate
             Task { @MainActor in
-                self.objectWillChange.send()
-                self.appEnergyItems = snap.items
-                self.hasHardwareAppEnergy = snap.hasHardware
-                self.totalObservedAppPowerWatts = snap.totalLiveWatts
-                self.totalObservedAppEnergyWh = snap.totalCumulativeWh
-                self.appEnergySinceDate = snap.sinceDate
+                self.appEnergyState.apply(
+                    liveItems: snap.liveItems,
+                    cumulativeItems: snap.cumulativeItems,
+                    hasHardware: snap.hasHardware,
+                    totalLiveWatts: snap.totalLiveWatts,
+                    totalCumulativeWh: snap.totalCumulativeWh,
+                    sinceDate: snap.sinceDate
+                )
                 self.showToast(L10n.t("已重置应用耗电累计统计", "App energy statistics reset"))
             }
         }
@@ -973,7 +1304,14 @@ final class SystemMonitor: ObservableObject {
         }
 
         guard buildList else {
-            return AppEnergySnapshot(items: [], hasHardware: false, totalLiveWatts: 0, totalCumulativeWh: 0, sinceDate: energyAccumulatorSinceDate)
+            return AppEnergySnapshot(
+                liveItems: [],
+                cumulativeItems: [],
+                hasHardware: false,
+                totalLiveWatts: 0,
+                totalCumulativeWh: 0,
+                sinceDate: energyAccumulatorSinceDate
+            )
         }
 
         let allKeys = Set(liveBuckets.keys).union(appEnergyTotalNj.keys)
@@ -1062,8 +1400,30 @@ final class SystemMonitor: ObservableObject {
             )
         }
 
+        let liveItems = items
+            .filter { $0.processCount > 0 }
+            .sorted { a, b in
+                if hasHardware {
+                    if a.livePowerWatts != b.livePowerWatts { return a.livePowerWatts > b.livePowerWatts }
+                } else {
+                    if a.liveEnergyImpact != b.liveEnergyImpact { return a.liveEnergyImpact > b.liveEnergyImpact }
+                }
+                if a.cpuPercent != b.cpuPercent { return a.cpuPercent > b.cpuPercent }
+                if a.totalEnergyWh != b.totalEnergyWh { return a.totalEnergyWh > b.totalEnergyWh }
+                return a.groupKey < b.groupKey
+            }
+
+        let cumulativeItems = items
+            .filter { $0.totalEnergyWh >= 0.0005 || $0.livePowerWatts >= 0.0005 }
+            .sorted { a, b in
+                if a.totalEnergyWh != b.totalEnergyWh { return a.totalEnergyWh > b.totalEnergyWh }
+                if a.livePowerWatts != b.livePowerWatts { return a.livePowerWatts > b.livePowerWatts }
+                return a.groupKey < b.groupKey
+            }
+
         return AppEnergySnapshot(
-            items: items,
+            liveItems: liveItems,
+            cumulativeItems: cumulativeItems,
             hasHardware: hasHardware,
             totalLiveWatts: totalLiveWatts,
             totalCumulativeWh: totalCumulativeWh,

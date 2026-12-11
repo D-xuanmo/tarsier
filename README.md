@@ -1,7 +1,7 @@
 <div align="center">
   <img src="Resources/Brand/app-icon-a.svg" alt="Tarsier Logo" width="108" height="108" />
   <h1>Tarsier</h1>
-  <p><strong>Lightweight, zero-dependency native macOS menu bar system monitor & diagnostics tool</strong></p>
+  <p><strong>Lightweight, zero-dependency native macOS system monitor & diagnostics tool</strong></p>
 
   <p>
     <a href="https://github.com/D-xuanmo/tarsier/releases"><img src="https://img.shields.io/github/v/release/D-xuanmo/tarsier?include_prereleases&label=Release" alt="Release" /></a>
@@ -22,63 +22,131 @@
 
 ## Screenshots
 
+### Dark Mode
+
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/screenshots/processes.png" alt="Processes & Hardware Overview" /><br />
-      <sub><strong>Main Window · Processes & Inspector</strong></sub>
+      <img src="docs/screenshots/processes.png" alt="Processes &amp; Hardware Overview (Dark)" /><br />
+      <sub><strong>Main Window · Processes &amp; Inspector</strong></sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/screenshots/performance-cpu.png" alt="CPU Performance" /><br />
-      <sub><strong>Performance · CPU & Per-Core Activity</strong></sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" align="center">
-      <img src="docs/screenshots/performance-memory.png" alt="Memory Performance" /><br />
-      <sub><strong>Performance · Memory & Paging</strong></sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="docs/screenshots/performance-disk.png" alt="Disk Performance" /><br />
-      <sub><strong>Performance · Disk I/O & SMART</strong></sub>
+      <img src="docs/screenshots/performance-cpu.png" alt="CPU Performance (Dark)" /><br />
+      <sub><strong>Performance · CPU &amp; Per-Core Activity</strong></sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/screenshots/performance-gpu.png" alt="GPU Performance" /><br />
-      <sub><strong>Performance · GPU & Multi-Engine</strong></sub>
+      <img src="docs/screenshots/performance-memory.png" alt="Memory Performance (Dark)" /><br />
+      <sub><strong>Performance · Memory &amp; Paging</strong></sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/screenshots/settings.png" alt="Settings & Menu Bar Live Preview" /><br />
-      <sub><strong>Settings · Live Menu Bar Preview & Language</strong></sub>
+      <img src="docs/screenshots/performance-disk.png" alt="Disk Performance (Dark)" /><br />
+      <sub><strong>Performance · Disk I/O &amp; SMART</strong></sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/performance-network.png" alt="Network Performance (Dark)" /><br />
+      <sub><strong>Performance · Network &amp; Active Adapters</strong></sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/performance-gpu.png" alt="GPU Performance (Dark)" /><br />
+      <sub><strong>Performance · GPU, Power, Frequency &amp; Thermal Zones</strong></sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/performance-sensors.png" alt="Thermal &amp; Sensors (Dark)" /><br />
+      <sub><strong>Performance · Thermal, Fan Control &amp; Sensors</strong></sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/settings.png" alt="Settings &amp; Menu Bar Live Preview (Dark)" /><br />
+      <sub><strong>Settings · Live Menu Bar Preview &amp; Language</strong></sub>
     </td>
   </tr>
 </table>
 
-<p align="center">
-  <img src="docs/screenshots/popover.png" alt="Menu Bar Popover" width="360" /><br />
-  <sub><strong>Menu Bar Floating Popover</strong></sub>
-</p>
+### Light Mode
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/processes-light.png" alt="Processes &amp; Hardware Overview (Light)" /><br />
+      <sub><strong>Main Window · Processes &amp; Inspector</strong></sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/performance-cpu-light.png" alt="CPU Performance (Light)" /><br />
+      <sub><strong>Performance · CPU &amp; Per-Core Activity</strong></sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/performance-memory-light.png" alt="Memory Performance (Light)" /><br />
+      <sub><strong>Performance · Memory &amp; Paging</strong></sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/performance-disk-light.png" alt="Disk Performance (Light)" /><br />
+      <sub><strong>Performance · Disk I/O &amp; SMART</strong></sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/performance-network-light.png" alt="Network Performance (Light)" /><br />
+      <sub><strong>Performance · Network &amp; Active Adapters</strong></sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/performance-gpu-light.png" alt="GPU Performance (Light)" /><br />
+      <sub><strong>Performance · GPU, Power, Frequency &amp; Thermal Zones</strong></sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/performance-sensors-light.png" alt="Thermal &amp; Sensors (Light)" /><br />
+      <sub><strong>Performance · Thermal, Fan Control &amp; Sensors</strong></sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/settings-light.png" alt="Settings &amp; Menu Bar Live Preview (Light)" /><br />
+      <sub><strong>Settings · Live Menu Bar Preview &amp; Language</strong></sub>
+    </td>
+  </tr>
+</table>
+
+### Menu Bar Popover
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/popover.png" alt="Menu Bar Popover (Dark)" width="340" /><br />
+      <sub><strong>Menu Bar Floating Popover · Dark Mode</strong></sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/popover-light.png" alt="Menu Bar Popover (Light)" width="340" /><br />
+      <sub><strong>Menu Bar Floating Popover · Light Mode</strong></sub>
+    </td>
+  </tr>
+</table>
 
 ## Key Features
 
 ### 1. Menu Bar Status & Floating Popover
 - **Customizable Menu Bar Metrics**: Freely combine a mini CPU sparkline (18-second trend), CPU usage, CPU temperature, memory usage, live download speed, and battery percentage with a real-time preview in Settings.
 - **Alert State Indicator**: Automatically switches the menu bar icon to an alert style when CPU usage ≥ 85% or temperature ≥ 82°C.
-- **Quick Popover**: Left-click the menu bar icon to toggle the popover (with one-click pin support) or right-click for a quick menu. Includes a 2×3 hardware overview grid plus **Processes**, **Ports**, and **File Locks** quick tabs. Typing `:port` (e.g. `:3000`) in the search box automatically switches to the listening ports list.
+- **Quick Popover**: Left-click the menu bar icon to toggle the popover (with one-click pin support) or right-click for a quick menu. Includes a 2×3 hardware overview grid, a live thermal & fan strip, plus **Processes**, **Ports**, **File Locks**, and **Thermals** quick tabs. Typing `:port` (e.g. `:3000`) in the search box automatically switches to the listening ports list.
 
 ### 2. Process Management & Scheduling
 - **Three View Modes**: Switch effortlessly between **Apps** (grouped by `.app`), **Tree**, and **List** views. Sort by Name, PID, CPU, Memory, Disk Read/Write, Threads, or Handles, and filter by **Apple / Rosetta** architecture or high-load processes.
 - **Process Inspector**: Inspect executable paths, launch command lines, associated TCP/UDP ports, architecture, and scheduling attributes (`Nice`, `E-Core`).
 - **Quick Actions**: Reveal in Finder, copy path, toggle **Efficiency Mode (E-Core)**, gracefully quit, force quit, or terminate an entire process tree.
 
-### 3. Six Hardware Performance Monitors
+### 3. Seven Hardware Performance Monitors
 - **CPU**: Overall & per-logical-core line charts, independent P-Core and E-Core cluster curves, core temperatures, load averages, L1/L2 caches, and system uptime.
 - **Memory**: App / Wired / Compressed / Cached composition breakdown, memory pressure level, Swap usage, and page-in/page-out statistics.
 - **Disk**: Live read/write throughput, IOPS, average latency, volume capacity, and NVMe / APFS SMART health and temperature info.
 - **Network**: Per-adapter live upload/download speeds, packet rates, cumulative traffic, IPv4/IPv6 addresses, MTU, and link speed.
-- **GPU**: Overall device utilization, Renderer & Tiler load, VRAM footprint, and core temperature.
+- **GPU**: Overall device utilization, Renderer & Tiler load, VRAM footprint, real-time GPU power & frequency, and multi-zone GPU thermal sensors.
 - **Battery**: Charge percentage, live power draw/charge (W), battery health, cycle count, design/full capacity, voltage/current, and power adapter wattage (automatically switches to AC mode on desktop Macs).
+- **Thermal & Sensors**: Real-time fan speeds (RPM) with preset/custom fan control (via Touch ID / admin auth within hardware-safe limits), CPU & GPU core temperature trends, total system power draw (W), and an interactive chassis thermal map & sensor list.
 
 ### 4. System Diagnostics Toolbox
 - **Ports & Connections**: Scan TCP/UDP listening ports and active network connections, search by port number, address, PID, or process name, and release occupied ports in one click.

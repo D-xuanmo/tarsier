@@ -9,6 +9,7 @@ final class FloatingPanelController: NSObject, NSPopoverDelegate {
     private var globalClickMonitor: Any?
     private var localClickMonitor: Any?
     private var localKeyMonitor: Any?
+    private var systemAppearanceObservation: NSKeyValueObservation?
     private(set) var isPinned: Bool = false
 
     var isVisible: Bool { popover.isShown }
@@ -17,7 +18,7 @@ final class FloatingPanelController: NSObject, NSPopoverDelegate {
     var onVisibilityChange: ((Bool) -> Void)?
 
     private static let cardWidth: CGFloat = 416
-    private static let cardHeight: CGFloat = 610
+    private static let cardHeight: CGFloat = 742
 
     override init() {
         super.init()
@@ -27,6 +28,46 @@ final class FloatingPanelController: NSObject, NSPopoverDelegate {
         // 避免 .transient 点击状态栏图标时出现「先关闭再重开」的二次触发，同时支持 Pin 置顶。
         popover.behavior = .applicationDefined
         popover.delegate = self
+
+        // NSPopover 锚定在 NSStatusBarButton 上时默认继承状态栏按钮外观而非 NSApp.appearance，
+        // 因此需要显式同步应用内主题设置，并在「跟随系统」模式下监听系统外观切换。
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleAppearanceDidChange),
+            name: AppSettings.appearanceDidChangeNotification,
+            object: nil
+        )
+        systemAppearanceObservation = NSApplication.shared.observe(
+            \.effectiveAppearance,
+            options: [.new]
+        ) { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                self?.applyAppearance()
+            }
+        }
+        applyAppearance()
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    @objc private func handleAppearanceDidChange() {
+        applyAppearance()
+    }
+
+    func applyAppearance() {
+        let appearance = AppSettings.shared.resolvedNSAppearance
+        popover.appearance = appearance
+        guard let hostingView = hostingController?.view else { return }
+        hostingView.appearance = appearance
+        hostingView.needsDisplay = true
+        if let popoverWindow = hostingView.window {
+            popoverWindow.appearance = appearance
+            popoverWindow.contentView?.needsDisplay = true
+            popoverWindow.viewsNeedDisplay = true
+            popoverWindow.invalidateShadow()
+        }
     }
 
     func toggle(relativeTo anchorButton: NSStatusBarButton?) {
@@ -47,12 +88,18 @@ final class FloatingPanelController: NSObject, NSPopoverDelegate {
         popover.contentViewController = hosting
         popover.contentSize = NSSize(width: Self.cardWidth, height: Self.cardHeight)
         hostingController = hosting
+        applyAppearance()
 
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        applyAppearance()
         popover.contentViewController?.view.window?.makeKey()
         onVisibilityChange?(true)
 
         installMonitors()
+    }
+
+    func popoverWillShow(_ notification: Notification) {
+        applyAppearance()
     }
 
     func hide() {
@@ -111,13 +158,13 @@ final class FloatingPanelController: NSObject, NSPopoverDelegate {
 
         globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             Task { @MainActor in
-                guard let self, !self.isPinned, self.popover.isShown, NSApp.modalWindow == nil else { return }
+                guard let self, !self.isPinned, self.popover.isShown, NSApp.modalWindow == nil, !SystemMonitor.shared.isUpdatingFanControl else { return }
                 self.hide()
             }
         }
 
         localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
-            guard let self, !self.isPinned, self.popover.isShown, NSApp.modalWindow == nil else { return event }
+            guard let self, !self.isPinned, self.popover.isShown, NSApp.modalWindow == nil, !SystemMonitor.shared.isUpdatingFanControl else { return event }
             let popoverWindow = self.popover.contentViewController?.view.window
             let statusWindow = self.anchorButton?.window
             if event.window !== popoverWindow && event.window !== statusWindow {

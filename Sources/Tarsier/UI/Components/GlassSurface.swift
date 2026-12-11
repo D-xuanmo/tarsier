@@ -43,6 +43,10 @@ enum TarsierPalette {
         light: NSColor(red: 0.08, green: 0.62, blue: 0.35, alpha: 1.0),
         dark: NSColor(red: 0.34, green: 0.90, blue: 0.56, alpha: 1.0)
     )
+    static let thermal = adaptive(
+        light: NSColor(red: 0.04, green: 0.56, blue: 0.66, alpha: 1.0),
+        dark: NSColor(red: 0.28, green: 0.84, blue: 0.92, alpha: 1.0)
+    )
     static let connections = adaptive(
         light: NSColor(red: 0.09, green: 0.53, blue: 0.82, alpha: 1.0),
         dark: NSColor(red: 0.38, green: 0.82, blue: 1.00, alpha: 1.0)
@@ -227,12 +231,12 @@ struct ElevatedCardModifier: ViewModifier {
             .background(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .fill(TarsierPalette.cardBackground)
+                    .shadow(color: shadowColor, radius: interactive ? 7 : 4, x: 0, y: 1.5)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .strokeBorder(borderColor, lineWidth: 0.75)
             )
-            .shadow(color: shadowColor, radius: interactive ? 7 : 4, x: 0, y: 1.5)
     }
 }
 

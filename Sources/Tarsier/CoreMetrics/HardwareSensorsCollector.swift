@@ -2,13 +2,6 @@ import Foundation
 import IOKit
 import IOKit.ps
 
-struct ThermalMetrics: Sendable {
-    var cpuTemperatureC: Double? = nil
-    var gpuTemperatureC: Double? = nil
-    var nandTemperatureC: Double? = nil
-    var batteryTemperatureC: Double? = nil
-}
-
 final class HardwareSensorsCollector {
     // MARK: - HID Dynamic Loading (Fallback)
 
@@ -32,6 +25,8 @@ final class HardwareSensorsCollector {
     private var hidGPUSensors: [AnyObject] = []
     private var hidNANDSensors: [AnyObject] = []
     private var hidBatterySensors: [AnyObject] = []
+    private var hidEnclosureSensors: [AnyObject] = []
+    private var hidAmbientSensors: [AnyObject] = []
 
     // MARK: - GPU Model Cache
 
@@ -43,15 +38,77 @@ final class HardwareSensorsCollector {
     private var lastNoBatteryCheckTime: TimeInterval = 0
     private var confirmedNoBattery: Bool = false
 
-    // MARK: - AppleSMC Persistent Connection (Primary)
+    // MARK: - AppleSMC Persistent Connection (Primary, Read-Only)
+
+    private struct SMCKeySpec {
+        let key: UInt32
+        let size: UInt32
+        let type: String
+    }
+
+    private struct SMCFanCache {
+        let index: Int
+        let rawName: String?
+        let actualKey: SMCKeySpec
+        let minKey: SMCKeySpec?
+        let maxKey: SMCKeySpec?
+        let targetKey: SMCKeySpec?
+        let modeKey: SMCKeySpec?
+    }
 
     private var smcConn: io_connect_t = 0
     private var smcInitialized = false
     private var smcKeyCacheInitialized = false
-    private var activeCPUKeys: [(key: UInt32, size: UInt32, type: String)] = []
-    private var activeGPUKeys: [(key: UInt32, size: UInt32, type: String)] = []
-    private var activeNANDKeys: [(key: UInt32, size: UInt32, type: String)] = []
-    private var activeBatteryKeys: [(key: UInt32, size: UInt32, type: String)] = []
+    private var activeCPUKeys: [SMCKeySpec] = []
+    private var activeGPUKeys: [SMCKeySpec] = []
+    private var activeSOCKeys: [SMCKeySpec] = []
+    private var activeNANDKeys: [SMCKeySpec] = []
+    private var activeBatteryKeys: [SMCKeySpec] = []
+    private var activeEnclosureKeys: [SMCKeySpec] = []
+    private var activeAmbientKeys: [SMCKeySpec] = []
+    private var activeWirelessKeys: [SMCKeySpec] = []
+    private var activeFans: [SMCFanCache] = []
+    private var activeFanForceMaskKey: SMCKeySpec? = nil
+    private var activeSystemPowerKey: SMCKeySpec? = nil
+    private var activeDCInPowerKey: SMCKeySpec? = nil
+    private var activeDCInVoltageKey: SMCKeySpec? = nil
+    private var activeDCInCurrentKey: SMCKeySpec? = nil
+
+    // MARK: - IOReport GPU Telemetry (Dynamic, Read-Only, No Root Required)
+
+    private typealias IOReportCopyChannelsInGroupFunc = @convention(c) (CFString?, CFString?, UInt64, UInt64, UInt64) -> Unmanaged<CFDictionary>?
+    private typealias IOReportMergeChannelsFunc = @convention(c) (CFMutableDictionary, CFDictionary, CFTypeRef?) -> Void
+    private typealias IOReportCreateSubscriptionFunc = @convention(c) (UnsafeMutableRawPointer?, CFMutableDictionary, UnsafeMutablePointer<Unmanaged<CFMutableDictionary>?>?, UInt64, CFTypeRef?) -> UnsafeMutableRawPointer?
+    private typealias IOReportCreateSamplesFunc = @convention(c) (UnsafeMutableRawPointer, CFMutableDictionary, CFTypeRef?) -> Unmanaged<CFDictionary>?
+    private typealias IOReportCreateSamplesDeltaFunc = @convention(c) (CFDictionary, CFDictionary, CFTypeRef?) -> Unmanaged<CFDictionary>?
+    private typealias IOReportIterateBlock = @convention(block) (CFDictionary) -> Int32
+    private typealias IOReportIterateFunc = @convention(c) (CFDictionary, IOReportIterateBlock) -> Void
+    private typealias IOReportGetStringFunc = @convention(c) (CFDictionary) -> Unmanaged<CFString>?
+    private typealias IOReportGetSimpleIntFunc = @convention(c) (CFDictionary, Int32) -> Int64
+    private typealias IOReportGetStateCountFunc = @convention(c) (CFDictionary) -> Int32
+    private typealias IOReportGetStateNameFunc = @convention(c) (CFDictionary, Int32) -> Unmanaged<CFString>?
+    private typealias IOReportGetStateResidencyFunc = @convention(c) (CFDictionary, Int32) -> Int64
+
+    private var iorHandle: UnsafeMutableRawPointer?
+    private var iorInitialized = false
+    private var iorSubscription: UnsafeMutableRawPointer?
+    private var iorSubbedChannels: CFMutableDictionary?
+    private var iorCreateSamples: IOReportCreateSamplesFunc?
+    private var iorCreateDelta: IOReportCreateSamplesDeltaFunc?
+    private var iorIterate: IOReportIterateFunc?
+    private var iorGetGroup: IOReportGetStringFunc?
+    private var iorGetSubGroup: IOReportGetStringFunc?
+    private var iorGetName: IOReportGetStringFunc?
+    private var iorGetUnit: IOReportGetStringFunc?
+    private var iorGetSimpleInt: IOReportGetSimpleIntFunc?
+    private var iorGetStateCount: IOReportGetStateCountFunc?
+    private var iorGetStateName: IOReportGetStateNameFunc?
+    private var iorGetStateResidency: IOReportGetStateResidencyFunc?
+    private var gpuFreqTableMHz: [Double] = []
+    private var lastIOReportSample: CFDictionary?
+    private var lastIOReportTime: TimeInterval = 0
+    private var cachedGPUPowerWatts: Double? = nil
+    private var cachedGPUFreqMHz: Double? = nil
 
     // MARK: - Cached Official macOS Battery Health (system_profiler)
 
@@ -71,35 +128,99 @@ final class HardwareSensorsCollector {
         hidGPUSensors.removeAll()
         hidNANDSensors.removeAll()
         hidBatterySensors.removeAll()
+        hidEnclosureSensors.removeAll()
+        hidAmbientSensors.removeAll()
         hidClient = nil
+        lastIOReportSample = nil
+        iorSubbedChannels = nil
+        if let sub = iorSubscription {
+            Unmanaged<AnyObject>.fromOpaque(sub).release()
+            iorSubscription = nil
+        }
+        if let iorHandle {
+            dlclose(iorHandle)
+        }
         if let iokitHandle {
             dlclose(iokitHandle)
         }
     }
 
-    // MARK: - Temperatures (AppleSMC Primary + HID Fallback)
+    // MARK: - Thermal, Fans & Power Sensors (AppleSMC Primary + HID Fallback, Read-Only)
 
     func collectTemperatures() -> ThermalMetrics {
-        var result = collectSMCTemperatures()
+        var result = collectSMCSensors()
+        result.thermalPressure = SystemThermalPressure(processInfoState: ProcessInfo.processInfo.thermalState)
+        result.hasSMCConnection = (smcConn != 0)
 
         let needCPU = (result.cpuTemperatureC == nil)
         let needGPU = (result.gpuTemperatureC == nil)
+        let needSOC = (result.socTemperatureC == nil)
         let needNAND = (result.nandTemperatureC == nil)
         let needBat = (result.batteryTemperatureC == nil)
+        let needEnc = (result.enclosureTemperatureC == nil)
+        let needAmb = (result.ambientTemperatureC == nil)
 
-        // 仅当某项指标在 SMC 中未采集到时，再从已缓存的 HID 传感器兜底读取
-        if needCPU || needGPU || needNAND || needBat {
+        // 仅当某项温度在 SMC 中未采集到时，从已缓存的 HID 传感器兜底读取
+        if needCPU || needGPU || needSOC || needNAND || needBat || needEnc || needAmb {
             let hid = collectHIDTemperatures(
                 needCPU: needCPU,
                 needGPU: needGPU,
+                needSOC: needSOC,
                 needNAND: needNAND,
-                needBattery: needBat
+                needBattery: needBat,
+                needEnclosure: needEnc,
+                needAmbient: needAmb
             )
-            if needCPU { result.cpuTemperatureC = hid.cpuTemperatureC }
-            if needGPU { result.gpuTemperatureC = hid.gpuTemperatureC }
-            if needNAND { result.nandTemperatureC = hid.nandTemperatureC }
-            if needBat { result.batteryTemperatureC = hid.batteryTemperatureC }
+            if needCPU, let v = hid.cpu {
+                result.cpuTemperatureC = v
+                result.temperatureSensors.append(TemperatureSensorItem(
+                    id: "cpu", category: .cpu, nameZh: "CPU 核心", nameEn: "CPU Cores", temperatureC: v, source: "IOHID"
+                ))
+            }
+            if needGPU, let v = hid.gpu {
+                result.gpuTemperatureC = v
+                result.temperatureSensors.append(TemperatureSensorItem(
+                    id: "gpu", category: .gpu, nameZh: "GPU 核心", nameEn: "GPU Cores", temperatureC: v, source: "IOHID"
+                ))
+            }
+            if needSOC, let v = hid.soc {
+                result.socTemperatureC = v
+                result.temperatureSensors.append(TemperatureSensorItem(
+                    id: "soc", category: .soc, nameZh: "SoC / 主板", nameEn: "SoC / Board", temperatureC: v, source: "IOHID"
+                ))
+            }
+            if needNAND, let v = hid.nand {
+                result.nandTemperatureC = v
+                result.temperatureSensors.append(TemperatureSensorItem(
+                    id: "nand", category: .nand, nameZh: "SSD / NAND", nameEn: "SSD / NAND", temperatureC: v, source: "IOHID"
+                ))
+            }
+            if needBat, let v = hid.battery {
+                result.batteryTemperatureC = v
+                result.temperatureSensors.append(TemperatureSensorItem(
+                    id: "battery", category: .battery, nameZh: "电池模组", nameEn: "Battery Pack", temperatureC: v, source: "IOHID"
+                ))
+            }
+            if needEnc, let v = hid.enclosure {
+                result.enclosureTemperatureC = v
+                result.temperatureSensors.append(TemperatureSensorItem(
+                    id: "enclosure", category: .enclosure, nameZh: "机身 / 掌托", nameEn: "Palm Rest / Enclosure", temperatureC: v, source: "IOHID"
+                ))
+            }
+            if needAmb, let v = hid.ambient {
+                result.ambientTemperatureC = v
+                result.temperatureSensors.append(TemperatureSensorItem(
+                    id: "ambient", category: .ambient, nameZh: "进风 / 环境", nameEn: "Airflow / Ambient", temperatureC: v, source: "IOHID"
+                ))
+            }
         }
+
+        // 统一按重要程度排序传感器列表
+        let order: [String: Int] = [
+            "cpu": 0, "gpu": 1, "soc": 2, "nand": 3, "battery": 4,
+            "enclosure": 5, "ambient": 6, "wireless": 7
+        ]
+        result.temperatureSensors.sort { (order[$0.id] ?? 99) < (order[$1.id] ?? 99) }
         return result
     }
 
@@ -181,42 +302,149 @@ final class HardwareSensorsCollector {
         return out
     }
 
-    private func probeSMCKey(_ keyStr: String) -> (key: UInt32, size: UInt32, type: String)? {
+    private func getSMCKeyInfo(_ keyStr: String) -> SMCKeySpec? {
         let code = Self.fourCC(keyStr)
         var inp = SMCKeyData()
         inp.key = code
         inp.data8 = 9 // kSMCGetKeyInfo
-        guard let info = callSMC(inp), info.dataSize > 0 else { return nil }
-        let typeStr = Self.fourCCStr(info.dataType)
-        guard typeStr == "flt " || typeStr == "sp78" else { return nil }
-        // 验证可读且返回合理温度范围
-        guard readSMCKeyValue(key: code, size: info.dataSize, type: typeStr) != nil else { return nil }
-        return (code, info.dataSize, typeStr)
+        guard let info = callSMC(inp), info.dataSize > 0, info.dataSize <= 32 else { return nil }
+        return SMCKeySpec(key: code, size: info.dataSize, type: Self.fourCCStr(info.dataType))
     }
 
-    private func readSMCKeyValue(key: UInt32, size: UInt32, type: String) -> Double? {
+    private func readSMCRawBytes(_ spec: SMCKeySpec) -> [UInt8]? {
         var inp = SMCKeyData()
-        inp.key = key
-        inp.dataSize = size
+        inp.key = spec.key
+        inp.dataSize = spec.size
         inp.data8 = 5 // kSMCReadKey
         guard let out = callSMC(inp) else { return nil }
+        return withUnsafeBytes(of: out.bytes) { Array($0.prefix(Int(spec.size))) }
+    }
 
-        let bytes = withUnsafeBytes(of: out.bytes) { Array($0.prefix(Int(size))) }
-        let temp: Double?
-        if type == "flt " && bytes.count >= 4 {
-            let f = bytes.withUnsafeBytes { $0.load(as: Float.self) }
-            temp = Double(f)
-        } else if type == "sp78" && bytes.count >= 2 {
-            let raw = (Int16(bytes[0]) << 8) | Int16(bytes[1])
-            temp = Double(raw) / 256.0
-        } else {
-            temp = nil
+    private func decodeSMCNumeric(bytes: [UInt8], type: String) -> Double? {
+        switch type {
+        case "flt ":
+            guard bytes.count >= 4 else { return nil }
+            let bits = UInt32(bytes[0])
+                | (UInt32(bytes[1]) << 8)
+                | (UInt32(bytes[2]) << 16)
+                | (UInt32(bytes[3]) << 24)
+            let val = Double(Float(bitPattern: bits))
+            return val.isFinite ? val : nil
+        case "ui8 ":
+            guard bytes.count >= 1 else { return nil }
+            return Double(bytes[0])
+        case "ui16":
+            guard bytes.count >= 2 else { return nil }
+            return Double((UInt16(bytes[0]) << 8) | UInt16(bytes[1]))
+        case "ui32":
+            guard bytes.count >= 4 else { return nil }
+            let raw = (UInt32(bytes[0]) << 24)
+                | (UInt32(bytes[1]) << 16)
+                | (UInt32(bytes[2]) << 8)
+                | UInt32(bytes[3])
+            return Double(raw)
+        case "fpe2":
+            guard bytes.count >= 2 else { return nil }
+            let raw = (UInt16(bytes[0]) << 8) | UInt16(bytes[1])
+            return Double(raw) / 4.0
+        case "fp88":
+            guard bytes.count >= 2 else { return nil }
+            return Double((UInt16(bytes[0]) << 8) | UInt16(bytes[1])) / 256.0
+        case "fp79":
+            guard bytes.count >= 2 else { return nil }
+            return Double((UInt16(bytes[0]) << 8) | UInt16(bytes[1])) / 512.0
+        case "fp6a":
+            guard bytes.count >= 2 else { return nil }
+            return Double((UInt16(bytes[0]) << 8) | UInt16(bytes[1])) / 1024.0
+        case "fp5b":
+            guard bytes.count >= 2 else { return nil }
+            return Double((UInt16(bytes[0]) << 8) | UInt16(bytes[1])) / 2048.0
+        case "fp4c":
+            guard bytes.count >= 2 else { return nil }
+            return Double((UInt16(bytes[0]) << 8) | UInt16(bytes[1])) / 4096.0
+        case "fpa6":
+            guard bytes.count >= 2 else { return nil }
+            return Double((UInt16(bytes[0]) << 8) | UInt16(bytes[1])) / 64.0
+        case "fpc4":
+            guard bytes.count >= 2 else { return nil }
+            return Double((UInt16(bytes[0]) << 8) | UInt16(bytes[1])) / 16.0
+        case "sp78":
+            guard bytes.count >= 2 else { return nil }
+            let raw = Int16(bitPattern: (UInt16(bytes[0]) << 8) | UInt16(bytes[1]))
+            return Double(raw) / 256.0
+        case "sp87":
+            guard bytes.count >= 2 else { return nil }
+            let raw = Int16(bitPattern: (UInt16(bytes[0]) << 8) | UInt16(bytes[1]))
+            return Double(raw) / 128.0
+        case "sp69":
+            guard bytes.count >= 2 else { return nil }
+            let raw = Int16(bitPattern: (UInt16(bytes[0]) << 8) | UInt16(bytes[1]))
+            return Double(raw) / 512.0
+        case "sp5a":
+            guard bytes.count >= 2 else { return nil }
+            let raw = Int16(bitPattern: (UInt16(bytes[0]) << 8) | UInt16(bytes[1]))
+            return Double(raw) / 1024.0
+        case "sp4b":
+            guard bytes.count >= 2 else { return nil }
+            let raw = Int16(bitPattern: (UInt16(bytes[0]) << 8) | UInt16(bytes[1]))
+            return Double(raw) / 2048.0
+        case "sp3c":
+            guard bytes.count >= 2 else { return nil }
+            let raw = Int16(bitPattern: (UInt16(bytes[0]) << 8) | UInt16(bytes[1]))
+            return Double(raw) / 4096.0
+        case "sp96":
+            guard bytes.count >= 2 else { return nil }
+            let raw = Int16(bitPattern: (UInt16(bytes[0]) << 8) | UInt16(bytes[1]))
+            return Double(raw) / 64.0
+        case "spa5":
+            guard bytes.count >= 2 else { return nil }
+            let raw = Int16(bitPattern: (UInt16(bytes[0]) << 8) | UInt16(bytes[1]))
+            return Double(raw) / 32.0
+        default:
+            return nil
         }
+    }
 
-        if let t = temp, t.isFinite, t > 5.0, t < 130.0 {
-            return t
+    private func readSMCNumeric(_ spec: SMCKeySpec, validRange: ClosedRange<Double>) -> Double? {
+        guard let bytes = readSMCRawBytes(spec),
+              let val = decodeSMCNumeric(bytes: bytes, type: spec.type),
+              val.isFinite,
+              validRange.contains(val) else {
+            return nil
         }
-        return nil
+        return val
+    }
+
+    private func probeSMCTemperatureKey(_ keyStr: String) -> SMCKeySpec? {
+        guard let spec = getSMCKeyInfo(keyStr),
+              spec.type == "flt " || spec.type == "sp78" else {
+            return nil
+        }
+        guard readSMCNumeric(spec, validRange: 5.0...130.0) != nil else { return nil }
+        return spec
+    }
+
+    private func probeSMCNumericKey(_ keyStr: String, validRange: ClosedRange<Double>) -> SMCKeySpec? {
+        guard let spec = getSMCKeyInfo(keyStr) else { return nil }
+        guard readSMCNumeric(spec, validRange: validRange) != nil else { return nil }
+        return spec
+    }
+
+    private func readSMCFanLabel(index: Int) -> String? {
+        guard let spec = getSMCKeyInfo("F\(index)ID"),
+              let bytes = readSMCRawBytes(spec),
+              bytes.count > 4 else {
+            return nil
+        }
+        // Apple FanTypeDescStruct: bytes 4..<16 为 ASCII 风扇位置名称（如 Left side / Right side / Exhaust）
+        let slice = bytes[4..<min(bytes.count, 16)]
+        let filtered = slice.prefix { $0 != 0 }.filter { $0 >= 32 && $0 < 127 }
+        guard !filtered.isEmpty,
+              let name = String(bytes: filtered, encoding: .ascii)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !name.isEmpty else {
+            return nil
+        }
+        return name
     }
 
     private func ensureSMCKeyCache() {
@@ -224,22 +452,23 @@ final class HardwareSensorsCollector {
         smcKeyCacheInitialized = true
         guard smcConn != 0 else { return }
 
-        // CPU 核心温度传感器（兼容 M1 / M1 Pro / M1 Max / M1 Ultra / M2 / M3 / M4 及 Intel Mac）
+        // 1. CPU 核心温度传感器（兼容 M1 / M2 / M3 / M4 全系列及 Intel Mac）
         let cpuCandidates = [
-            // Apple Silicon Performance & Efficiency Core 实时核心温度
             "Tp01", "Tp05", "Tp09", "Tp0D", "Tp0H", "Tp0L", "Tp0P", "Tp0T", "Tp0X", "Tp0b",
             "Tp0f", "Tp0j", "Tp1h", "Tp1t", "Tp1p", "Tp1l",
             "Te01", "Te05", "Te09", "Te0H", "Te0L", "Te0P", "Te0S",
             "Tf04", "Tf09", "Tf0A", "Tf0B", "Tf0D", "Tf0E",
             "Tc0a", "Tc0b",
-            // Intel Mac
             "TC0P", "TC0D", "TC0E", "TC0F", "TC0H", "TC0c"
         ]
         let gpuCandidates = [
-            "Tg05", "Tg0D", "Tg0L", "Tg0T", "Tg0f", "Tg0j",
+            "Tg04", "Tg05", "Tg0C", "Tg0D", "Tg0K", "Tg0L", "Tg0S", "Tg0T", "Tg0f", "Tg0j",
             "Tg1b", "Tg1d", "Tg1U", "Tg1k",
             "Tf14", "Tf18", "Tf19", "Tf1A", "Tf24", "Tf28", "Tf29", "Tf2A",
             "TG0P", "TG0D"
+        ]
+        let socCandidates = [
+            "Tm0P", "TM0P", "TM0S", "Tm0p", "Tp0M", "TS0D", "TS0P"
         ]
         let nandCandidates = [
             "TH0a", "TH0b", "TH0x", "TH0A", "TH0B", "TH0C", "TH1a", "TH1b"
@@ -247,30 +476,180 @@ final class HardwareSensorsCollector {
         let batteryCandidates = [
             "TB0T", "TB1T", "TB2T"
         ]
+        let enclosureCandidates = [
+            "Ts0P", "Ts1P", "Ts0S", "Ts1S", "Ts2S"
+        ]
+        let ambientCandidates = [
+            "TA0P", "TA1P", "TaLP", "TaRF", "TaLC", "TaRC"
+        ]
+        let wirelessCandidates = [
+            "TW0P", "Tw0P"
+        ]
 
-        activeCPUKeys = cpuCandidates.compactMap { probeSMCKey($0) }
-        activeGPUKeys = gpuCandidates.compactMap { probeSMCKey($0) }
-        activeNANDKeys = nandCandidates.compactMap { probeSMCKey($0) }
-        activeBatteryKeys = batteryCandidates.compactMap { probeSMCKey($0) }
+        activeCPUKeys = cpuCandidates.compactMap { probeSMCTemperatureKey($0) }
+        activeGPUKeys = gpuCandidates.compactMap { probeSMCTemperatureKey($0) }
+        activeSOCKeys = socCandidates.compactMap { probeSMCTemperatureKey($0) }
+        activeNANDKeys = nandCandidates.compactMap { probeSMCTemperatureKey($0) }
+        activeBatteryKeys = batteryCandidates.compactMap { probeSMCTemperatureKey($0) }
+        activeEnclosureKeys = enclosureCandidates.compactMap { probeSMCTemperatureKey($0) }
+        activeAmbientKeys = ambientCandidates.compactMap { probeSMCTemperatureKey($0) }
+        activeWirelessKeys = wirelessCandidates.compactMap { probeSMCTemperatureKey($0) }
+
+        // 2. 风扇探测（FNum + F%dAc / F%dMn / F%dMx / F%dTg / F%dMd / FS!  / F%dID）
+        activeFanForceMaskKey = probeSMCNumericKey("FS! ", validRange: 0.0...65535.0)
+        if let fnumSpec = getSMCKeyInfo("FNum"),
+           let fnumVal = readSMCNumeric(fnumSpec, validRange: 0.0...8.0) {
+            let count = min(8, max(0, Int(round(fnumVal))))
+            var fans: [SMCFanCache] = []
+            for idx in 0..<count {
+                guard let actualSpec = probeSMCNumericKey("F\(idx)Ac", validRange: 0.0...15000.0) else {
+                    continue
+                }
+                let minSpec = probeSMCNumericKey("F\(idx)Mn", validRange: 0.0...15000.0)
+                let maxSpec = probeSMCNumericKey("F\(idx)Mx", validRange: 100.0...15000.0)
+                let targetSpec = probeSMCNumericKey("F\(idx)Tg", validRange: 0.0...15000.0)
+                let modeSpec = probeSMCNumericKey("F\(idx)Md", validRange: 0.0...10.0)
+                let label = readSMCFanLabel(index: idx)
+                fans.append(SMCFanCache(
+                    index: idx,
+                    rawName: label,
+                    actualKey: actualSpec,
+                    minKey: minSpec,
+                    maxKey: maxSpec,
+                    targetKey: targetSpec,
+                    modeKey: modeSpec
+                ))
+            }
+            activeFans = fans
+        }
+
+        // 3. 整机功耗与直流电源输入传感器（只读）
+        activeSystemPowerKey = ["PSTR", "PCTR", "PCPC"].compactMap {
+            probeSMCNumericKey($0, validRange: 0.0...500.0)
+        }.first
+        activeDCInPowerKey = ["PDTR", "PD0R"].compactMap {
+            probeSMCNumericKey($0, validRange: 0.0...500.0)
+        }.first
+        activeDCInVoltageKey = ["VD0R", "VP0R"].compactMap {
+            probeSMCNumericKey($0, validRange: 0.5...60.0)
+        }.first
+        activeDCInCurrentKey = ["ID0R", "IP0R"].compactMap {
+            probeSMCNumericKey($0, validRange: 0.0...30.0)
+        }.first
     }
 
-    private func collectSMCTemperatures() -> ThermalMetrics {
+    private func collectSMCSensors() -> ThermalMetrics {
         ensureSMCConnection()
         guard smcConn != 0 else { return ThermalMetrics() }
         ensureSMCKeyCache()
 
-        func avg(for keys: [(key: UInt32, size: UInt32, type: String)]) -> Double? {
-            let vals = keys.compactMap { readSMCKeyValue(key: $0.key, size: $0.size, type: $0.type) }
+        func avgTemp(for keys: [SMCKeySpec]) -> Double? {
+            let vals = keys.compactMap { readSMCNumeric($0, validRange: 5.0...130.0) }
             guard !vals.isEmpty else { return nil }
             return vals.reduce(0, +) / Double(vals.count)
         }
 
-        return ThermalMetrics(
-            cpuTemperatureC: avg(for: activeCPUKeys),
-            gpuTemperatureC: avg(for: activeGPUKeys),
-            nandTemperatureC: avg(for: activeNANDKeys),
-            batteryTemperatureC: avg(for: activeBatteryKeys)
-        )
+        var metrics = ThermalMetrics()
+        metrics.hasSMCConnection = true
+
+        metrics.cpuTemperatureC = avgTemp(for: activeCPUKeys)
+        var gpuZones: [GPUThermalZone] = []
+        gpuZones.reserveCapacity(activeGPUKeys.count)
+        for spec in activeGPUKeys {
+            if let v = readSMCNumeric(spec, validRange: 5.0...130.0) {
+                gpuZones.append(GPUThermalZone(
+                    id: Self.fourCCStr(spec.key),
+                    index: gpuZones.count + 1,
+                    temperatureC: v
+                ))
+            }
+        }
+        metrics.gpuZoneTemperatures = gpuZones
+        metrics.gpuTemperatureC = gpuZones.isEmpty
+            ? nil
+            : gpuZones.reduce(0.0) { $0 + $1.temperatureC } / Double(gpuZones.count)
+        metrics.socTemperatureC = avgTemp(for: activeSOCKeys)
+        metrics.nandTemperatureC = avgTemp(for: activeNANDKeys)
+        metrics.batteryTemperatureC = avgTemp(for: activeBatteryKeys)
+        metrics.enclosureTemperatureC = avgTemp(for: activeEnclosureKeys)
+        metrics.ambientTemperatureC = avgTemp(for: activeAmbientKeys)
+        let wirelessTemp = avgTemp(for: activeWirelessKeys)
+
+        var sensors: [TemperatureSensorItem] = []
+        if let v = metrics.cpuTemperatureC {
+            sensors.append(TemperatureSensorItem(id: "cpu", category: .cpu, nameZh: "CPU 核心", nameEn: "CPU Cores", temperatureC: v, source: "AppleSMC"))
+        }
+        if let v = metrics.gpuTemperatureC {
+            sensors.append(TemperatureSensorItem(id: "gpu", category: .gpu, nameZh: "GPU 核心", nameEn: "GPU Cores", temperatureC: v, source: "AppleSMC"))
+        }
+        if let v = metrics.socTemperatureC {
+            sensors.append(TemperatureSensorItem(id: "soc", category: .soc, nameZh: "SoC / 主板", nameEn: "SoC / Board", temperatureC: v, source: "AppleSMC"))
+        }
+        if let v = metrics.nandTemperatureC {
+            sensors.append(TemperatureSensorItem(id: "nand", category: .nand, nameZh: "SSD / NAND", nameEn: "SSD / NAND", temperatureC: v, source: "AppleSMC"))
+        }
+        if let v = metrics.batteryTemperatureC {
+            sensors.append(TemperatureSensorItem(id: "battery", category: .battery, nameZh: "电池模组", nameEn: "Battery Pack", temperatureC: v, source: "AppleSMC"))
+        }
+        if let v = metrics.enclosureTemperatureC {
+            sensors.append(TemperatureSensorItem(id: "enclosure", category: .enclosure, nameZh: "机身 / 掌托", nameEn: "Palm Rest / Enclosure", temperatureC: v, source: "AppleSMC"))
+        }
+        if let v = metrics.ambientTemperatureC {
+            sensors.append(TemperatureSensorItem(id: "ambient", category: .ambient, nameZh: "进风 / 环境", nameEn: "Airflow / Ambient", temperatureC: v, source: "AppleSMC"))
+        }
+        if let v = wirelessTemp {
+            sensors.append(TemperatureSensorItem(id: "wireless", category: .other, nameZh: "无线网卡", nameEn: "Wireless Module", temperatureC: v, source: "AppleSMC"))
+        }
+        metrics.temperatureSensors = sensors
+
+        // 读取实时风扇转速与手动/自动模式状态
+        if !activeFans.isEmpty {
+            let forceMask: Int? = activeFanForceMaskKey.flatMap {
+                readSMCNumeric($0, validRange: 0.0...65535.0).map { Int(round($0)) }
+            }
+            metrics.fans = activeFans.compactMap { fan in
+                guard let current = readSMCNumeric(fan.actualKey, validRange: 0.0...15000.0) else { return nil }
+                let minRPM = fan.minKey.flatMap { readSMCNumeric($0, validRange: 0.0...15000.0) }
+                let maxRPM = fan.maxKey.flatMap { readSMCNumeric($0, validRange: 100.0...15000.0) }
+                let targetRPM = fan.targetKey.flatMap { readSMCNumeric($0, validRange: 0.0...15000.0) }
+                let isManual: Bool
+                if let modeKey = fan.modeKey,
+                   let modeVal = readSMCNumeric(modeKey, validRange: 0.0...10.0) {
+                    isManual = Int(round(modeVal)) != 0
+                } else if let mask = forceMask {
+                    isManual = (mask & (1 << fan.index)) != 0
+                } else {
+                    isManual = false
+                }
+                return FanSensorMetrics(
+                    index: fan.index,
+                    rawName: fan.rawName,
+                    currentRPM: current,
+                    minRPM: minRPM,
+                    maxRPM: maxRPM,
+                    targetRPM: targetRPM,
+                    isManualMode: isManual
+                )
+            }
+        }
+
+        // 读取整机功耗与直流输入
+        if let key = activeSystemPowerKey {
+            metrics.systemPowerWatts = readSMCNumeric(key, validRange: 0.0...500.0)
+        }
+        if let key = activeDCInVoltageKey {
+            metrics.dcInVoltageV = readSMCNumeric(key, validRange: 0.5...60.0)
+        }
+        if let key = activeDCInCurrentKey {
+            metrics.dcInCurrentA = readSMCNumeric(key, validRange: 0.0...30.0)
+        }
+        if let key = activeDCInPowerKey {
+            metrics.dcInPowerWatts = readSMCNumeric(key, validRange: 0.0...500.0)
+        } else if let v = metrics.dcInVoltageV, let a = metrics.dcInCurrentA {
+            metrics.dcInPowerWatts = v * a
+        }
+
+        return metrics
     }
 
     // MARK: - IOHIDEventSystemClient Fallback
@@ -330,8 +709,15 @@ final class HardwareSensorsCollector {
                 hidBatterySensors.append(svc)
                 continue
             }
-            if lower.contains("tcal") || lower.contains("tdev") || lower.contains("charger")
-                || lower.contains("palm") || lower.contains("airflow") {
+            if lower.contains("palm") || lower.contains("enclosure") || lower.contains("skin") {
+                hidEnclosureSensors.append(svc)
+                continue
+            }
+            if lower.contains("airflow") || lower.contains("ambient") {
+                hidAmbientSensors.append(svc)
+                continue
+            }
+            if lower.contains("tcal") || lower.contains("tdev") || lower.contains("charger") {
                 continue
             }
 
@@ -350,13 +736,16 @@ final class HardwareSensorsCollector {
     private func collectHIDTemperatures(
         needCPU: Bool,
         needGPU: Bool,
+        needSOC: Bool,
         needNAND: Bool,
-        needBattery: Bool
-    ) -> ThermalMetrics {
+        needBattery: Bool,
+        needEnclosure: Bool,
+        needAmbient: Bool
+    ) -> (cpu: Double?, gpu: Double?, soc: Double?, nand: Double?, battery: Double?, enclosure: Double?, ambient: Double?) {
         ensureHIDSensorsCached()
         guard let copyEvent = hidCopyEvent,
               let getFloat = hidGetFloat else {
-            return ThermalMetrics()
+            return (nil, nil, nil, nil, nil, nil, nil)
         }
 
         let kIOHIDEventTypeTemperature: Int64 = 15
@@ -377,17 +766,15 @@ final class HardwareSensorsCollector {
             return count > 0 ? sum / Double(count) : nil
         }
 
-        let cpuTemp: Double? = needCPU ? (readAverage(from: hidCPUSensors) ?? readAverage(from: hidSOCSensors)) : nil
+        let socTemp: Double? = (needSOC || needCPU) ? readAverage(from: hidSOCSensors) : nil
+        let cpuTemp: Double? = needCPU ? (readAverage(from: hidCPUSensors) ?? socTemp) : nil
         let gpuTemp: Double? = needGPU ? readAverage(from: hidGPUSensors) : nil
         let nandTemp: Double? = needNAND ? readAverage(from: hidNANDSensors) : nil
         let batTemp: Double? = needBattery ? readAverage(from: hidBatterySensors) : nil
+        let encTemp: Double? = needEnclosure ? readAverage(from: hidEnclosureSensors) : nil
+        let ambTemp: Double? = needAmbient ? readAverage(from: hidAmbientSensors) : nil
 
-        return ThermalMetrics(
-            cpuTemperatureC: cpuTemp,
-            gpuTemperatureC: gpuTemp,
-            nandTemperatureC: nandTemp,
-            batteryTemperatureC: batTemp
-        )
+        return (cpuTemp, gpuTemp, needSOC ? socTemp : nil, nandTemp, batTemp, encTemp, ambTemp)
     }
 
     // MARK: - GPU
@@ -440,17 +827,237 @@ final class HardwareSensorsCollector {
                 let inUse = (perf["In use system memory"] as? NSNumber)?.uint64Value
                     ?? (perf["vramUsedBytes"] as? NSNumber)?.uint64Value ?? 0
                 let alloc = (perf["Alloc system memory"] as? NSNumber)?.uint64Value ?? inUse
+                let pbSize = (perf["Allocated PB Size"] as? NSNumber)?.uint64Value ?? 0
+                let recCount = (perf["recoveryCount"] as? NSNumber)?.intValue ?? 0
+                let splitCount = (perf["SplitSceneCount"] as? NSNumber)?.intValue ?? 0
 
                 metrics.utilizationPercent = max(metrics.utilizationPercent, min(100, devUtil))
                 metrics.rendererPercent = max(metrics.rendererPercent, min(100, rendUtil))
                 metrics.tilerPercent = max(metrics.tilerPercent, min(100, tilerUtil))
                 metrics.inUseMemoryBytes = max(metrics.inUseMemoryBytes, inUse)
                 metrics.allocMemoryBytes = max(metrics.allocMemoryBytes, alloc)
+                metrics.allocatedPBBytes = max(metrics.allocatedPBBytes, pbSize)
+                metrics.recoveryCount = max(metrics.recoveryCount, recCount)
+                metrics.splitSceneCount = max(metrics.splitSceneCount, splitCount)
             }
             IOObjectRelease(service)
             service = IOIteratorNext(iterator)
         }
+
+        // Apple Silicon IOReport 进阶 GPU 遥测（实时功耗 W + 实时/峰值频率 MHz，免 root）
+        let ior = collectIOReportGPU()
+        metrics.powerWatts = ior.powerWatts
+        metrics.frequencyMHz = ior.frequencyMHz
+        metrics.maxFrequencyMHz = ior.maxFrequencyMHz
+
         return metrics
+    }
+
+    private static func loadGPUFreqTableMHz() -> [Double] {
+        guard let matching = IOServiceMatching("AppleARMIODevice") else { return [] }
+        var iter: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iter) == KERN_SUCCESS else { return [] }
+        defer { IOObjectRelease(iter) }
+
+        var svc = IOIteratorNext(iter)
+        while svc != 0 {
+            defer { IOObjectRelease(svc); svc = IOIteratorNext(iter) }
+            var nameBuf = [CChar](repeating: 0, count: 128)
+            IORegistryEntryGetName(svc, &nameBuf)
+            if String(cString: nameBuf) == "pmgr" {
+                for propKey in ["voltage-states9-sram", "voltage-states9"] {
+                    if let data = IORegistryEntryCreateCFProperty(svc, propKey as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Data,
+                       data.count >= 8 {
+                        var freqs: [Double] = []
+                        let count = data.count / 8
+                        freqs.reserveCapacity(count)
+                        for i in 0..<count {
+                            let base = i * 8
+                            let hz = UInt32(data[base])
+                                | (UInt32(data[base + 1]) << 8)
+                                | (UInt32(data[base + 2]) << 16)
+                                | (UInt32(data[base + 3]) << 24)
+                            if hz > 0 {
+                                freqs.append(Double(hz) / 1_000_000.0)
+                            }
+                        }
+                        if !freqs.isEmpty {
+                            return freqs
+                        }
+                    }
+                }
+            }
+        }
+        return []
+    }
+
+    private func ensureIOReportGPU() {
+        guard !iorInitialized else { return }
+        iorInitialized = true
+
+        gpuFreqTableMHz = Self.loadGPUFreqTableMHz()
+        guard let handle = dlopen("/usr/lib/libIOReport.dylib", RTLD_LAZY) else { return }
+        iorHandle = handle
+
+        guard let copySym = dlsym(handle, "IOReportCopyChannelsInGroup"),
+              let mergeSym = dlsym(handle, "IOReportMergeChannels"),
+              let subSym = dlsym(handle, "IOReportCreateSubscription"),
+              let samplesSym = dlsym(handle, "IOReportCreateSamples"),
+              let deltaSym = dlsym(handle, "IOReportCreateSamplesDelta"),
+              let iterSym = dlsym(handle, "IOReportIterate"),
+              let groupSym = dlsym(handle, "IOReportChannelGetGroup"),
+              let subGroupSym = dlsym(handle, "IOReportChannelGetSubGroup"),
+              let nameSym = dlsym(handle, "IOReportChannelGetChannelName"),
+              let unitSym = dlsym(handle, "IOReportChannelGetUnitLabel"),
+              let intSym = dlsym(handle, "IOReportSimpleGetIntegerValue"),
+              let stateCntSym = dlsym(handle, "IOReportStateGetCount"),
+              let stateNameSym = dlsym(handle, "IOReportStateGetNameForIndex"),
+              let stateResSym = dlsym(handle, "IOReportStateGetResidency") else {
+            return
+        }
+
+        let copyChannels = unsafeBitCast(copySym, to: IOReportCopyChannelsInGroupFunc.self)
+        let mergeChannels = unsafeBitCast(mergeSym, to: IOReportMergeChannelsFunc.self)
+        let createSub = unsafeBitCast(subSym, to: IOReportCreateSubscriptionFunc.self)
+
+        iorCreateSamples = unsafeBitCast(samplesSym, to: IOReportCreateSamplesFunc.self)
+        iorCreateDelta = unsafeBitCast(deltaSym, to: IOReportCreateSamplesDeltaFunc.self)
+        iorIterate = unsafeBitCast(iterSym, to: IOReportIterateFunc.self)
+        iorGetGroup = unsafeBitCast(groupSym, to: IOReportGetStringFunc.self)
+        iorGetSubGroup = unsafeBitCast(subGroupSym, to: IOReportGetStringFunc.self)
+        iorGetName = unsafeBitCast(nameSym, to: IOReportGetStringFunc.self)
+        iorGetUnit = unsafeBitCast(unitSym, to: IOReportGetStringFunc.self)
+        iorGetSimpleInt = unsafeBitCast(intSym, to: IOReportGetSimpleIntFunc.self)
+        iorGetStateCount = unsafeBitCast(stateCntSym, to: IOReportGetStateCountFunc.self)
+        iorGetStateName = unsafeBitCast(stateNameSym, to: IOReportGetStateNameFunc.self)
+        iorGetStateResidency = unsafeBitCast(stateResSym, to: IOReportGetStateResidencyFunc.self)
+
+        let energyCh = copyChannels("Energy Model" as CFString, nil, 0, 0, 0)?.takeRetainedValue()
+        let gpuCh = copyChannels("GPU Stats" as CFString, nil, 0, 0, 0)?.takeRetainedValue()
+        guard let base = energyCh ?? gpuCh,
+              let merged = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, base) else {
+            return
+        }
+        if let energyCh, let gpuCh {
+            _ = energyCh
+            mergeChannels(merged, gpuCh, nil)
+        }
+
+        var subbed: Unmanaged<CFMutableDictionary>?
+        guard let sub = createSub(nil, merged, &subbed, 0, nil),
+              let subDict = subbed?.takeRetainedValue() else {
+            return
+        }
+        iorSubscription = sub
+        iorSubbedChannels = subDict
+    }
+
+    private func collectIOReportGPU() -> (powerWatts: Double?, frequencyMHz: Double?, maxFrequencyMHz: Double?) {
+        ensureIOReportGPU()
+        let maxFreq = gpuFreqTableMHz.last
+        guard let sub = iorSubscription,
+              let subDict = iorSubbedChannels,
+              let createSamples = iorCreateSamples,
+              let createDelta = iorCreateDelta,
+              let iterate = iorIterate,
+              let getGroup = iorGetGroup,
+              let getSubGroup = iorGetSubGroup,
+              let getName = iorGetName,
+              let getUnit = iorGetUnit,
+              let getSimpleInt = iorGetSimpleInt,
+              let getStateCount = iorGetStateCount,
+              let getStateName = iorGetStateName,
+              let getStateResidency = iorGetStateResidency else {
+            return (cachedGPUPowerWatts, cachedGPUFreqMHz, maxFreq)
+        }
+
+        let now = Date().timeIntervalSinceReferenceDate
+        guard let prev = lastIOReportSample else {
+            lastIOReportSample = createSamples(sub, subDict, nil)?.takeRetainedValue()
+            lastIOReportTime = now
+            return (cachedGPUPowerWatts, cachedGPUFreqMHz, maxFreq)
+        }
+
+        let dt = now - lastIOReportTime
+        if dt < 0.15 {
+            return (cachedGPUPowerWatts, cachedGPUFreqMHz, maxFreq)
+        }
+
+        guard let cur = createSamples(sub, subDict, nil)?.takeRetainedValue() else {
+            return (cachedGPUPowerWatts, cachedGPUFreqMHz, maxFreq)
+        }
+        lastIOReportSample = cur
+        lastIOReportTime = now
+
+        guard let delta = createDelta(prev, cur, nil)?.takeRetainedValue() else {
+            return (cachedGPUPowerWatts, cachedGPUFreqMHz, maxFreq)
+        }
+
+        var gpuEnergyJoules: Double? = nil
+        var fallbackGPU0Joules: Double? = nil
+        var measuredFreqMHz: Double? = nil
+        let freqs = gpuFreqTableMHz
+
+        iterate(delta) { ch in
+            let group = (getGroup(ch)?.takeUnretainedValue() as String?) ?? ""
+            let subGroup = (getSubGroup(ch)?.takeUnretainedValue() as String?) ?? ""
+            let name = (getName(ch)?.takeUnretainedValue() as String?) ?? ""
+
+            if group == "Energy Model" {
+                if name == "GPU Energy" || name == "GPU0" {
+                    let raw = getSimpleInt(ch, 0)
+                    if raw >= 0 {
+                        let unit = ((getUnit(ch)?.takeUnretainedValue() as String?) ?? "").trimmingCharacters(in: .whitespaces)
+                        let scale: Double
+                        switch unit {
+                        case "nJ": scale = 1e-9
+                        case "uJ", "µJ": scale = 1e-6
+                        case "mJ": scale = 1e-3
+                        case "J": scale = 1.0
+                        default: scale = 1e-3
+                        }
+                        let joules = Double(raw) * scale
+                        if name == "GPU Energy" {
+                            gpuEnergyJoules = joules
+                        } else if fallbackGPU0Joules == nil || joules > 0 {
+                            fallbackGPU0Joules = joules
+                        }
+                    }
+                }
+            } else if subGroup == "GPU Performance States" && name == "GPUPH" && !freqs.isEmpty {
+                let count = getStateCount(ch)
+                var activeRes: Double = 0
+                var weightedFreq: Double = 0
+                for idx in 0..<count {
+                    let stateName = (getStateName(ch, idx)?.takeUnretainedValue() as String?) ?? ""
+                    let res = Double(max(0, getStateResidency(ch, idx)))
+                    guard res > 0 else { continue }
+                    if stateName.hasPrefix("P"), let pNum = Int(stateName.dropFirst()), pNum >= 1 {
+                        let fIdx = min(freqs.count - 1, pNum - 1)
+                        activeRes += res
+                        weightedFreq += res * freqs[fIdx]
+                    }
+                }
+                if activeRes > 0 {
+                    measuredFreqMHz = weightedFreq / activeRes
+                } else {
+                    measuredFreqMHz = 0
+                }
+            }
+            return 0
+        }
+
+        if let joules = gpuEnergyJoules ?? fallbackGPU0Joules {
+            let watts = max(0, joules / dt)
+            if watts.isFinite && watts < 300.0 {
+                cachedGPUPowerWatts = watts
+            }
+        }
+        if let f = measuredFreqMHz, f.isFinite {
+            cachedGPUFreqMHz = f
+        }
+
+        return (cachedGPUPowerWatts, cachedGPUFreqMHz, maxFreq)
     }
 
     // MARK: - Battery

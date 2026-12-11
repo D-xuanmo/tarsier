@@ -169,7 +169,65 @@ private struct MainSidebarRailView: View {
                     .padding(.top, 4)
                     .padding(.bottom, 12)
                 }
+                .frame(maxHeight: .infinity)
+
+                sidebarFooter
             }
+        }
+    }
+
+    private var sidebarFooter: some View {
+        VStack(spacing: 0) {
+            Rectangle()
+                .fill(TarsierPalette.hairline)
+                .frame(height: 1)
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: "clock")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.tertiary)
+                        .frame(width: 12)
+                    Text(L10n.t("已开机", "Uptime"))
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                    Text(verbatim: uptimeText)
+                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(.primary.opacity(0.78))
+                        .lineLimit(1)
+                }
+                .help(L10n.t("自上次开机以来的累计运行时间", "Elapsed time since last system boot"))
+
+                HStack(spacing: 6) {
+                    Image(systemName: "info.circle")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.tertiary)
+                        .frame(width: 12)
+                    Text(L10n.t("版本", "Version"))
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                    HStack(spacing: 4) {
+                        if updateManager.shouldShowUpdateDot {
+                            Circle()
+                                .fill(TarsierPalette.update)
+                                .frame(width: 5, height: 5)
+                        }
+                        Text(verbatim: "v\(updateManager.currentVersion)")
+                            .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    monitor.selectNav(.settings)
+                }
+                .help(L10n.t("当前软件版本，点击前往设置检查更新", "Current app version — click to open Settings"))
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
         }
     }
 
@@ -262,6 +320,13 @@ private struct MainSidebarRailView: View {
     }
 
     // MARK: - Helpers
+
+    private var uptimeText: String {
+        let seconds = monitor.cpu.uptimeSeconds > 0
+            ? monitor.cpu.uptimeSeconds
+            : ProcessInfo.processInfo.systemUptime
+        return UptimeFormat.formatted(seconds)
+    }
 
     private var chipBrief: String {
         let cores = monitor.cpu.resolvedTotalCoreCount

@@ -5,13 +5,15 @@ enum PopoverTab: String, CaseIterable {
     case procs = "Top 进程"
     case ports = "监听端口"
     case locks = "文件查占用"
+    case thermal = "温控"
 
     @MainActor
     var localizedTitle: String {
         switch self {
         case .procs: return L10n.t("Top 进程", "Processes")
         case .ports: return L10n.t("监听端口", "Ports")
-        case .locks: return L10n.t("文件查占用", "File Locks")
+        case .locks: return L10n.t("文件查占用", "Locks")
+        case .thermal: return L10n.t("温控", "Thermals")
         }
     }
 }
@@ -75,7 +77,7 @@ struct MenuBarPopoverView: View {
             Divider().opacity(0.45)
             footerBar
         }
-        .frame(width: 416, height: 610)
+        .frame(width: 416, height: 742)
         .background(TarsierPalette.popoverBackdropScrim.ignoresSafeArea())
         .environment(\.locale, settings.locale)
         .onAppear {
@@ -253,11 +255,12 @@ struct MenuBarPopoverView: View {
         .padding(.vertical, 10)
     }
 
-    // MARK: - 2x3 Hardware Grid
+    // MARK: - 2x3 Hardware Grid + Compact Thermal Bar
 
     private var hardwareGrid: some View {
         let cols = [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)]
-        return LazyVGrid(columns: cols, spacing: 8) {
+        return VStack(spacing: 8) {
+            LazyVGrid(columns: cols, spacing: 8) {
             // 1. CPU
             miniCard(tab: .cpu) {
                 HStack {
@@ -415,8 +418,106 @@ struct MenuBarPopoverView: View {
                     ? monitor.battery.powerTooltipText
                     : L10n.t("交流电供电（无内置电池）", "AC powered (no internal battery)")
             )
+            }
+
+            popoverThermalStrip
         }
         .padding(12)
+    }
+
+    private var popoverThermalStrip: some View {
+        let thermal = monitor.thermal
+        let fans = thermal.fans
+        let hasFans = !fans.isEmpty
+        let hasManual = thermal.hasManualFanMode
+        let anyRunning = fans.contains { $0.currentRPM >= 50 }
+        let isHovered = hoveredCard == .thermal
+        let fillColor: Color = colorScheme == .dark
+            ? Color.white.opacity(isHovered ? 0.085 : 0.055)
+            : Color.white.opacity(isHovered ? 0.85 : 0.62)
+        let borderColor: Color = colorScheme == .dark
+            ? Color.white.opacity(isHovered ? 0.16 : 0.09)
+            : Color.black.opacity(isHovered ? 0.11 : 0.065)
+
+        let tempSummary: String = {
+            var parts: [String] = []
+            if let cpuT = thermal.cpuTemperatureC {
+                parts.append(String(format: "CPU %.0f°C", cpuT))
+            }
+            if let gpuT = thermal.gpuTemperatureC {
+                parts.append(String(format: "GPU %.0f°C", gpuT))
+            }
+            if let sysW = thermal.systemPowerWatts {
+                parts.append(String(format: "%.1fW", sysW))
+            }
+            if parts.isEmpty {
+                return thermal.thermalPressure.localizedTitle
+            }
+            return parts.joined(separator: " · ")
+        }()
+
+        let fanSummary: String = {
+            if fans.count >= 2 {
+                return "\(Int(round(max(0, fans[0].currentRPM)))) / \(Int(round(max(0, fans[1].currentRPM)))) RPM"
+            }
+            if let first = fans.first {
+                return "\(Int(round(max(0, first.currentRPM)))) RPM"
+            }
+            return L10n.t("被动散热", "Fanless")
+        }()
+
+        return Button {
+            onOpenMainWindow(.performance, .thermal)
+        } label: {
+            HStack(spacing: 7) {
+                Image(systemName: anyRunning ? "fanblades.fill" : "fanblades")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(hasManual ? TarsierPalette.warning : (anyRunning ? TarsierPalette.thermal : .secondary))
+
+                Text(L10n.t("散热", "Thermal"))
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+
+                Text(verbatim: tempSummary)
+                    .font(.system(size: 11, weight: .medium).monospacedDigit())
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+
+                Spacer(minLength: 4)
+
+                if hasManual {
+                    Text(L10n.t("手动", "Manual"))
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(TarsierPalette.warning)
+                        .padding(.horizontal, 4.5)
+                        .padding(.vertical, 1)
+                        .background(TarsierPalette.warning.opacity(0.14), in: Capsule())
+                }
+
+                Text(verbatim: fanSummary)
+                    .font(.system(size: 11, weight: .bold).monospacedDigit())
+                    .foregroundStyle(hasManual ? TarsierPalette.warning : (hasFans && anyRunning ? TarsierPalette.thermal : .secondary))
+                    .lineLimit(1)
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(fillColor, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(borderColor, lineWidth: 0.75)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            hoveredCard = hovering ? .thermal : (hoveredCard == .thermal ? nil : hoveredCard)
+        }
+        .help(L10n.t("点击打开散热与传感器面板", "Click to open Thermal & Sensors"))
     }
 
     private func miniCard<Content: View>(tab: PerformanceSubTab, @ViewBuilder content: () -> Content) -> some View {
@@ -504,6 +605,8 @@ struct MenuBarPopoverView: View {
                         popoverPortsList
                     case .locks:
                         popoverFileLocksPane
+                    case .thermal:
+                        popoverThermalPane
                     }
                 }
                 .padding(.horizontal, 10)
@@ -730,6 +833,80 @@ struct MenuBarPopoverView: View {
                 }
             }
         }
+    }
+
+    private var popoverThermalPane: some View {
+        let thermal = monitor.thermal
+        let fans = thermal.fans
+        let hasManual = thermal.hasManualFanMode
+
+        return VStack(spacing: 7) {
+            MacThermalChassisView(
+                thermal: thermal,
+                isLaptop: monitor.battery.isPresent,
+                compact: true
+            )
+
+            if !fans.isEmpty {
+                Divider().opacity(0.45)
+
+                HStack(spacing: 5) {
+                    Text(L10n.t("风扇", "Fan"))
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+
+                    ForEach(FanControlPreset.allCases) { preset in
+                        let isSelected: Bool = {
+                            if preset == .auto { return !hasManual }
+                            guard hasManual,
+                                  let targetPct = preset.speedPercent,
+                                  let manualFan = fans.first(where: \.isManualMode),
+                                  let target = manualFan.targetRPM else { return false }
+                            let mn = max(500.0, manualFan.minRPM ?? 1200.0)
+                            let mx = max(mn + 1.0, manualFan.maxRPM ?? 6000.0)
+                            let pct = ((target - mn) / (mx - mn)) * 100.0
+                            return abs(pct - targetPct) <= 4.5
+                        }()
+                        let activeTint: Color = (preset == .auto) ? TarsierPalette.battery : TarsierPalette.thermal
+                        Button {
+                            if preset == .auto && !hasManual { return }
+                            monitor.applyFanPreset(preset)
+                        } label: {
+                            Text(preset.localizedTitle)
+                                .font(.system(size: 10, weight: isSelected ? .semibold : .medium))
+                                .foregroundStyle(isSelected ? .white : .primary)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3.5)
+                                .background(
+                                    isSelected
+                                        ? activeTint
+                                        : (colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.055)),
+                                    in: RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(monitor.isUpdatingFanControl)
+                    }
+
+                    if monitor.isUpdatingFanControl {
+                        ProgressView().controlSize(.mini)
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+        .padding(10)
+        .background(
+            colorScheme == .dark ? Color.white.opacity(0.05) : Color.white.opacity(0.66),
+            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(
+                    colorScheme == .dark ? Color.white.opacity(0.09) : Color.black.opacity(0.065),
+                    lineWidth: 0.75
+                )
+        )
     }
 
     // MARK: - Footer

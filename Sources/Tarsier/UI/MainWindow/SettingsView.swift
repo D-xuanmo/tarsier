@@ -107,6 +107,13 @@ struct SettingsView: View {
                             subtitle: L10n.t("剩余电量百分比", "Remaining battery percentage"),
                             isOn: guardedMenuBarBinding(\.showMenuBarBattery)
                         )
+                        menuBarToggleTile(
+                            icon: "fanblades",
+                            accent: TarsierPalette.thermal,
+                            title: L10n.t("风扇转速", "Fan Speed"),
+                            subtitle: L10n.t("双行上下显示实时 RPM", "Stacked dual-line live RPM"),
+                            isOn: guardedMenuBarBinding(\.showMenuBarFan)
+                        )
                     }
                     .onChangeCompat(of: settings.showMenuBarIcon) { _ in monitor.onMenuBarLayoutChange?() }
                     .onChangeCompat(of: settings.animateMenuBarIcon) { _ in monitor.onMenuBarLayoutChange?() }
@@ -123,6 +130,10 @@ struct SettingsView: View {
                     }
                     .onChangeCompat(of: settings.showMenuBarBattery) { enabled in
                         if enabled { monitor.sampleNow(forceAll: true) }
+                        monitor.onMenuBarLayoutChange?()
+                    }
+                    .onChangeCompat(of: settings.showMenuBarFan) { enabled in
+                        if enabled { monitor.refreshThermalNow() }
                         monitor.onMenuBarLayoutChange?()
                     }
                 }
@@ -785,6 +796,7 @@ struct SettingsView: View {
                 if !newValue && settings[keyPath: keyPath] {
                     let hasTemp = monitor.cpu.temperatureC != nil
                     let hasBattery = monitor.battery.isPresent
+                    let hasFans = monitor.thermal.hasFans
                     let icon = (keyPath == \.showMenuBarIcon) ? false : settings.showMenuBarIcon
                     let spark = (keyPath == \.showMenuBarSparkline) ? false : settings.showMenuBarSparkline
                     let cpu = (keyPath == \.showMenuBarCPU) ? false : settings.showMenuBarCPU
@@ -792,7 +804,8 @@ struct SettingsView: View {
                     let mem = (keyPath == \.showMenuBarMemory) ? false : settings.showMenuBarMemory
                     let net = (keyPath == \.showMenuBarNetwork) ? false : settings.showMenuBarNetwork
                     let bat = ((keyPath == \.showMenuBarBattery) ? false : settings.showMenuBarBattery) && hasBattery
-                    if !(icon || spark || cpu || temp || mem || net || bat) {
+                    let fan = ((keyPath == \.showMenuBarFan) ? false : settings.showMenuBarFan) && hasFans
+                    if !(icon || spark || cpu || temp || mem || net || bat || fan) {
                         monitor.showToast(L10n.t("菜单栏至少需保留一项可见内容", "Keep at least one visible item in the menu bar"))
                         return
                     }
@@ -909,7 +922,7 @@ private struct SettingsMenuBarLivePreview: View {
     @State private var previewPeekTask: Task<Void, Never>?
 
     private var shouldShowPreviewIcon: Bool {
-        settings.effectiveShowMenuBarIcon(hasTemperature: true, hasBattery: true)
+        settings.effectiveShowMenuBarIcon(hasTemperature: true, hasBattery: true, hasFans: true)
     }
 
     private var isAlertState: Bool {
@@ -975,6 +988,16 @@ private struct SettingsMenuBarLivePreview: View {
                     if settings.showMenuBarBattery {
                         Text("\(monitor.battery.isPresent ? monitor.battery.percentage : 100)%")
                             .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                    }
+
+                    if settings.showMenuBarFan {
+                        let previewFans: [FanSensorMetrics] = monitor.thermal.hasFans
+                            ? monitor.thermal.fans
+                            : [
+                                FanSensorMetrics(index: 0, currentRPM: 1850),
+                                FanSensorMetrics(index: 1, currentRPM: 1920)
+                            ]
+                        MenuBarFanSpeedView(fans: previewFans)
                     }
                 }
                 .padding(.horizontal, 12)

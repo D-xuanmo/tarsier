@@ -34,6 +34,7 @@ final class AppSettings: ObservableObject {
     @Published var showMenuBarMemory: Bool { didSet { defaults.set(showMenuBarMemory, forKey: "mb_mem") } }
     @Published var showMenuBarNetwork: Bool { didSet { defaults.set(showMenuBarNetwork, forKey: "mb_net") } }
     @Published var showMenuBarBattery: Bool { didSet { defaults.set(showMenuBarBattery, forKey: "mb_bat") } }
+    @Published var showMenuBarFan: Bool { didSet { defaults.set(showMenuBarFan, forKey: "mb_fan") } }
 
     @Published var appearanceMode: AppAppearanceMode {
         didSet {
@@ -80,6 +81,7 @@ final class AppSettings: ObservableObject {
         self.showMenuBarMemory = defaults.object(forKey: "mb_mem") as? Bool ?? true
         self.showMenuBarNetwork = defaults.object(forKey: "mb_net") as? Bool ?? true
         self.showMenuBarBattery = defaults.object(forKey: "mb_bat") as? Bool ?? false
+        self.showMenuBarFan = defaults.object(forKey: "mb_fan") as? Bool ?? true
         if let rawAppearance = defaults.string(forKey: "appearance_mode"),
            let mode = AppAppearanceMode(rawValue: rawAppearance) {
             self.appearanceMode = mode
@@ -109,20 +111,21 @@ final class AppSettings: ObservableObject {
         }
     }
 
-    func hasVisibleMenuBarMetric(hasTemperature: Bool, hasBattery: Bool) -> Bool {
+    func hasVisibleMenuBarMetric(hasTemperature: Bool, hasBattery: Bool, hasFans: Bool = false) -> Bool {
         showMenuBarSparkline
             || showMenuBarCPU
             || (showMenuBarTemp && hasTemperature)
             || showMenuBarMemory
             || showMenuBarNetwork
             || (showMenuBarBattery && hasBattery)
+            || (showMenuBarFan && hasFans)
     }
 
-    func effectiveShowMenuBarIcon(hasTemperature: Bool, hasBattery: Bool) -> Bool {
-        showMenuBarIcon || !hasVisibleMenuBarMetric(hasTemperature: hasTemperature, hasBattery: hasBattery)
+    func effectiveShowMenuBarIcon(hasTemperature: Bool, hasBattery: Bool, hasFans: Bool = false) -> Bool {
+        showMenuBarIcon || !hasVisibleMenuBarMetric(hasTemperature: hasTemperature, hasBattery: hasBattery, hasFans: hasFans)
     }
 
-    func visibleMenuBarItemCount(hasTemperature: Bool, hasBattery: Bool) -> Int {
+    func visibleMenuBarItemCount(hasTemperature: Bool, hasBattery: Bool, hasFans: Bool = false) -> Int {
         var count = 0
         if showMenuBarIcon { count += 1 }
         if showMenuBarSparkline { count += 1 }
@@ -131,18 +134,42 @@ final class AppSettings: ObservableObject {
         if showMenuBarMemory { count += 1 }
         if showMenuBarNetwork { count += 1 }
         if showMenuBarBattery && hasBattery { count += 1 }
+        if showMenuBarFan && hasFans { count += 1 }
         return count
     }
 
-    func applyAppearance() {
+    static let appearanceDidChangeNotification = Notification.Name("TarsierAppearanceDidChange")
+
+    /// 解析当前生效的 NSAppearance（供 NSPopover 等不会自动继承 NSApp.appearance 的浮窗同步外观）
+    var resolvedNSAppearance: NSAppearance {
+        let app = NSApp ?? NSApplication.shared
         switch appearanceMode {
         case .system:
-            NSApp.appearance = nil
+            let matched = app.effectiveAppearance.bestMatch(from: [
+                .accessibilityHighContrastDarkAqua,
+                .accessibilityHighContrastAqua,
+                .darkAqua,
+                .aqua
+            ]) ?? .aqua
+            return NSAppearance(named: matched) ?? app.effectiveAppearance
         case .light:
-            NSApp.appearance = NSAppearance(named: .aqua)
+            return NSAppearance(named: .aqua) ?? app.effectiveAppearance
         case .dark:
-            NSApp.appearance = NSAppearance(named: .darkAqua)
+            return NSAppearance(named: .darkAqua) ?? app.effectiveAppearance
         }
+    }
+
+    func applyAppearance() {
+        let app = NSApp ?? NSApplication.shared
+        switch appearanceMode {
+        case .system:
+            app.appearance = nil
+        case .light:
+            app.appearance = NSAppearance(named: .aqua)
+        case .dark:
+            app.appearance = NSAppearance(named: .darkAqua)
+        }
+        NotificationCenter.default.post(name: Self.appearanceDidChangeNotification, object: self)
     }
 
     private func saveRules() {

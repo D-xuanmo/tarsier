@@ -306,6 +306,12 @@ struct NetworkMetrics: Sendable {
     }
 }
 
+struct GPUThermalZone: Identifiable, Sendable, Equatable {
+    var id: String
+    var index: Int
+    var temperatureC: Double
+}
+
 struct GPUMetrics: Sendable {
     var modelName: String = "Apple GPU"
     var coreCount: Int? = nil
@@ -314,7 +320,14 @@ struct GPUMetrics: Sendable {
     var tilerPercent: Double = 0
     var inUseMemoryBytes: UInt64 = 0
     var allocMemoryBytes: UInt64 = 0
+    var allocatedPBBytes: UInt64 = 0
+    var recoveryCount: Int = 0
+    var splitSceneCount: Int = 0
     var temperatureC: Double? = nil
+    var powerWatts: Double? = nil
+    var frequencyMHz: Double? = nil
+    var maxFrequencyMHz: Double? = nil
+    var zoneTemperatures: [GPUThermalZone] = []
 }
 
 enum BatteryCondition: Equatable, Sendable {
@@ -435,6 +448,166 @@ struct BatteryMetrics: Sendable {
     }
 }
 
+// MARK: - Thermal, Fans & Hardware Sensors (Read-Only)
+
+enum SystemThermalPressure: Int, Sendable, Equatable {
+    case nominal = 0
+    case fair = 1
+    case serious = 2
+    case critical = 3
+
+    init(processInfoState: ProcessInfo.ThermalState) {
+        switch processInfoState {
+        case .nominal: self = .nominal
+        case .fair: self = .fair
+        case .serious: self = .serious
+        case .critical: self = .critical
+        @unknown default: self = .nominal
+        }
+    }
+
+    @MainActor
+    var localizedTitle: String {
+        switch self {
+        case .nominal: return L10n.t("正常", "Nominal")
+        case .fair: return L10n.t("轻微升温", "Fair")
+        case .serious: return L10n.t("高温预警", "Serious")
+        case .critical: return L10n.t("过热降频", "Critical")
+        }
+    }
+
+    @MainActor
+    var localizedDescription: String {
+        switch self {
+        case .nominal:
+            return L10n.t("系统散热充裕，未触发热节流", "Thermal headroom is normal; no throttling")
+        case .fair:
+            return L10n.t("温度略有上升，风扇可能开始提速", "Temperature slightly elevated; fans may ramp up")
+        case .serious:
+            return L10n.t("散热压力较高，系统可能主动限制后台性能", "High thermal load; system may throttle background work")
+        case .critical:
+            return L10n.t("触发严重过热保护，处理器已主动降频降温", "Critical thermal state; CPU/GPU performance is throttled")
+        }
+    }
+}
+
+struct FanSensorMetrics: Identifiable, Sendable, Equatable {
+    var id: Int { index }
+    var index: Int
+    var rawName: String? = nil
+    var currentRPM: Double = 0
+    var minRPM: Double? = nil
+    var maxRPM: Double? = nil
+    var targetRPM: Double? = nil
+    var isManualMode: Bool = false
+
+    var speedRatio: Double {
+        guard let maxRPM, maxRPM > 0 else { return 0 }
+        return min(1.0, max(0.0, currentRPM / maxRPM))
+    }
+
+    var speedPercentage: Int {
+        Int(round(speedRatio * 100.0))
+    }
+
+    @MainActor
+    var localizedName: String {
+        if let rawName = rawName?.trimmingCharacters(in: .whitespacesAndNewlines), !rawName.isEmpty {
+            let lower = rawName.lowercased()
+            if lower.contains("left") {
+                return L10n.t("左侧风扇", "Left Fan")
+            }
+            if lower.contains("right") {
+                return L10n.t("右侧风扇", "Right Fan")
+            }
+            if lower.contains("exhaust") {
+                return L10n.t("主排风风扇", "Exhaust Fan")
+            }
+            if lower.contains("main") {
+                return L10n.t("主风扇", "Main Fan")
+            }
+            return rawName
+        }
+        return L10n.t("风扇 \(index + 1)", "Fan \(index + 1)")
+    }
+}
+
+enum TemperatureSensorCategory: String, Sendable, Equatable {
+    case cpu
+    case gpu
+    case soc
+    case nand
+    case battery
+    case enclosure
+    case ambient
+    case power
+    case other
+
+    @MainActor
+    var localizedName: String {
+        switch self {
+        case .cpu: return "CPU"
+        case .gpu: return "GPU"
+        case .soc: return L10n.t("SoC / 主板", "SoC / Board")
+        case .nand: return L10n.t("SSD 存储", "SSD / NAND")
+        case .battery: return L10n.t("电池", "Battery")
+        case .enclosure: return L10n.t("机身 / 掌托", "Enclosure")
+        case .ambient: return L10n.t("进风 / 环境", "Airflow / Ambient")
+        case .power: return L10n.t("电源管理", "Power / PMU")
+        case .other: return L10n.t("其他", "Other")
+        }
+    }
+}
+
+struct TemperatureSensorItem: Identifiable, Sendable, Equatable {
+    var id: String
+    var category: TemperatureSensorCategory
+    var nameZh: String
+    var nameEn: String
+    var temperatureC: Double
+    var source: String
+
+    @MainActor
+    var localizedName: String {
+        L10n.t(nameZh, nameEn)
+    }
+}
+
+struct ThermalMetrics: Sendable {
+    var cpuTemperatureC: Double? = nil
+    var gpuTemperatureC: Double? = nil
+    var nandTemperatureC: Double? = nil
+    var batteryTemperatureC: Double? = nil
+    var socTemperatureC: Double? = nil
+    var enclosureTemperatureC: Double? = nil
+    var ambientTemperatureC: Double? = nil
+    var fans: [FanSensorMetrics] = []
+    var thermalPressure: SystemThermalPressure = .nominal
+    var systemPowerWatts: Double? = nil
+    var dcInPowerWatts: Double? = nil
+    var dcInVoltageV: Double? = nil
+    var dcInCurrentA: Double? = nil
+    var temperatureSensors: [TemperatureSensorItem] = []
+    var gpuZoneTemperatures: [GPUThermalZone] = []
+    var hasSMCConnection: Bool = false
+
+    var hasFans: Bool { !fans.isEmpty }
+
+    var hasManualFanMode: Bool {
+        fans.contains(where: \.isManualMode)
+    }
+
+    var maxFanRPM: Double {
+        fans.map(\.currentRPM).max() ?? 0
+    }
+
+    var highestTemperatureC: Double? {
+        let vals = temperatureSensors.map(\.temperatureC)
+        if let maxVal = vals.max() { return maxVal }
+        return [cpuTemperatureC, gpuTemperatureC, socTemperatureC, nandTemperatureC, batteryTemperatureC].compactMap { $0 }.max()
+    }
+}
+
 // MARK: - Process Models
 
 enum ProcessArchitecture: String, Sendable, CaseIterable {
@@ -494,7 +667,7 @@ enum AppEnergyScope: String, CaseIterable {
     }
 }
 
-struct AppEnergyItem: Identifiable, Sendable {
+struct AppEnergyItem: Identifiable, Equatable, Sendable {
     var id: String { groupKey }
     var groupKey: String
     var appName: String
@@ -797,5 +970,20 @@ enum EnergyFormat {
         } else {
             return "0/s"
         }
+    }
+}
+
+enum UptimeFormat {
+    @MainActor
+    static func formatted(_ seconds: TimeInterval) -> String {
+        let total = max(0, Int(seconds))
+        let days = total / 86400
+        let hours = (total % 86400) / 3600
+        let mins = (total % 3600) / 60
+        let secs = total % 60
+        if days > 0 {
+            return L10n.format("%d天 %02d:%02d:%02d", "%dd %02d:%02d:%02d", days, hours, mins, secs)
+        }
+        return String(format: "%02d:%02d:%02d", hours, mins, secs)
     }
 }

@@ -69,7 +69,8 @@ final class MenuBarController: NSObject {
         let settings = AppSettings.shared
         let hasTemp = monitor.cpu.temperatureC != nil
         let hasBattery = monitor.battery.isPresent
-        let iconVisible = settings.effectiveShowMenuBarIcon(hasTemperature: hasTemp, hasBattery: hasBattery)
+        let hasFans = monitor.thermal.hasFans
+        let iconVisible = settings.effectiveShowMenuBarIcon(hasTemperature: hasTemp, hasBattery: hasBattery, hasFans: hasFans)
         eyeAnimator.setActive(visible: iconVisible, animationsEnabled: settings.animateMenuBarIcon)
         let isAlert = monitor.cpu.totalUsage >= 85.0 || (monitor.cpu.temperatureC ?? 0) >= 82.0
         eyeAnimator.updateMetrics(cpuUsage: monitor.cpu.totalUsage, isAlert: isAlert)
@@ -110,7 +111,8 @@ final class MenuBarController: NSObject {
         let monitor = SystemMonitor.shared
         guard settings.effectiveShowMenuBarIcon(
             hasTemperature: monitor.cpu.temperatureC != nil,
-            hasBattery: monitor.battery.isPresent
+            hasBattery: monitor.battery.isPresent,
+            hasFans: monitor.thermal.hasFans
         ) else { return }
 
         // 眼睛图标位于 button 左侧 4pt 内边距起宽 20pt，中心 X ≈ 14pt
@@ -202,7 +204,8 @@ private struct MenuBarStatusLabelView: View {
     private var shouldShowIcon: Bool {
         settings.effectiveShowMenuBarIcon(
             hasTemperature: monitor.cpu.temperatureC != nil,
-            hasBattery: monitor.battery.isPresent
+            hasBattery: monitor.battery.isPresent,
+            hasFans: monitor.thermal.hasFans
         )
     }
 
@@ -243,8 +246,49 @@ private struct MenuBarStatusLabelView: View {
                 Text("\(monitor.battery.percentage)%")
                     .font(.system(size: 11, weight: .medium).monospacedDigit())
             }
+
+            if settings.showMenuBarFan && monitor.thermal.hasFans {
+                MenuBarFanSpeedView(fans: monitor.thermal.fans)
+            }
         }
         .fixedSize()
+    }
+}
+
+struct MenuBarFanSpeedView: View {
+    let fans: [FanSensorMetrics]
+
+    var body: some View {
+        let hasManual = fans.contains(where: \.isManualMode)
+        let anyRunning = fans.contains { $0.currentRPM >= 50 }
+        let iconTint: Color = hasManual ? TarsierPalette.warning : (anyRunning ? .primary : .secondary)
+
+        HStack(spacing: 3) {
+            Image(systemName: anyRunning ? "fanblades.fill" : "fanblades")
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(iconTint)
+
+            VStack(alignment: .trailing, spacing: -1.5) {
+                if fans.count >= 2 {
+                    fanLine(rpm: fans[0].currentRPM, isManual: fans[0].isManualMode)
+                    fanLine(rpm: fans[1].currentRPM, isManual: fans[1].isManualMode)
+                } else if let first = fans.first {
+                    fanLine(rpm: first.currentRPM, isManual: first.isManualMode)
+                    Text("RPM")
+                        .font(.system(size: 7.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+        }
+    }
+
+    private func fanLine(rpm: Double, isManual: Bool) -> some View {
+        let rounded = Int(round(max(0, rpm)))
+        return Text(verbatim: String(rounded))
+            .font(.system(size: 8.5, weight: .semibold).monospacedDigit())
+            .foregroundStyle(isManual ? TarsierPalette.warning : (rounded >= 50 ? .primary : .secondary))
+            .lineLimit(1)
     }
 }
 
