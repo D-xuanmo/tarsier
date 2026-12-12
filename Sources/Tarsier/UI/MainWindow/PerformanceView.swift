@@ -3116,14 +3116,19 @@ private struct AsyncAppIconView: View {
 }
 
 /// 两侧分栏等高布局：右侧定宽、左侧弹性铺满，自动对齐两者高度；空间过窄时自动切换为纵向堆叠
-private struct EqualHeightSplitRow: Layout {
+struct EqualHeightSplitRow: Layout {
     var trailingWidth: CGFloat
     var spacing: CGFloat = 12
     var minLeadingWidth: CGFloat = 340
 
+    private func resolvedWidth(_ width: CGFloat?) -> CGFloat {
+        guard let width, width.isFinite else { return minLeadingWidth + spacing + trailingWidth }
+        return max(0, width)
+    }
+
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         guard !subviews.isEmpty else { return .zero }
-        let totalWidth = proposal.width ?? (minLeadingWidth + trailingWidth + spacing)
+        let totalWidth = resolvedWidth(proposal.width)
 
         guard subviews.count == 2 else {
             var y: CGFloat = 0
@@ -3148,7 +3153,7 @@ private struct EqualHeightSplitRow: Layout {
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         guard !subviews.isEmpty else { return }
-        let totalWidth = bounds.width
+        let totalWidth = resolvedWidth(bounds.width)
 
         guard subviews.count == 2 else {
             var y = bounds.minY
@@ -3185,14 +3190,23 @@ private struct EqualHeightSplitRow: Layout {
 }
 
 /// 动态卡片网格布局：根据容器宽度自动计算列数（最多不超过卡片数），同行等高对齐，尾行不足自动平铺拉满不留白
-private struct AdaptiveCardGridLayout: Layout {
+struct AdaptiveCardGridLayout: Layout {
     var minCardWidth: CGFloat = 330
     var spacing: CGFloat = 12
 
+    private func resolvedWidth(_ width: CGFloat?, count: Int) -> CGFloat {
+        guard let width else { return minCardWidth }
+        // SwiftUI 用无穷大探测最大尺寸，按所有卡片恰好排成一行的宽度测量。
+        guard width.isFinite else {
+            return CGFloat(count) * minCardWidth + CGFloat(count - 1) * spacing
+        }
+        return max(0, width)
+    }
+
     private func computeRows(count: Int, totalWidth: CGFloat) -> [Range<Int>] {
         guard count > 0 else { return [] }
-        let maxCols = max(1, Int(floor((totalWidth + spacing) / (minCardWidth + spacing))))
-        let cols = min(count, maxCols)
+        let capacity = (totalWidth + spacing) / (minCardWidth + spacing)
+        let cols = Int(min(CGFloat(count), max(1, capacity)))
         var rows: [Range<Int>] = []
         var start = 0
         while start < count {
@@ -3205,7 +3219,7 @@ private struct AdaptiveCardGridLayout: Layout {
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         guard !subviews.isEmpty else { return .zero }
-        let totalWidth = proposal.width ?? minCardWidth
+        let totalWidth = resolvedWidth(proposal.width, count: subviews.count)
         let rows = computeRows(count: subviews.count, totalWidth: totalWidth)
 
         var totalHeight: CGFloat = 0
@@ -3225,7 +3239,7 @@ private struct AdaptiveCardGridLayout: Layout {
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         guard !subviews.isEmpty else { return }
-        let totalWidth = bounds.width
+        let totalWidth = resolvedWidth(bounds.width, count: subviews.count)
         let rows = computeRows(count: subviews.count, totalWidth: totalWidth)
 
         var y = bounds.minY

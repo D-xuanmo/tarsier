@@ -20,6 +20,10 @@ let package = Package(
                 .linkedFramework("ServiceManagement"),
                 .linkedLibrary("sqlite3")
             ]
+        ),
+        .testTarget(
+            name: "TarsierTests",
+            dependencies: ["Tarsier"]
         )
     ],
     swiftLanguageModes: [.v5]
