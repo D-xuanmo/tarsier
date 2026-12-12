@@ -486,15 +486,26 @@ struct SettingsView: View {
 
                         Spacer(minLength: 12)
 
-                        TarsierActionButton(L10n.t("复制地址", "Copy URL"), systemImage: "doc.on.doc", variant: .secondary, size: .compact) {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(TarsierLinks.repositoryURLString, forType: .string)
-                            monitor.showToast(L10n.t("已复制 GitHub 仓库地址", "Copied GitHub repository URL"))
-                        }
+                        copyButton(
+                            L10n.t("复制地址", "Copy URL"),
+                            text: TarsierLinks.repositoryURLString,
+                            confirmation: L10n.t("已复制 GitHub 仓库地址", "Copied GitHub repository URL")
+                        )
 
                         TarsierActionButton(L10n.t("打开仓库", "Open GitHub"), systemImage: "arrow.up.right.square", variant: .secondary, size: .compact) {
                             TarsierLinks.openRepository()
                         }
+                    }
+
+                    rowDivider
+
+                    let qqGroupNumber = "1139958176"
+                    settingRow(title: L10n.t("QQ 群", "QQ Group"), subtitle: qqGroupNumber) {
+                        copyButton(
+                            L10n.t("复制群号", "Copy Group ID"),
+                            text: qqGroupNumber,
+                            confirmation: L10n.t("已复制群号", "Group ID copied")
+                        )
                     }
                 }
                 .padding(16)
@@ -918,6 +929,15 @@ struct SettingsView: View {
         .onTapGesture {
             guard !isDisabled else { return }
             isOn.wrappedValue.toggle()
+        }
+    }
+
+    private func copyButton(_ title: String, text: String, confirmation: String) -> some View {
+        TarsierActionButton(title, systemImage: "doc.on.doc", size: .compact) {
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            let copied = pasteboard.setString(text, forType: .string)
+            monitor.showToast(copied ? confirmation : L10n.t("复制失败", "Copy failed"))
         }
     }
 
