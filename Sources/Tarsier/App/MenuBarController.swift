@@ -1,12 +1,13 @@
 import AppKit
+import Combine
 import SwiftUI
 
 @MainActor
 final class MenuBarController: NSObject {
     private let statusItem: NSStatusItem
-    private let hostingView: NSHostingView<MenuBarStatusLabelView>
+    private let content = MenuBarContentView()
     private let eyeAnimator = TarsierEyeAnimator(isInteractivePreview: false)
-    private var hoverTrackerView: StatusBarHoverTrackerView?
+    private var eyeSubscription: AnyCancellable?
     private var lastAppliedLength: CGFloat = 0
 
     var onLeftClick: ((NSStatusBarButton?) -> Void)?
@@ -14,13 +15,6 @@ final class MenuBarController: NSObject {
 
     override init() {
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        self.hostingView = NSHostingView(
-            rootView: MenuBarStatusLabelView(
-                monitor: SystemMonitor.shared,
-                settings: AppSettings.shared,
-                eyeAnimator: eyeAnimator
-            )
-        )
         super.init()
 
         if let button = statusItem.button {
@@ -29,34 +23,19 @@ final class MenuBarController: NSObject {
             button.action = #selector(handleClick(_:))
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
 
-            hostingView.translatesAutoresizingMaskIntoConstraints = false
-            button.addSubview(hostingView)
-            NSLayoutConstraint.activate([
-                hostingView.leadingAnchor.constraint(equalTo: button.leadingAnchor, constant: 4),
-                hostingView.trailingAnchor.constraint(equalTo: button.trailingAnchor, constant: -4),
-                hostingView.topAnchor.constraint(equalTo: button.topAnchor),
-                hostingView.bottomAnchor.constraint(equalTo: button.bottomAnchor)
-            ])
-
-            // 透明鼠标悬停追踪层：hitTest 返回 nil，不拦截左右键点击与 Cmd 拖拽排序
-            let tracker = StatusBarHoverTrackerView()
-            tracker.translatesAutoresizingMaskIntoConstraints = false
-            tracker.onPointerMove = { [weak self] point, bounds in
+            content.frame = button.bounds
+            content.autoresizingMask = [.width, .height]
+            content.onPointerMove = { [weak self] point, bounds in
                 self?.handlePointerMove(point: point, bounds: bounds)
             }
-            tracker.onPointerExit = { [weak self] in
+            content.onPointerExit = { [weak self] in
                 self?.eyeAnimator.endHover()
             }
-            button.addSubview(tracker)
-            NSLayoutConstraint.activate([
-                tracker.leadingAnchor.constraint(equalTo: button.leadingAnchor),
-                tracker.trailingAnchor.constraint(equalTo: button.trailingAnchor),
-                tracker.topAnchor.constraint(equalTo: button.topAnchor),
-                tracker.bottomAnchor.constraint(equalTo: button.bottomAnchor)
-            ])
-            self.hoverTrackerView = tracker
+            button.addSubview(content)
+            eyeSubscription = eyeAnimator.$pose.sink { [weak content] pose in
+                content?.pose = pose
+            }
         }
-        syncEyeState()
         updateSize(force: true)
     }
 
@@ -64,34 +43,17 @@ final class MenuBarController: NSObject {
         eyeAnimator.setPopoverOpen(open)
     }
 
-    func syncEyeState() {
+    func updateSize(force: Bool = false) {
         let monitor = SystemMonitor.shared
         let settings = AppSettings.shared
-        let hasTemp = monitor.cpu.temperatureC != nil
-        let hasBattery = monitor.battery.isPresent
-        let hasFans = monitor.thermal.hasFans
-        let iconVisible = settings.effectiveShowMenuBarIcon(hasTemperature: hasTemp, hasBattery: hasBattery, hasFans: hasFans)
-        eyeAnimator.setActive(visible: iconVisible, animationsEnabled: settings.animateMenuBarIcon)
+        let readings = MenuBarReadings(monitor: monitor, settings: settings)
+        eyeAnimator.setActive(visible: readings.showIcon, animationsEnabled: settings.animateMenuBarIcon)
         eyeAnimator.updateMetrics(cpuUsage: monitor.cpu.totalUsage, isAlert: MenuBarStatus.isAlert(monitor.cpu))
-    }
 
-    func updateSize(force: Bool = false) {
-        syncEyeState()
-        applyMeasuredSize(force: force)
-        if force {
-            // SwiftUI NSHostingView 的内容变更在当前事件循环末尾提交，额外异步复测一次确保开关切换后宽度立即收敛
-            DispatchQueue.main.async { [weak self] in
-                self?.applyMeasuredSize(force: true)
-            }
-        }
-    }
-
-    private func applyMeasuredSize(force: Bool) {
-        if force {
-            hostingView.layoutSubtreeIfNeeded()
-        }
-        let fitting = hostingView.fittingSize
-        let desired = ceil(max(28, fitting.width + 8))
+        guard force || readings != content.readings else { return }
+        content.readings = readings
+        statusItem.button?.setAccessibilityLabel(readings.accessibilityLabel)
+        let desired = ceil(max(28, content.contentWidth + 8))
         // 避免每秒细微宽度跳动反复触发布局与 WindowServer 重排：
         // 需要变宽时立即扩展，变窄超过 8pt 或显式刷新（如切换显示项）时才收缩
         if force || lastAppliedLength == 0 || desired > lastAppliedLength || (lastAppliedLength - desired) >= 8 {
@@ -107,12 +69,7 @@ final class MenuBarController: NSObject {
     private func handlePointerMove(point: NSPoint, bounds: NSRect) {
         let settings = AppSettings.shared
         guard settings.animateMenuBarIcon else { return }
-        let monitor = SystemMonitor.shared
-        guard settings.effectiveShowMenuBarIcon(
-            hasTemperature: monitor.cpu.temperatureC != nil,
-            hasBattery: monitor.battery.isPresent,
-            hasFans: monitor.thermal.hasFans
-        ) else { return }
+        guard content.readings.showIcon else { return }
 
         // 眼睛图标位于 button 左侧 4pt 内边距起宽 20pt，中心 X ≈ 14pt
         let eyeCenterX: CGFloat = 14.0
@@ -153,7 +110,71 @@ final class MenuBarController: NSObject {
     @objc private func menuQuit() { NSApp.terminate(nil) }
 }
 
-private final class StatusBarHoverTrackerView: NSView {
+/// AppKit 为状态栏生成多种外观的快照。按外观复用读数图片，眼睛每帧只更新自身。
+private final class MenuBarContentView: NSView {
+    var readings = MenuBarReadings() {
+        didSet {
+            labels.removeAll(keepingCapacity: true)
+            needsDisplay = true
+        }
+    }
+    var pose = TarsierEyeAnimator.Pose() {
+        didSet {
+            eyes.removeAll(keepingCapacity: true)
+            if readings.showIcon { needsDisplay = true }
+        }
+    }
+    private var labels: [ColorScheme: NSImage] = [:]
+    private var eyes: [ColorScheme: NSImage] = [:]
+    private let eyeWidth: CGFloat = 20
+
+    private var scheme: ColorScheme {
+        effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? .dark : .light
+    }
+
+    private func render(_ view: some View, scheme: ColorScheme) -> NSImage? {
+        let renderer = ImageRenderer(content: view.environment(\.colorScheme, scheme))
+        renderer.scale = 2
+        return renderer.nsImage
+    }
+
+    private func label(for scheme: ColorScheme) -> NSImage? {
+        guard readings.hasMetrics else { return nil }
+        if let image = labels[scheme] { return image }
+        let image = render(MenuBarStatusLabelView(readings: readings).padding(.vertical, 2), scheme: scheme)
+        labels[scheme] = image
+        return image
+    }
+
+    var contentWidth: CGFloat {
+        let labelWidth = label(for: scheme)?.size.width ?? 0
+        return labelWidth + (readings.showIcon ? eyeWidth : 0) + (readings.showIcon && labelWidth > 0 ? 6 : 0)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let scheme = scheme
+        var x: CGFloat = 4
+        func drawImage(_ image: NSImage) {
+            let rect = NSRect(x: x, y: bounds.midY - image.size.height / 2,
+                              width: image.size.width, height: image.size.height)
+            image.draw(in: backingAlignedRect(rect, options: .alignAllEdgesNearest),
+                       from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+        }
+        if readings.showIcon {
+            if eyes[scheme] == nil {
+                eyes[scheme] = render(TarsierMenuBarIcon(pose: pose), scheme: scheme)
+            }
+            if let eye = eyes[scheme] { drawImage(eye) }
+            x += eyeWidth + 6
+        }
+        if let label = label(for: scheme) { drawImage(label) }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
     var onPointerMove: ((NSPoint, NSRect) -> Void)?
     var onPointerExit: (() -> Void)?
 
@@ -195,56 +216,82 @@ private final class StatusBarHoverTrackerView: NSView {
     }
 }
 
-private struct MenuBarStatusLabelView: View {
-    @ObservedObject var monitor: SystemMonitor
-    @ObservedObject var settings: AppSettings
-    let eyeAnimator: TarsierEyeAnimator
+/// 只比较菜单栏实际显示的内容，进程、端口和隐藏指标变化无需更新状态栏。
+private struct MenuBarReadings: Equatable {
+    var showIcon = false
+    var sparkline: [Double]?
+    var cpu: String?
+    var temperature: MenuBarTemperatureView?
+    var memory: String?
+    var network: String?
+    var battery: String?
+    var fans: [FanSensorMetrics] = []
 
-    private var shouldShowIcon: Bool {
-        settings.effectiveShowMenuBarIcon(
+    var hasMetrics: Bool {
+        sparkline != nil || cpu != nil || temperature != nil || memory != nil || network != nil || battery != nil || !fans.isEmpty
+    }
+
+    @MainActor
+    var accessibilityLabel: String {
+        let readings = ["Tarsier", cpu, temperature?.text, memory, network, battery].compactMap { $0 }
+        return (readings + fans.prefix(2).map { "\(Int($0.currentRPM.rounded())) RPM" }).joined(separator: ", ")
+    }
+
+    init() {}
+
+    @MainActor
+    init(monitor: SystemMonitor, settings: AppSettings) {
+        showIcon = settings.effectiveShowMenuBarIcon(
             hasTemperature: monitor.cpu.temperatureC != nil,
             hasBattery: monitor.battery.isPresent,
             hasFans: monitor.thermal.hasFans
         )
+        if settings.showMenuBarSparkline { sparkline = Array(monitor.cpuHistory.suffix(18)) }
+        if settings.showMenuBarCPU { cpu = String(format: "%.0f%%", monitor.cpu.totalUsage) }
+        if settings.showMenuBarTemp, let temp = monitor.cpu.temperatureC {
+            temperature = MenuBarTemperatureView(celsius: temp)
+        }
+        if settings.showMenuBarMemory { memory = ByteFormat.memoryCompact(monitor.memory.usedBytes) }
+        if settings.showMenuBarNetwork { network = "↓\(ByteFormat.speedCompact(monitor.network.downBytesPerSec))" }
+        if settings.showMenuBarBattery && monitor.battery.isPresent { battery = "\(monitor.battery.percentage)%" }
+        if settings.showMenuBarFan { fans = monitor.thermal.fans }
     }
+}
+
+private struct MenuBarStatusLabelView: View {
+    let readings: MenuBarReadings
 
     var body: some View {
         HStack(spacing: 6) {
-            if shouldShowIcon {
-                TarsierAnimatedMenuBarIcon(animator: eyeAnimator)
-            }
-
-            if settings.showMenuBarSparkline {
-                MiniMenuBarSparkline(values: Array(monitor.cpuHistory.suffix(18)))
+            if let values = readings.sparkline {
+                MiniMenuBarSparkline(values: values)
                     .frame(width: 24, height: 12)
             }
 
-            if settings.showMenuBarCPU {
-                Text(String(format: "%.0f%%", monitor.cpu.totalUsage))
+            if let cpu = readings.cpu {
+                Text(cpu)
                     .font(.system(size: 11, weight: .semibold).monospacedDigit())
             }
 
-            if settings.showMenuBarTemp, let tempC = monitor.cpu.temperatureC {
-                MenuBarTemperatureView(celsius: tempC)
-            }
+            readings.temperature
 
-            if settings.showMenuBarMemory {
-                Text(ByteFormat.memoryCompact(monitor.memory.usedBytes))
+            if let memory = readings.memory {
+                Text(memory)
                     .font(.system(size: 11, weight: .medium).monospacedDigit())
             }
 
-            if settings.showMenuBarNetwork {
-                Text("↓\(ByteFormat.speedCompact(monitor.network.downBytesPerSec))")
+            if let network = readings.network {
+                Text(network)
                     .font(.system(size: 10, weight: .medium).monospacedDigit())
             }
 
-            if settings.showMenuBarBattery && monitor.battery.isPresent {
-                Text("\(monitor.battery.percentage)%")
+            if let battery = readings.battery {
+                Text(battery)
                     .font(.system(size: 11, weight: .medium).monospacedDigit())
             }
 
-            if settings.showMenuBarFan && monitor.thermal.hasFans {
-                MenuBarFanSpeedView(fans: monitor.thermal.fans)
+            if !readings.fans.isEmpty {
+                MenuBarFanSpeedView(fans: readings.fans)
             }
         }
         .fixedSize()
@@ -265,16 +312,23 @@ enum MenuBarStatus {
     }
 }
 
-struct MenuBarTemperatureView: View {
-    let celsius: Double
-    var fontSize: CGFloat = 11
+struct MenuBarTemperatureView: View, Equatable {
+    let text: String
+    private let indicator: Color?
+    private let fontSize: CGFloat
+
+    init(celsius: Double, fontSize: CGFloat = 11) {
+        text = String(format: "%.0f°C", celsius)
+        indicator = MenuBarStatus.temperatureIndicator(for: celsius)
+        self.fontSize = fontSize
+    }
 
     var body: some View {
-        Text(String(format: "%.0f°C", celsius))
+        Text(text)
             .font(.system(size: fontSize, weight: .medium).monospacedDigit())
             .foregroundStyle(.primary)
             .overlay(alignment: .bottom) {
-                if let color = MenuBarStatus.temperatureIndicator(for: celsius) {
+                if let color = indicator {
                     Capsule()
                         .fill(color)
                         .frame(height: 2)

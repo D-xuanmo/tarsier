@@ -70,7 +70,7 @@ struct SettingsView: View {
                             icon: "waveform.path.ecg",
                             accent: TarsierPalette.cpu,
                             title: L10n.t("CPU 迷你波形", "CPU Sparkline"),
-                            subtitle: L10n.t("最近 18 秒趋势曲线", "18-second live activity graph"),
+                            subtitle: L10n.t("最近 18 次采样", "Last 18 readings"),
                             isOn: guardedMenuBarBinding(\.showMenuBarSparkline)
                         )
                         menuBarToggleTile(
@@ -1001,7 +1001,7 @@ private struct SettingsMenuBarLivePreview: View {
                 Spacer()
                 HStack(spacing: 7) {
                     if shouldShowPreviewIcon {
-                        TarsierAnimatedMenuBarIcon(animator: eyeAnimator)
+                        TarsierMenuBarIcon(pose: eyeAnimator.pose)
                     }
 
                     if settings.showMenuBarSparkline {

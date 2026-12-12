@@ -1,8 +1,37 @@
 import SwiftUI
 import Testing
+import Combine
 @testable import Tarsier
 
 struct MenuBarStatusTests {
+    @MainActor
+    @Test func roundedReadingsStillUpdateAtTemperatureThresholds() {
+        #expect(MenuBarTemperatureView(celsius: 70.1) == MenuBarTemperatureView(celsius: 70.2))
+        #expect(MenuBarTemperatureView(celsius: 67.9) != MenuBarTemperatureView(celsius: 68))
+        #expect(MenuBarTemperatureView(celsius: 81.9) != MenuBarTemperatureView(celsius: 82))
+    }
+
+    @MainActor
+    @Test func staticEyeOnlyPublishesVisibleAlertChanges() {
+        let animator = TarsierEyeAnimator()
+        animator.setActive(visible: true, animationsEnabled: false)
+        var changes = 0
+        let subscription = animator.objectWillChange.sink { changes += 1 }
+        defer { subscription.cancel() }
+        for load in [2.0, 36, 60, 80] {
+            animator.setActive(visible: true, animationsEnabled: false)
+            animator.updateMetrics(cpuUsage: load, isAlert: false)
+        }
+        #expect(changes == 0)
+        animator.updateMetrics(cpuUsage: 85, isAlert: true)
+        animator.updateMetrics(cpuUsage: 89, isAlert: true)
+        #expect(changes == 1)
+        #expect(animator.pose.pupilRadius == 3.05)
+        animator.updateMetrics(cpuUsage: 45, isAlert: false)
+        #expect(changes == 2)
+        #expect(animator.pose == TarsierEyeAnimator.Pose())
+    }
+
     @Test func temperatureIndicatorAndIconUseTheSameAlertThreshold() {
         #expect(MenuBarStatus.temperatureIndicator(for: 67.9) == nil)
         #expect(MenuBarStatus.temperatureIndicator(for: 68) == TarsierPalette.warning)

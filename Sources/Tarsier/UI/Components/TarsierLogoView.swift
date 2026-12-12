@@ -99,15 +99,18 @@ struct TarsierAppLogoMark: View {
     }
 }
 
-/// 菜单栏眼睛图标交互动画驱动器：
-/// 采用「事件触发 + 短时突发帧驱动 + 静止零定时器」策略，平时 0% CPU，仅在眨眼/视线跟踪/告警过渡的约 150-220ms 内运行。
+/// 菜单栏与设置预览共用。只在图标实际变化时发布一帧。
 @MainActor
 final class TarsierEyeAnimator: ObservableObject {
-    @Published private(set) var blinkProgress: CGFloat = 0
-    @Published private(set) var gazeX: CGFloat = 0
-    @Published private(set) var gazeY: CGFloat = 0
-    @Published private(set) var pupilRadius: CGFloat = 2.1
-    @Published private(set) var catchlightStrength: CGFloat = 0
+    struct Pose: Equatable {
+        var blinkProgress: CGFloat = 0
+        var gazeX: CGFloat = 0
+        var gazeY: CGFloat = 0
+        var pupilRadius: CGFloat = 2.1
+        var catchlightStrength: CGFloat = 0
+    }
+
+    @Published private(set) var pose = Pose()
 
     private let isInteractivePreview: Bool
 
@@ -121,10 +124,7 @@ final class TarsierEyeAnimator: ObservableObject {
     private var isAlert: Bool = false
     private var alertPulseBoost: CGFloat = 0
 
-    private var targetGazeX: CGFloat = 0
-    private var targetGazeY: CGFloat = 0
-    private var targetPupilRadius: CGFloat = 2.1
-    private var targetCatchlight: CGFloat = 0
+    private var target = Pose()
 
     private var blinkStartTime: CFTimeInterval?
     private var queuedBlinks: Int = 0
@@ -158,14 +158,8 @@ final class TarsierEyeAnimator: ObservableObject {
         isVisible = visible
         isAnimationEnabled = animationsEnabled
 
-        if !visible {
-            stopAllTimers()
-            isHovering = false
-            idleGlanceGaze = .zero
-            return
-        }
-
-        if !animationsEnabled {
+        if !canAnimate {
+            guard changed else { return }
             stopAllTimers()
             isHovering = false
             idleGlanceGaze = .zero
@@ -173,31 +167,25 @@ final class TarsierEyeAnimator: ObservableObject {
             return
         }
 
-        if changed {
+        if changed || idleTimer == nil {
             recomputeTargets()
             startFrameTimerIfNeeded()
-            scheduleNextIdleEvent(initial: true)
-        } else if idleTimer == nil && !shouldReduceMotion {
-            scheduleNextIdleEvent(initial: false)
+            scheduleNextIdleEvent(initial: changed)
         }
     }
 
     func updateMetrics(cpuUsage: Double, isAlert: Bool) {
         let enteredAlert = isAlert && !self.isAlert
-        let changed = abs(self.cpuUsage - cpuUsage) >= 1.5 || self.isAlert != isAlert
+        let changed = self.cpuUsage != cpuUsage || self.isAlert != isAlert
         self.cpuUsage = cpuUsage
         self.isAlert = isAlert
 
-        guard isVisible else { return }
+        guard isVisible, changed else { return }
 
         if !isAnimationEnabled {
-            let desired: CGFloat = isAlert ? 3.05 : 2.1
-            if pupilRadius != desired { pupilRadius = desired }
-            if catchlightStrength != 0 { catchlightStrength = 0 }
+            snapToStaticPose()
             return
         }
-
-        guard changed else { return }
 
         if enteredAlert && !shouldReduceMotion {
             alertPulseBoost = 0.24
@@ -270,11 +258,8 @@ final class TarsierEyeAnimator: ObservableObject {
     // MARK: - Internal Scheduling & Stepping
 
     private func snapToStaticPose() {
-        blinkProgress = 0
-        gazeX = 0
-        gazeY = 0
-        pupilRadius = isAlert ? 3.05 : 2.1
-        catchlightStrength = 0
+        target = Pose(pupilRadius: isAlert ? 3.05 : 2.1)
+        if pose != target { pose = target }
         alertPulseBoost = 0
         blinkStartTime = nil
         queuedBlinks = 0
@@ -282,24 +267,16 @@ final class TarsierEyeAnimator: ObservableObject {
     }
 
     private func recomputeTargets() {
-        if !isAnimationEnabled {
-            targetGazeX = 0
-            targetGazeY = 0
-            targetPupilRadius = isAlert ? 3.05 : 2.1
-            targetCatchlight = 0
-            return
-        }
-
         // 1. 视线优先级：鼠标悬停追踪 > 浮窗展开向下注视 > 静止偶尔左右巡视
         if isHovering {
-            targetGazeX = hoverGaze.x
-            targetGazeY = hoverGaze.y
+            target.gazeX = hoverGaze.x
+            target.gazeY = hoverGaze.y
         } else if isPopoverOpen {
-            targetGazeX = 0
-            targetGazeY = 0.66
+            target.gazeX = 0
+            target.gazeY = 0.66
         } else {
-            targetGazeX = idleGlanceGaze.x
-            targetGazeY = idleGlanceGaze.y
+            target.gazeX = idleGlanceGaze.x
+            target.gazeY = idleGlanceGaze.y
         }
 
         // 2. 瞳孔大小：低负载平静 -> 高负载渐进专注 -> 告警大瞳孔 + 悬停微放大
@@ -313,44 +290,54 @@ final class TarsierEyeAnimator: ObservableObject {
             basePupil = 2.1
         }
         let hoverBoost: CGFloat = isHovering ? 0.16 : 0
-        targetPupilRadius = min(3.30, max(2.0, basePupil + hoverBoost + alertPulseBoost))
+        target.pupilRadius = min(3.30, max(2.0, basePupil + hoverBoost + alertPulseBoost))
 
         // 3. 高光点：开启动画时常驻保留灵动眼神光，悬停 / 展开 / 告警时更明亮
         if isAlert {
-            targetCatchlight = 1.0
+            target.catchlightStrength = 1.0
         } else if isHovering {
-            targetCatchlight = 0.96
+            target.catchlightStrength = 0.96
         } else if isPopoverOpen {
-            targetCatchlight = 0.88
+            target.catchlightStrength = 0.88
         } else {
-            targetCatchlight = 0.78
+            target.catchlightStrength = 0.78
         }
     }
 
     private func startFrameTimerIfNeeded() {
         guard canAnimate else { return }
+        // CPU 的小幅波动常常对应同一个瞳孔大小，避免为静止图标唤醒菜单栏。
+        guard frameTimer == nil, blinkStartTime != nil || pose != target else { return }
         if shouldReduceMotion {
             // 减弱动态效果模式下直接切换目标态，不启动高频帧循环
-            blinkProgress = 0
             blinkStartTime = nil
             queuedBlinks = 0
             nextQueuedBlinkTime = nil
             alertPulseBoost = 0
-            gazeX = targetGazeX
-            gazeY = targetGazeY
-            pupilRadius = targetPupilRadius
-            catchlightStrength = targetCatchlight
+            recomputeTargets()
+            if pose != target { pose = target }
             return
         }
-        guard frameTimer == nil else { return }
+        if blinkStartTime == nil && isNearTarget(pose) {
+            pose = target
+            return
+        }
         lastFrameTime = CACurrentMediaTime()
-        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 1.0 / 24.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.stepFrame()
             }
         }
         RunLoop.main.add(timer, forMode: .common)
         frameTimer = timer
+    }
+
+    // 在 20×16 pt 图标上，剩余位移小于约 0.05 pt 时直接绘制终帧。
+    private func isNearTarget(_ frame: Pose) -> Bool {
+        abs(frame.gazeX - target.gazeX) < 0.025
+            && abs(frame.gazeY - target.gazeY) < 0.025
+            && abs(frame.pupilRadius - target.pupilRadius) < 0.04
+            && abs(frame.catchlightStrength - target.catchlightStrength) < 0.04
     }
 
     private func stepFrame() {
@@ -375,25 +362,26 @@ final class TarsierEyeAnimator: ObservableObject {
         let pupilFactor = CGFloat(1.0 - exp(-10.5 * dt))
         let catchFactor = CGFloat(1.0 - exp(-11.0 * dt))
 
-        gazeX += (targetGazeX - gazeX) * gazeFactor
-        gazeY += (targetGazeY - gazeY) * gazeFactor
-        pupilRadius += (targetPupilRadius - pupilRadius) * pupilFactor
-        catchlightStrength += (targetCatchlight - catchlightStrength) * catchFactor
+        var next = pose
+        next.gazeX += (target.gazeX - next.gazeX) * gazeFactor
+        next.gazeY += (target.gazeY - next.gazeY) * gazeFactor
+        next.pupilRadius += (target.pupilRadius - next.pupilRadius) * pupilFactor
+        next.catchlightStrength += (target.catchlightStrength - next.catchlightStrength) * catchFactor
 
         // 3. 推进眨眼曲线（快闭 -> 短停 -> 柔睁）
         if let start = blinkStartTime {
             let elapsed = now - start
             if elapsed < Self.blinkCloseDuration {
                 let t = CGFloat(elapsed / Self.blinkCloseDuration)
-                blinkProgress = t * t // easeInQuad
+                next.blinkProgress = t * t // easeInQuad
             } else if elapsed < Self.blinkCloseDuration + Self.blinkHoldDuration {
-                blinkProgress = 1.0
+                next.blinkProgress = 1.0
             } else if elapsed < Self.blinkTotalDuration {
                 let t = CGFloat((elapsed - Self.blinkCloseDuration - Self.blinkHoldDuration) / Self.blinkOpenDuration)
                 let inv = 1.0 - t
-                blinkProgress = inv * inv * inv // easeOutCubic
+                next.blinkProgress = inv * inv * inv // easeOutCubic
             } else {
-                blinkProgress = 0
+                next.blinkProgress = 0
                 blinkStartTime = nil
                 if queuedBlinks > 0 {
                     queuedBlinks -= 1
@@ -405,23 +393,13 @@ final class TarsierEyeAnimator: ObservableObject {
             blinkStartTime = now
         }
 
-        // 4. 全部收敛后立即停止 60Hz 定时器，回归 0% 后台开销
+        // 4. 全部收敛后停止定时器。双眨眼之间的相同帧无需重绘。
         let isBlinking = (blinkStartTime != nil) || (nextQueuedBlinkTime != nil) || (queuedBlinks > 0)
-        let settled = !isBlinking
-            && alertPulseBoost == 0
-            && abs(gazeX - targetGazeX) < 0.003
-            && abs(gazeY - targetGazeY) < 0.003
-            && abs(pupilRadius - targetPupilRadius) < 0.004
-            && abs(catchlightStrength - targetCatchlight) < 0.008
-
-        if settled {
-            gazeX = targetGazeX
-            gazeY = targetGazeY
-            pupilRadius = targetPupilRadius
-            catchlightStrength = targetCatchlight
-            blinkProgress = 0
+        if !isBlinking && alertPulseBoost == 0 && isNearTarget(next) {
+            next = target
             stopFrameTimer()
         }
+        if pose != next { pose = next }
     }
 
     private func scheduleNextIdleEvent(initial: Bool = false) {
@@ -561,21 +539,14 @@ final class TarsierEyeAnimator: ObservableObject {
     }
 }
 
-/// 绑定到 `TarsierEyeAnimator` 的独立子视图，确保动画帧只重绘 20×16 眼睛区域，不触发菜单栏其他指标刷新
-struct TarsierAnimatedMenuBarIcon: View {
-    @ObservedObject var animator: TarsierEyeAnimator
-    var color: Color = .primary
-    var size: CGSize = CGSize(width: 20, height: 16)
-
-    var body: some View {
-        TarsierMenuBarIcon(
-            color: color,
-            size: size,
-            blinkProgress: animator.blinkProgress,
-            gazeX: animator.gazeX,
-            gazeY: animator.gazeY,
-            pupilRadiusOverride: animator.pupilRadius,
-            catchlightStrength: animator.catchlightStrength
+extension TarsierMenuBarIcon {
+    init(pose: TarsierEyeAnimator.Pose) {
+        self.init(
+            blinkProgress: pose.blinkProgress,
+            gazeX: pose.gazeX,
+            gazeY: pose.gazeY,
+            pupilRadiusOverride: pose.pupilRadius,
+            catchlightStrength: pose.catchlightStrength
         )
     }
 }
