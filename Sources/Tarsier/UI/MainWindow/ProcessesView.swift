@@ -74,6 +74,7 @@ struct ProcessesView: View {
 
     private var baseFilteredProcesses: [ProcessItem] {
         let q = searchText.trimmingCharacters(in: .whitespaces).lowercased()
+        if q.isEmpty && archFilter == .all { return monitor.processes }
         return monitor.processes.filter { p in
             if archFilter != .all && p.architecture != archFilter { return false }
             if q.isEmpty { return true }
@@ -82,10 +83,6 @@ struct ProcessesView: View {
                 || "\(p.pid)".contains(q)
                 || p.user.lowercased().contains(q)
         }
-    }
-
-    private var warningProcessCount: Int {
-        baseFilteredProcesses.reduce(0) { $0 + (isHighLoad($1) ? 1 : 0) }
     }
 
     private var filteredProcesses: [ProcessItem] {
@@ -333,7 +330,10 @@ struct ProcessesView: View {
     // MARK: - Refined Toolbar
 
     private var toolbar: some View {
-        HStack(spacing: 10) {
+        let base = baseFilteredProcesses
+        let warningProcessCount = base.reduce(0) { $0 + (isHighLoad($1) ? 1 : 0) }
+        let count = onlyHighLoad ? warningProcessCount : base.count
+        return HStack(spacing: 10) {
             TarsierSegmentedControl(
                 options: ProcessViewMode.allCases,
                 selection: $viewMode,
@@ -347,8 +347,8 @@ struct ProcessesView: View {
             )
 
             Text(verbatim: viewMode == .app && searchText.isEmpty && archFilter == .all && !onlyHighLoad
-                 ? L10n.t("\(monitor.runningAppCount) 个应用 · \(filteredProcesses.count) 个进程", "\(monitor.runningAppCount) apps · \(filteredProcesses.count) procs")
-                 : L10n.t("\(filteredProcesses.count) 个进程", "\(filteredProcesses.count) procs"))
+                 ? L10n.t("\(monitor.runningAppCount) 个应用 · \(count) 个进程", "\(monitor.runningAppCount) apps · \(count) procs")
+                 : L10n.t("\(count) 个进程", "\(count) procs"))
                 .font(.system(size: 11.5, weight: .medium).monospacedDigit())
                 .foregroundStyle(.secondary)
                 .lineLimit(1)

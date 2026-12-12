@@ -24,11 +24,31 @@ final class ProcessCollector {
         let architecture: ProcessArchitecture
         let user: String
         let isMainAppProcess: Bool
+
+        func matches(_ process: kinfo_proc) -> Bool {
+            let start = process.kp_proc.p_starttime
+            return startSec == start.tv_sec && startUsec == start.tv_usec
+        }
     }
 
     private struct PriorityCacheEntry {
         let isEfficiency: Bool
         let timestamp: TimeInterval
+    }
+
+    private struct RunningAppInfo {
+        let architecture: ProcessArchitecture
+        let bundlePath: String?
+        let name: String?
+        let isDirectOuter: Bool
+
+        init(_ app: NSRunningApplication) {
+            architecture = app.executableArchitecture == NSBundleExecutableArchitectureX86_64 ? .rosetta : .apple
+            let rawPath = app.bundleURL?.path
+            bundlePath = rawPath.map { ProcessCollector.outermostAppBundlePath(from: $0) ?? $0 }
+            isDirectOuter = rawPath != nil && rawPath == bundlePath
+            name = app.localizedName ?? bundlePath.map(ProcessCollector.appName(fromBundlePath:))
+        }
     }
 
     private var prevSamples: [Int32: PrevSample] = [:]
@@ -50,7 +70,7 @@ final class ProcessCollector {
         priorityCache.removeValue(forKey: pid)
     }
 
-    func collectProcesses() -> [ProcessItem] {
+    func collectProcesses(includeInspectorDetails: Bool = true) -> [ProcessItem] {
         let now = Date().timeIntervalSinceReferenceDate
 
         // 使用 sysctl(KERN_PROC_ALL) 一次性获取全机全部进程（含系统/root 进程、启动时间、Rosetta 标志），
@@ -75,39 +95,28 @@ final class ProcessCollector {
         var results: [ProcessItem] = []
         results.reserveCapacity(procCount)
 
-        // 仅当本轮出现未缓存的新 PID 时才懒加载 NSWorkspace.runningApplications
-        var runningAppsLoaded = false
-        var runningAppArch: [Int32: ProcessArchitecture] = [:]
-        var runningAppByPid: [Int32: (name: String, bundlePath: String, isRegularOrAccessory: Bool)] = [:]
+        // 首次采集批量读取，之后只向 LaunchServices 查询新增或复用的 PID。
+        // 先收集宿主名称，以便排在宿主前面的 Helper 也能使用同一个本地化名称。
+        var runningAppByPid: [Int32: RunningAppInfo] = [:]
         var localizedNameByBundlePath: [String: String] = [:]
-
-        func ensureRunningAppsLoaded() {
-            guard !runningAppsLoaded else { return }
-            runningAppsLoaded = true
+        if metaCache.isEmpty {
             for app in NSWorkspace.shared.runningApplications {
-                let pid = app.processIdentifier
-                if app.executableArchitecture == NSBundleExecutableArchitectureX86_64 {
-                    runningAppArch[pid] = .rosetta
-                } else {
-                    runningAppArch[pid] = .apple
-                }
-                if let url = app.bundleURL {
-                    let rawPath = url.path
-                    let outerBundle = Self.outermostAppBundlePath(from: rawPath) ?? rawPath
-                    let locName = app.localizedName ?? Self.appName(fromBundlePath: outerBundle)
-                    let isDirectOuter = (rawPath == outerBundle)
-                    if isDirectOuter {
-                        localizedNameByBundlePath[outerBundle] = locName
-                    } else if localizedNameByBundlePath[outerBundle] == nil {
-                        localizedNameByBundlePath[outerBundle] = Self.appName(fromBundlePath: outerBundle)
+                runningAppByPid[app.processIdentifier] = RunningAppInfo(app)
+            }
+        } else {
+            for process in kprocs.prefix(procCount) {
+                let pid = process.kp_proc.p_pid
+                if let cached = metaCache[pid], cached.matches(process) {
+                    if cached.isMainAppProcess, let bundle = cached.bundlePath {
+                        localizedNameByBundlePath[bundle] = cached.appName
                     }
-                    runningAppByPid[pid] = (
-                        name: locName,
-                        bundlePath: outerBundle,
-                        isRegularOrAccessory: isDirectOuter
-                    )
+                } else if pid > 0, let app = NSRunningApplication(processIdentifier: pid) {
+                    runningAppByPid[pid] = RunningAppInfo(app)
                 }
             }
+        }
+        for info in runningAppByPid.values where info.isDirectOuter {
+            if let bundle = info.bundlePath { localizedNameByBundlePath[bundle] = info.name }
         }
 
         let pathBufferSize = Int(MAXPATHLEN) * 4 // PROC_PIDPATHINFO_MAXSIZE = 4096
@@ -126,17 +135,24 @@ final class ProcessCollector {
             let kpNice = Int32(kp.kp_proc.p_nice)
             let isRosettaFlag = (kp.kp_proc.p_flag & 0x00020000) != 0
 
+            var rusage = rusage_info_v6()
+            let rusageRet = withUnsafeMutablePointer(to: &rusage) { ptr -> Int32 in
+                ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { raw in
+                    proc_pid_rusage(pid, RUSAGE_INFO_V6, raw)
+                }
+            }
+
+            let cached = metaCache[pid].flatMap { $0.matches(kp) ? $0 : nil }
+            // 历史和耗电统计只用 rusage。新进程、物理内存缺失或权限受限时仍取 task 信息。
+            let needTask = includeInspectorDetails || cached == nil || rusageRet != 0 || rusage.ri_phys_footprint == 0
             var taskAll = proc_taskallinfo()
-            let taRet = proc_pidinfo(pid, PROC_PIDTASKALLINFO, 0, &taskAll, taskAllSize)
-            let hasTaskAll = (taRet == taskAllSize)
+            let hasTaskAll = needTask && proc_pidinfo(pid, PROC_PIDTASKALLINFO, 0, &taskAll, taskAllSize) == taskAllSize
 
             // 静态元数据按 (pid, startTime) 缓存，避免每秒重复 proc_pidpath / 字符串解析
             let meta: StaticMeta
-            if let cached = metaCache[pid], cached.startSec == startSec, cached.startUsec == startUsec {
+            if let cached {
                 meta = cached
             } else {
-                ensureRunningAppsLoaded()
-
                 if pathBuffer == nil {
                     pathBuffer = [CChar](repeating: 0, count: pathBufferSize)
                 }
@@ -167,7 +183,7 @@ final class ProcessCollector {
 
                 let isMainApp: Bool
                 if let bundle = bundlePath {
-                    if runningInfo?.isRegularOrAccessory == true {
+                    if runningInfo?.isDirectOuter == true {
                         isMainApp = true
                     } else {
                         let expectedPrefix = bundle + "/Contents/MacOS/"
@@ -192,7 +208,7 @@ final class ProcessCollector {
                 }
 
                 let arch: ProcessArchitecture
-                if let known = runningAppArch[pid] {
+                if let known = runningInfo?.architecture {
                     arch = known
                 } else {
                     arch = isRosettaFlag ? .rosetta : .apple
@@ -212,14 +228,6 @@ final class ProcessCollector {
                 )
             }
             nextMetaCache[pid] = meta
-
-            // rusage v6 获取精确物理内存 (phys_footprint)、CPU 时间、磁盘 I/O 与硬件能耗/唤醒计数
-            var rusage = rusage_info_v6()
-            let rusageRet = withUnsafeMutablePointer(to: &rusage) { ptr -> Int32 in
-                ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { raw in
-                    proc_pid_rusage(pid, RUSAGE_INFO_V6, raw)
-                }
-            }
 
             let isRestricted = !hasTaskAll && (rusageRet != 0)
             let memBytes: UInt64
@@ -302,9 +310,9 @@ final class ProcessCollector {
             let isEfficiency: Bool
             if nice >= 10 {
                 isEfficiency = true
-            } else if uid == currentUID {
+            } else if includeInspectorDetails && uid == currentUID {
                 // 对当前用户进程缓存 5 秒能效模式检测，避免每轮几百次 getpriority 系统调用
-                if let cachedPrio = priorityCache[pid], (now - cachedPrio.timestamp) < 5.0 {
+                if cached != nil, let cachedPrio = priorityCache[pid], (now - cachedPrio.timestamp) < 5.0 {
                     isEfficiency = cachedPrio.isEfficiency
                     nextPriorityCache[pid] = cachedPrio
                 } else {

@@ -168,6 +168,7 @@ While running, Tarsier saves a snapshot about every 10 seconds in a local SQLite
 ### 6. Low Overhead & Native Experience
 - **Visibility-Aware Throttling**: Automatically pauses heavy collectors (such as port scanning and process tree building) when windows and popovers are closed, and uses timer coalescing to minimize background wakeups and battery impact.
 - **Preferences & Localization**: Instant Chinese / English language switching (with System auto-detection), Light / Dark / System appearance, configurable refresh intervals (`0.5s` / `1.0s` / `2.0s` / `5.0s`), hide Dock icon when main window closes, launch at login, and GitHub Releases update checking.
+- **On battery**, the menu bar refreshes at most once every 2 seconds while both the main window and popover are closed or minimized. Opening either or connecting power restores the selected interval. History snapshots continue about every 10 seconds.
 
 ---
 

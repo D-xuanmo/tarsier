@@ -208,7 +208,7 @@ struct SettingsView: View {
                 ) {
                     settingRow(
                         title: L10n.t("刷新频率", "Refresh Interval"),
-                        subtitle: L10n.t("控制实时图表与菜单栏数据的更新间隔", "Controls update frequency for live charts and menu bar metrics")
+                        subtitle: L10n.t("使用电池且仅显示菜单栏时，刷新间隔至少为 2 秒", "On battery, menu bar only mode refreshes at most once every 2 seconds")
                     ) {
                         TarsierSegmentedControl(
                             items: refreshOptions.map { ($0.label, $0.value) },

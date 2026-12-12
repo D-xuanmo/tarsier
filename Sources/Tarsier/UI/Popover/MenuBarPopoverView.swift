@@ -81,10 +81,10 @@ struct MenuBarPopoverView: View {
         .background(TarsierPalette.popoverBackdropScrim.ignoresSafeArea())
         .environment(\.locale, settings.locale)
         .onAppear {
-            monitor.setPopoverShowingPorts(selectedTab == .ports)
+            monitor.setPopoverTab(selectedTab)
         }
         .onChangeCompat(of: selectedTab) { newTab in
-            monitor.setPopoverShowingPorts(newTab == .ports)
+            monitor.setPopoverTab(newTab)
         }
         .onChangeCompat(of: updateManager.status) { newStatus in
             if case .installFailed(let release, let error) = newStatus {

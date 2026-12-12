@@ -147,18 +147,29 @@ final class HardwareSensorsCollector {
 
     // MARK: - Thermal, Fans & Power Sensors (AppleSMC Primary + HID Fallback, Read-Only)
 
-    func collectTemperatures() -> ThermalMetrics {
-        var result = collectSMCSensors()
+    enum ThermalScope: Equatable {
+        case full
+        case menuBar(cpu: Bool, fans: Bool)
+
+        var includesCPU: Bool {
+            if case let .menuBar(cpu, _) = self { return cpu }
+            return true
+        }
+    }
+
+    func collectTemperatures(scope: ThermalScope = .full) -> ThermalMetrics {
+        var result = collectSMCSensors(scope: scope)
         result.thermalPressure = SystemThermalPressure(processInfoState: ProcessInfo.processInfo.thermalState)
         result.hasSMCConnection = (smcConn != 0)
 
-        let needCPU = (result.cpuTemperatureC == nil)
-        let needGPU = (result.gpuTemperatureC == nil)
-        let needSOC = (result.socTemperatureC == nil)
-        let needNAND = (result.nandTemperatureC == nil)
-        let needBat = (result.batteryTemperatureC == nil)
-        let needEnc = (result.enclosureTemperatureC == nil)
-        let needAmb = (result.ambientTemperatureC == nil)
+        let full = scope == .full
+        let needCPU = scope.includesCPU && result.cpuTemperatureC == nil
+        let needGPU = full && result.gpuTemperatureC == nil
+        let needSOC = full && result.socTemperatureC == nil
+        let needNAND = full && result.nandTemperatureC == nil
+        let needBat = full && result.batteryTemperatureC == nil
+        let needEnc = full && result.enclosureTemperatureC == nil
+        let needAmb = full && result.ambientTemperatureC == nil
 
         // 仅当某项温度在 SMC 中未采集到时，从已缓存的 HID 传感器兜底读取
         if needCPU || needGPU || needSOC || needNAND || needBat || needEnc || needAmb {
@@ -538,7 +549,7 @@ final class HardwareSensorsCollector {
         }.first
     }
 
-    private func collectSMCSensors() -> ThermalMetrics {
+    private func collectSMCSensors(scope: ThermalScope) -> ThermalMetrics {
         ensureSMCConnection()
         guard smcConn != 0 else { return ThermalMetrics() }
         ensureSMCKeyCache()
@@ -551,6 +562,12 @@ final class HardwareSensorsCollector {
 
         var metrics = ThermalMetrics()
         metrics.hasSMCConnection = true
+
+        if case let .menuBar(cpu, fans) = scope {
+            if cpu { metrics.cpuTemperatureC = avgTemp(for: activeCPUKeys) }
+            if fans { metrics.fans = collectFans() }
+            return metrics
+        }
 
         metrics.cpuTemperatureC = avgTemp(for: activeCPUKeys)
         var gpuZones: [GPUThermalZone] = []
@@ -601,37 +618,7 @@ final class HardwareSensorsCollector {
             sensors.append(TemperatureSensorItem(id: "wireless", category: .other, nameZh: "无线网卡", nameEn: "Wireless Module", temperatureC: v, source: "AppleSMC"))
         }
         metrics.temperatureSensors = sensors
-
-        // 读取实时风扇转速与手动/自动模式状态
-        if !activeFans.isEmpty {
-            let forceMask: Int? = activeFanForceMaskKey.flatMap {
-                readSMCNumeric($0, validRange: 0.0...65535.0).map { Int(round($0)) }
-            }
-            metrics.fans = activeFans.compactMap { fan in
-                guard let current = readSMCNumeric(fan.actualKey, validRange: 0.0...15000.0) else { return nil }
-                let minRPM = fan.minKey.flatMap { readSMCNumeric($0, validRange: 0.0...15000.0) }
-                let maxRPM = fan.maxKey.flatMap { readSMCNumeric($0, validRange: 100.0...15000.0) }
-                let targetRPM = fan.targetKey.flatMap { readSMCNumeric($0, validRange: 0.0...15000.0) }
-                let isManual: Bool
-                if let modeKey = fan.modeKey,
-                   let modeVal = readSMCNumeric(modeKey, validRange: 0.0...10.0) {
-                    isManual = Int(round(modeVal)) != 0
-                } else if let mask = forceMask {
-                    isManual = (mask & (1 << fan.index)) != 0
-                } else {
-                    isManual = false
-                }
-                return FanSensorMetrics(
-                    index: fan.index,
-                    rawName: fan.rawName,
-                    currentRPM: current,
-                    minRPM: minRPM,
-                    maxRPM: maxRPM,
-                    targetRPM: targetRPM,
-                    isManualMode: isManual
-                )
-            }
-        }
+        metrics.fans = collectFans()
 
         // 读取整机功耗与直流输入
         if let key = activeSystemPowerKey {
@@ -650,6 +637,34 @@ final class HardwareSensorsCollector {
         }
 
         return metrics
+    }
+
+    private func collectFans() -> [FanSensorMetrics] {
+        guard !activeFans.isEmpty else { return [] }
+        let forceMask = activeFanForceMaskKey.flatMap {
+            readSMCNumeric($0, validRange: 0.0...65535.0).map { Int(round($0)) }
+        }
+        return activeFans.compactMap { fan in
+            guard let current = readSMCNumeric(fan.actualKey, validRange: 0.0...15000.0) else { return nil }
+            let isManual: Bool
+            if let modeKey = fan.modeKey,
+               let modeVal = readSMCNumeric(modeKey, validRange: 0.0...10.0) {
+                isManual = Int(round(modeVal)) != 0
+            } else if let mask = forceMask {
+                isManual = (mask & (1 << fan.index)) != 0
+            } else {
+                isManual = false
+            }
+            return FanSensorMetrics(
+                index: fan.index,
+                rawName: fan.rawName,
+                currentRPM: current,
+                minRPM: fan.minKey.flatMap { readSMCNumeric($0, validRange: 0.0...15000.0) },
+                maxRPM: fan.maxKey.flatMap { readSMCNumeric($0, validRange: 100.0...15000.0) },
+                targetRPM: fan.targetKey.flatMap { readSMCNumeric($0, validRange: 0.0...15000.0) },
+                isManualMode: isManual
+            )
+        }
     }
 
     // MARK: - IOHIDEventSystemClient Fallback
@@ -1204,6 +1219,11 @@ final class HardwareSensorsCollector {
                     }
                     if let charging = desc[kIOPSIsChargingKey] as? Bool {
                         metrics.isCharging = charging
+                    }
+                    // 充满后可能停止充电。AppleSmartBattery 未提供外接电源状态时仍按接电频率刷新。
+                    if desc[kIOPSTypeKey] as? String == kIOPSInternalBatteryType,
+                       desc[kIOPSPowerSourceStateKey] as? String == kIOPSACPowerValue {
+                        metrics.isPluggedIn = true
                     }
                     if let timeToEmpty = desc[kIOPSTimeToEmptyKey] as? Int, timeToEmpty > 0 {
                         metrics.timeRemainingMinutes = timeToEmpty

@@ -223,7 +223,7 @@ final class SystemMonitor: ObservableObject {
     // Visibility state (used to throttle/skip off-screen heavy collectors)
     private var isMainWindowVisible: Bool = false
     private var isPopoverVisible: Bool = false
-    private var isPopoverShowingPorts: Bool = false
+    private var popoverTab: PopoverTab = .procs
 
     // Collectors (accessed exclusively on workerQueue)
     private let workerQueue = DispatchQueue(label: "com.tarsier.metrics.worker", qos: .utility)
@@ -276,8 +276,8 @@ final class SystemMonitor: ObservableObject {
     nonisolated(unsafe) private var energyAccumulatorSinceDate: Date? = nil
 
     private var timer: Timer?
-    private var tickCounter: Int = 0
     private var isSampling: Bool = false
+    private var pendingRefresh: (connections: Bool, forceAll: Bool)?
     private var appliedRuleKeys: Set<String> = []
     private var iconCache: [String: NSImage] = [:]
     private var iconCacheOrder: [String] = []
@@ -312,6 +312,7 @@ final class SystemMonitor: ObservableObject {
     func stop() {
         timer?.invalidate()
         timer = nil
+        pendingRefresh = nil
     }
 
     // MARK: - Visibility & Tab Lifecycle
@@ -319,29 +320,29 @@ final class SystemMonitor: ObservableObject {
     func setMainWindowVisible(_ visible: Bool) {
         guard isMainWindowVisible != visible else { return }
         isMainWindowVisible = visible
+        if timer != nil { scheduleTimer() }
         if visible {
-            let needPorts = (activeNav == .connections)
-            if needPorts && isSampling { refreshConnectionsNow() }
-            sampleNow(includeConnections: needPorts, forceAll: true)
+            sampleNow(includeConnections: activeNav == .connections, forceAll: true)
         }
     }
 
     func setPopoverVisible(_ visible: Bool) {
         guard isPopoverVisible != visible else { return }
         isPopoverVisible = visible
+        if timer != nil { scheduleTimer() }
         if !visible {
-            isPopoverShowingPorts = false
+            popoverTab = .procs
         } else {
-            sampleNow(includeConnections: isPopoverShowingPorts, forceAll: true)
+            sampleNow(includeConnections: popoverTab == .ports, forceAll: true)
         }
     }
 
-    func setPopoverShowingPorts(_ showing: Bool) {
-        guard isPopoverShowingPorts != showing else { return }
-        isPopoverShowingPorts = showing
-        if showing && isPopoverVisible {
-            refreshConnectionsNow()
-        }
+    func setPopoverTab(_ tab: PopoverTab) {
+        guard popoverTab != tab else { return }
+        popoverTab = tab
+        guard isPopoverVisible else { return }
+        if tab == .ports { refreshConnectionsNow() }
+        if tab == .procs { sampleNow(forceAll: true) }
     }
 
     func selectNav(_ tab: MainNavTab) {
@@ -349,7 +350,7 @@ final class SystemMonitor: ObservableObject {
         activeNav = tab
         switch tab {
         case .processes, .performance:
-            sampleNow(includeConnections: false, forceAll: true)
+            if isMainWindowVisible { sampleNow(forceAll: true) }
         case .connections:
             if isMainWindowVisible { refreshConnectionsNow() }
         case .startup:
@@ -359,14 +360,21 @@ final class SystemMonitor: ObservableObject {
         }
     }
 
+    nonisolated static func samplingInterval(requested: TimeInterval, visible: Bool, battery: BatteryMetrics) -> TimeInterval {
+        let onBattery = battery.isPresent && !battery.isPluggedIn && !battery.isCharging
+        return max(!visible && onBattery ? 2 : 0.5, requested)
+    }
+
     private func scheduleTimer() {
+        let interval = Self.samplingInterval(
+            requested: AppSettings.shared.refreshInterval,
+            visible: isMainWindowVisible || isPopoverVisible, battery: battery
+        )
+        guard timer?.timeInterval != interval else { return }
         timer?.invalidate()
-        let interval = max(0.5, AppSettings.shared.refreshInterval)
         let t = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                guard let self else { return }
-                self.tickCounter += 1
-                self.sampleNow(includeConnections: false, forceAll: false)
+                self?.sampleNow()
             }
         }
         // 允许系统合并定时器唤醒，降低功耗与 CPU 唤醒次数
@@ -375,7 +383,14 @@ final class SystemMonitor: ObservableObject {
     }
 
     func sampleNow(includeConnections: Bool = false, forceAll: Bool = false) {
-        guard !isSampling else { return }
+        guard !isSampling else {
+            // 定时刷新直接跳过。打开窗口或手动刷新时，合并为一次补采，避免停留在精简快照。
+            if forceAll || includeConnections {
+                pendingRefresh = (includeConnections || pendingRefresh?.connections == true,
+                                  forceAll || pendingRefresh?.forceAll == true)
+            }
+            return
+        }
         isSampling = true
 
         let settings = AppSettings.shared
@@ -387,16 +402,21 @@ final class SystemMonitor: ObservableObject {
         let anyVisible = mainVisible || popVisible
         let nav = activeNav
         let perfTab = activePerfTab
-        let viewingProcesses = popVisible || (mainVisible && nav == .processes)
+        let processPage = mainVisible && nav == .processes
+        let viewingProcesses = (popVisible && popoverTab == .procs) || processPage
         let viewingBatteryPerf = mainVisible && nav == .performance && perfTab == .battery
         let viewingThermalPerf = mainVisible && nav == .performance && perfTab == .thermal
         let viewingPerfOrProcs = popVisible || (mainVisible && (nav == .processes || nav == .performance))
-        let viewingPorts = (mainVisible && nav == .connections) || (popVisible && isPopoverShowingPorts)
-        let wantTemp = anyVisible || settings.showMenuBarTemp || settings.showMenuBarFan || forceAll
-        let wantNet = anyVisible || settings.showMenuBarNetwork || forceAll
+        let viewingPorts = (mainVisible && nav == .connections) || (popVisible && popoverTab == .ports)
+        let wantCPUHeat = anyVisible || settings.showMenuBarTemp || settings.effectiveShowMenuBarIcon(
+            hasTemperature: cpu.temperatureC != nil, hasBattery: battery.isPresent, hasFans: thermal.hasFans
+        )
+        let wantFans = settings.showMenuBarFan
+        let wantTemp = wantCPUHeat || wantFans || forceAll || thermal.hasManualFanMode
+        let wantNet = viewingPerfOrProcs || (mainVisible && nav == .settings) || settings.showMenuBarNetwork || forceAll
         let wantBattery = popVisible || (mainVisible && nav == .performance) || settings.showMenuBarBattery || forceAll
-        let currentSelectedPid = (mainVisible && nav == .processes) ? selectedPid : nil
-        let existingProcs = processes
+        let currentSelectedPid = processPage ? selectedPid : nil
+        let needsInitialProcesses = processes.isEmpty
         let existingEnergyEmpty = appEnergyState.isEmpty
 
         workerQueue.async { [weak self] in
@@ -416,14 +436,26 @@ final class SystemMonitor: ObservableObject {
             let shouldScanConnections = includeConnections || (viewingPorts && (self.lastConnectionsScanTime == 0 || (now - self.lastConnectionsScanTime) >= 3.0))
             let shouldScanRules = !rules.isEmpty && (self.lastRuleProcessScanTime == 0 || (now - self.lastRuleProcessScanTime) >= 3.0)
             let shouldScanProcesses = viewingProcesses || shouldScanEnergy || shouldScanConnections || shouldRecordHistory || shouldScanRules || forceAll
+            // 浮窗底栏、侧栏计数和性能页的进程统计复用历史采样，不单独触发进程扫描。
+            let publishProcesses = viewingProcesses || forceAll || needsInitialProcesses || (anyVisible && shouldRecordHistory)
 
             // 1. 始终采集的轻量核心指标（CPU + 内存，< 0.1ms）
             var cpuSnap = self.cpuMemCollector.collectCPU()
             let memSnap = self.cpuMemCollector.collectMemory()
 
-            // 2. 按需采集温度（每 2 秒，带 HID 缓存）
+            // 2. 菜单栏只读取所需传感器。历史、窗口、手动风扇和强制刷新使用完整读数。
+            var sampledThermal: ThermalMetrics?
             if shouldScanTemp {
-                self.lastThermalSnap = self.sensorCollector.collectTemperatures()
+                let full = anyVisible || shouldRecordHistory || forceAll || self.lastThermalSnap.hasManualFanMode
+                let scope: HardwareSensorsCollector.ThermalScope = full ? .full : .menuBar(cpu: wantCPUHeat, fans: wantFans)
+                let reading = self.sensorCollector.collectTemperatures(scope: scope)
+                sampledThermal = reading
+                if full {
+                    self.lastThermalSnap = reading
+                } else {
+                    if wantCPUHeat { self.lastThermalSnap.cpuTemperatureC = reading.cpuTemperatureC }
+                    if wantFans { self.lastThermalSnap.fans = reading.fans }
+                }
                 self.lastTempSampleTime = now
             }
             cpuSnap.temperatureC = self.lastThermalSnap.cpuTemperatureC
@@ -489,14 +521,14 @@ final class SystemMonitor: ObservableObject {
             var triggeredRuleIDs: [UUID] = []
 
             if shouldScanProcesses {
-                let collected = self.processCollector.collectProcesses()
+                let collected = self.processCollector.collectProcesses(includeInspectorDetails: publishProcesses)
                 procList = collected
-                if viewingProcesses || forceAll {
+                if publishProcesses {
                     groups = Self.buildAppGroups(from: collected)
                 }
-                let shouldBuildEnergyList = shouldScanEnergy || forceAll || existingEnergyEmpty
-                energySnap = self.updateAndBuildAppEnergy(from: collected, buildList: shouldBuildEnergyList)
-                if shouldBuildEnergyList {
+                let energy = self.updateAndBuildAppEnergy(from: collected, buildList: shouldScanEnergy)
+                if shouldScanEnergy {
+                    energySnap = energy
                     self.lastEnergySampleTime = now
                 }
 
@@ -541,8 +573,7 @@ final class SystemMonitor: ObservableObject {
             var selectedPorts: PortScanResult?
             if let selPid = currentSelectedPid,
                (forceAll || self.lastSelectedPidPortScanTime == 0 || (now - self.lastSelectedPidPortScanTime) >= 2.0) {
-                let sourceProcs = procList ?? existingProcs
-                let procName = sourceProcs.first(where: { $0.pid == selPid })?.name ?? "PID \(selPid)"
+                let procName = procList?.first(where: { $0.pid == selPid })?.name ?? "PID \(selPid)"
                 selectedPorts = self.portLockScanner.scanConnections(forPid: selPid, processName: procName)
                 self.lastSelectedPidPortScanTime = now
             }
@@ -551,7 +582,7 @@ final class SystemMonitor: ObservableObject {
             let sample = PerformanceSample(
                 timestamp: now + Date.timeIntervalBetween1970AndReferenceDate,
                 cpu: cpuSnap, memory: memSnap, disk: diskSnap, network: netSnap, gpu: gpuSnap,
-                battery: batSnap, thermal: shouldScanTemp ? thermalSnap : nil
+                battery: batSnap, thermal: sampledThermal
             )
             // 10. 每 10 秒写一次本地历史记录
             if shouldRecordHistory {
@@ -570,16 +601,19 @@ final class SystemMonitor: ObservableObject {
 
             Task { @MainActor in
                 // 单次采样合并触发一次 objectWillChange，替代逐字段 @Published 的数十次广播
-                self.objectWillChange.send()
+                if self.isMainWindowVisible || self.isPopoverVisible { self.objectWillChange.send() }
                 self.cpu = cpuSnap
                 self.memory = memSnap
                 self.performanceHistory.append(sample, isSnapshot: shouldRecordHistory)
                 if let netSnap { self.network = netSnap }
                 if let diskSnap { self.disk = diskSnap }
                 if let gpuSnap { self.gpu = gpuSnap }
-                if let batSnap { self.battery = batSnap }
+                if let batSnap {
+                    self.battery = batSnap
+                    if self.timer != nil { self.scheduleTimer() }
+                }
                 self.thermal = thermalSnap
-                if let energySnap, (shouldScanEnergy || forceAll || existingEnergyEmpty) {
+                if let energySnap {
                     self.appEnergyState.apply(
                         liveItems: energySnap.liveItems,
                         cumulativeItems: energySnap.cumulativeItems,
@@ -589,17 +623,12 @@ final class SystemMonitor: ObservableObject {
                         sinceDate: energySnap.sinceDate
                     )
                 }
-                if let procList {
-                    // 仅当界面可见进程视图或尚无数据时发布到 Observable，避免后台纯写历史时唤醒无关视图
-                    if viewingProcesses || forceAll || self.processes.isEmpty {
-                        self.processes = procList
-                        if let groups {
-                            self.appGroups = groups
-                            self.runningAppCount = groups.reduce(0) { $0 + ($1.bundlePath != nil ? 1 : 0) }
-                        }
-                        if self.selectedPid == nil {
-                            self.selectedPid = procList.max(by: { $0.cpuPercent < $1.cpuPercent })?.pid
-                        }
+                if let procList, let groups {
+                    self.processes = procList
+                    self.appGroups = groups
+                    self.runningAppCount = groups.reduce(0) { $0 + ($1.bundlePath != nil ? 1 : 0) }
+                    if self.selectedPid == nil {
+                        self.selectedPid = procList.max(by: { $0.cpuPercent < $1.cpuPercent })?.pid
                     }
                 }
                 if let portScan {
@@ -620,6 +649,10 @@ final class SystemMonitor: ObservableObject {
 
                 self.isSampling = false
                 self.onMenuBarUpdate?()
+                if let pending = self.pendingRefresh {
+                    self.pendingRefresh = nil
+                    self.sampleNow(includeConnections: pending.connections, forceAll: pending.forceAll)
+                }
             }
         }
     }
@@ -657,6 +690,7 @@ final class SystemMonitor: ObservableObject {
         try await historyStore.clearAll()
         objectWillChange.send()
         performanceHistory = PerformanceHistory()
+        onMenuBarUpdate?()
     }
 
     // MARK: - Actions
@@ -668,7 +702,7 @@ final class SystemMonitor: ObservableObject {
         workerQueue.async { [weak self] in
             guard let self else { return }
             // 每次文件占用扫描都实时采集最新进程列表，避免停留在文件占用页时遗漏新启动的进程
-            let freshProcs = self.processCollector.collectProcesses()
+            let freshProcs = self.processCollector.collectProcesses(includeInspectorDetails: false)
             let scanResult = self.portLockScanner.scanFileLocks(targetPath: path, processes: freshProcs)
             Task { @MainActor in
                 self.fileLocks = scanResult.locks
@@ -693,7 +727,7 @@ final class SystemMonitor: ObservableObject {
         workerQueue.async { [weak self] in
             guard let self else { return }
             // 进程页隐藏期间不会持续发布 processes，手动刷新必须重新枚举。
-            let procs = self.processCollector.collectProcesses()
+            let procs = self.processCollector.collectProcesses(includeInspectorDetails: false)
             let scan = self.portLockScanner.scanConnections(processes: procs)
             self.lastConnectionsScanTime = Date().timeIntervalSinceReferenceDate
             Task { @MainActor in
@@ -1073,13 +1107,7 @@ final class SystemMonitor: ObservableObject {
         workerQueue.async { [weak self] in
             guard let self else { return }
             // 先推进一次基线采样，确保所有当前存活进程都已登记进 seenEnergyPids
-            let baseline = self.processCollector.collectProcesses()
-            var currentPids: Set<PidEnergyKey> = []
-            currentPids.reserveCapacity(baseline.count)
-            for p in baseline where !p.isSystemRestricted {
-                currentPids.insert(PidEnergyKey(pid: p.pid, startTimeKey: p.startTimeKey))
-            }
-            self.seenEnergyPids = currentPids
+            let baseline = self.processCollector.collectProcesses(includeInspectorDetails: false)
             self.appEnergyTotalNj.removeAll()
             self.appEnergySmoothedWatts.removeAll()
             self.appEnergyMeta.removeAll()
@@ -1126,24 +1154,16 @@ final class SystemMonitor: ObservableObject {
                     if p.cumulativeEnergyNanojoules > 0 {
                         appEnergyTotalNj[groupKey, default: 0] &+= p.cumulativeEnergyNanojoules
                     }
-                    seenEnergyPids.insert(pidKey)
                 }
             }
         }
-        seenEnergyPids = seenEnergyPids.intersection(currentPids)
+        seenEnergyPids = currentPids
 
         // 更新所有活跃应用的元数据与实时平滑功耗
-        var livePrimaryMap: [String: ProcessItem] = [:]
         var liveRawStats: [String: (watts: Double, wakeups: Double, cpu: Double, impact: Double, pCoreRatio: Double, count: Int)] = [:]
 
         for (key, procs) in liveBuckets {
-            let pidSet = Set(procs.map(\.pid))
-            let primary = procs
-                .filter(\.isMainAppProcess)
-                .min(by: { $0.pid < $1.pid })
-                ?? procs.filter { !pidSet.contains($0.ppid) }.min(by: { $0.pid < $1.pid })
-                ?? procs.min(by: { $0.pid < $1.pid })!
-            livePrimaryMap[key] = primary
+            let primary = Self.primaryProcess(in: procs)
 
             appEnergyMeta[key] = AppEnergyMeta(
                 appName: primary.appName,
@@ -1163,6 +1183,7 @@ final class SystemMonitor: ObservableObject {
             }
             appEnergySmoothedWatts[key] = smoothed
 
+            guard buildList else { continue }
             let wakeups = procs.reduce(0.0) { $0 + $1.wakeupsPerSec }
             let cpu = procs.reduce(0.0) { $0 + $1.cpuPercent }
             let diskMBs = procs.reduce(0.0) { $0 + $1.diskReadBytesPerSec + $1.diskWriteBytesPerSec } / 1_048_576.0
@@ -1309,6 +1330,17 @@ final class SystemMonitor: ObservableObject {
 
     // MARK: - Grouping & Tree Builders
 
+    // 分组由实际进程生成，至少有一个成员。单进程应用无需再建 PID 集合或筛选子进程。
+    nonisolated private static func primaryProcess(in procs: [ProcessItem]) -> ProcessItem {
+        if procs.count == 1 { return procs[0] }
+        if let main = procs.lazy.filter(\.isMainAppProcess).min(by: { $0.pid < $1.pid }) {
+            return main
+        }
+        let pidSet = Set(procs.map(\.pid))
+        return procs.lazy.filter { !pidSet.contains($0.ppid) }.min(by: { $0.pid < $1.pid })
+            ?? procs.min(by: { $0.pid < $1.pid })!
+    }
+
     nonisolated private static func buildAppGroups(from list: [ProcessItem]) -> [AppProcessGroup] {
         var buckets: [String: [ProcessItem]] = [:]
         for p in list {
@@ -1316,13 +1348,7 @@ final class SystemMonitor: ObservableObject {
             buckets[key, default: []].append(p)
         }
         return buckets.map { key, procs in
-            let pidSet = Set(procs.map(\.pid))
-            // 稳定选择宿主主进程（不再按 CPU 最高子进程随机跳动）
-            let primary = procs
-                .filter(\.isMainAppProcess)
-                .min(by: { $0.pid < $1.pid })
-                ?? procs.filter { !pidSet.contains($0.ppid) }.min(by: { $0.pid < $1.pid })
-                ?? procs.min(by: { $0.pid < $1.pid })!
+            let primary = primaryProcess(in: procs)
 
             let sorted = procs.sorted { a, b in
                 if a.pid == primary.pid { return true }
