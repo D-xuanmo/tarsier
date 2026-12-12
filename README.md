@@ -140,6 +140,8 @@
 - **Quick Actions**: Reveal in Finder, copy path, toggle **Efficiency Mode (E-Core)**, gracefully quit, force quit, or terminate an entire process tree.
 
 ### 3. Seven Hardware Performance Monitors
+Use the selector at the top of Performance to view the last **2, 5, 10 or 30 minutes, or 1, 6 or 24 hours**. All charts share the selection, which defaults to 5 minutes and is remembered across launches. Ranges up to 10 minutes show live readings from the current session. Longer ranges and earlier sessions use [local snapshots](#5-local-history-playback). Hover for sample times and values. Gaps indicate missing readings.
+
 - **CPU**: Overall & per-logical-core line charts, independent P-Core and E-Core cluster curves, core temperatures, load averages, L1/L2 caches, and system uptime.
 - **Memory**: App / Wired / Compressed / Cached composition breakdown, memory pressure level, Swap usage, and page-in/page-out statistics.
 - **Disk**: Live read/write throughput, IOPS, average latency, volume capacity, and NVMe / APFS SMART health and temperature info.

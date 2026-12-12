@@ -273,10 +273,15 @@ struct SettingsView: View {
                         .buttonStyle(.plain)
 
                         Button {
-                            monitor.historyStore.clearAll()
-                            monitor.historySamples = []
-                            dbSizeBytes = 0
-                            monitor.showToast(L10n.t("已清空本地历史记录", "Cleared local history database"))
+                            Task {
+                                do {
+                                    try await monitor.clearHistory()
+                                    dbSizeBytes = monitor.historyStore.databaseFileSizeBytes
+                                    monitor.showToast(L10n.t("已清空本地历史记录", "Cleared local history database"))
+                                } catch {
+                                    monitor.showToast(L10n.t("清空历史失败", "Could not clear history") + " · " + error.localizedDescription)
+                                }
+                            }
                         } label: {
                             Label(L10n.t("清空历史", "Clear History"), systemImage: "trash")
                                 .font(.system(size: 11.5, weight: .medium))

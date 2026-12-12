@@ -82,7 +82,7 @@ enum PerformanceSubTab: String, CaseIterable, Identifiable {
 
 @MainActor
 final class SystemMonitor: ObservableObject {
-    static let shared = SystemMonitor()
+    static let shared = SystemMonitor(historyStore: HistoryStore())
 
     // MARK: - Low-Frequency Sub-Stores
     // 将导航、端口、文件锁、启动项与历史回放拆分为独立 ObservableObject，
@@ -169,32 +169,18 @@ final class SystemMonitor: ObservableObject {
     var thermal = ThermalMetrics()
     var isUpdatingFanControl: Bool = false
 
-    // Ring buffers (60 points for smooth rolling charts)
-    let ringCapacity = 60
-    var cpuHistory: [Double] = Array(repeating: 0, count: 60)
-    var cpuSysHistory: [Double] = Array(repeating: 0, count: 60)
-    var pCoreHistory: [Double] = Array(repeating: 0, count: 60)
-    var eCoreHistory: [Double] = Array(repeating: 0, count: 60)
-    var clusterHistories: [String: [Double]] = [:]
-    var coreHistories: [[Double]] = []
-    var memHistory: [Double] = Array(repeating: 0, count: 60)
-    var netDownHistory: [Double] = Array(repeating: 0, count: 60) // MB/s
-    var netUpHistory: [Double] = Array(repeating: 0, count: 60)   // MB/s
-    var diskReadHistory: [Double] = Array(repeating: 0, count: 60) // MB/s
-    var diskWriteHistory: [Double] = Array(repeating: 0, count: 60) // MB/s
-    var diskIOPSHistory: [Double] = Array(repeating: 0, count: 60)
-    var gpuHistory: [Double] = Array(repeating: 0, count: 60)
-    var gpuRendererHistory: [Double] = Array(repeating: 0, count: 60)
-    var gpuTilerHistory: [Double] = Array(repeating: 0, count: 60)
-    var gpuMemoryGBHistory: [Double] = Array(repeating: 0, count: 60)
-    var gpuPowerHistory: [Double] = Array(repeating: 0, count: 60)
-    var gpuFreqHistory: [Double] = Array(repeating: 0, count: 60)
-    var batteryPowerHistory: [Double] = Array(repeating: 0, count: 60)
-    var fanSpeedHistory: [Double] = Array(repeating: 0, count: 60)
-    var fanHistories: [[Double]] = []
-    var cpuTempHistory: [Double] = Array(repeating: 0, count: 60)
-    var gpuTempHistory: [Double] = Array(repeating: 0, count: 60)
-    var systemPowerHistory: [Double] = Array(repeating: 0, count: 60)
+    private(set) var performanceHistory = PerformanceHistory()
+    private var didLoadPerformanceHistory = false
+
+    // 进程页及浮窗仍使用最近 60 个读数，不随性能页的时间范围变化。
+    var cpuHistory: [Double] { performanceHistory.recentValues { $0.cpu } }
+    var cpuSysHistory: [Double] { performanceHistory.recentValues { $0.details?.cpuSystem } }
+    var memHistory: [Double] { performanceHistory.recentValues { $0.memory } }
+    var netDownHistory: [Double] { performanceHistory.recentValues { $0.netDown } }
+    var netUpHistory: [Double] { performanceHistory.recentValues { $0.details?.netUp } }
+    var diskReadHistory: [Double] { performanceHistory.recentValues { $0.details?.diskRead } }
+    var diskWriteHistory: [Double] { performanceHistory.recentValues { $0.details?.diskWrite } }
+    var gpuHistory: [Double] { performanceHistory.recentValues { $0.gpu } }
 
     // Live Process Snapshot
     var processes: [ProcessItem] = []
@@ -265,12 +251,11 @@ final class SystemMonitor: ObservableObject {
     private let sensorCollector = HardwareSensorsCollector()
     private let portLockScanner = PortAndFileLockScanner()
     private let startupManager = StartupManager()
-    let historyStore = HistoryStore()
+    let historyStore: HistoryStore
 
     // Cached snapshots & timestamps (accessed exclusively on workerQueue)
     nonisolated(unsafe) private var lastThermalSnap = ThermalMetrics()
     nonisolated(unsafe) private var lastDiskSnap = DiskMetrics()
-    nonisolated(unsafe) private var lastGPUSnap = GPUMetrics()
     nonisolated(unsafe) private var lastBatterySnap = BatteryMetrics()
     nonisolated(unsafe) private var lastTempSampleTime: TimeInterval = 0
     nonisolated(unsafe) private var lastBatterySampleTime: TimeInterval = 0
@@ -326,7 +311,9 @@ final class SystemMonitor: ObservableObject {
     var onMenuBarUpdate: (() -> Void)?
     var onMenuBarLayoutChange: (() -> Void)?
 
-    private init() {}
+    init(historyStore: HistoryStore) {
+        self.historyStore = historyStore
+    }
 
     func start() {
         stop()
@@ -440,9 +427,9 @@ final class SystemMonitor: ObservableObject {
 
             let shouldRecordHistory = (self.lastHistoryRecordTime == 0) || ((now - self.lastHistoryRecordTime) >= 10.0)
             let tempInterval: TimeInterval = viewingThermalPerf ? 0.9 : 2.0
-            let shouldScanTemp = wantTemp && (forceAll || self.lastTempSampleTime == 0 || (now - self.lastTempSampleTime) >= tempInterval)
+            let shouldScanTemp = shouldRecordHistory || (wantTemp && (forceAll || self.lastTempSampleTime == 0 || (now - self.lastTempSampleTime) >= tempInterval))
             let batteryInterval: TimeInterval = viewingBatteryPerf ? 2.0 : 5.0
-            let shouldScanBattery = (wantBattery || shouldRecordHistory) && (forceAll || self.lastBatterySampleTime == 0 || (now - self.lastBatterySampleTime) >= batteryInterval)
+            let shouldScanBattery = shouldRecordHistory || (wantBattery && (forceAll || self.lastBatterySampleTime == 0 || (now - self.lastBatterySampleTime) >= batteryInterval))
             let shouldScanEnergy = viewingBatteryPerf && (forceAll || existingEnergyEmpty || self.lastEnergySampleTime == 0 || (now - self.lastEnergySampleTime) >= 2.0)
             let shouldScanDisk = viewingPerfOrProcs || shouldRecordHistory || forceAll
             let shouldScanGPU = viewingPerfOrProcs || shouldRecordHistory || forceAll
@@ -483,7 +470,6 @@ final class SystemMonitor: ObservableObject {
                 var g = self.sensorCollector.collectGPU()
                 g.temperatureC = self.lastThermalSnap.gpuTemperatureC
                 g.zoneTemperatures = self.lastThermalSnap.gpuZoneTemperatures
-                self.lastGPUSnap = g
                 gpuSnap = g
             }
 
@@ -584,6 +570,12 @@ final class SystemMonitor: ObservableObject {
                 self.lastSelectedPidPortScanTime = now
             }
 
+            // 实时曲线与本地快照共用采样时间及单位，未采集的指标留空。
+            let sample = PerformanceSample(
+                timestamp: now + Date.timeIntervalBetween1970AndReferenceDate,
+                cpu: cpuSnap, memory: memSnap, disk: diskSnap, network: netSnap, gpu: gpuSnap,
+                battery: batSnap, thermal: shouldScanTemp ? thermalSnap : nil
+            )
             // 10. 每 10 秒写一次本地历史记录
             if shouldRecordHistory {
                 self.lastHistoryRecordTime = now
@@ -592,19 +584,11 @@ final class SystemMonitor: ObservableObject {
                     .sorted { $0.cpuPercent > $1.cpuPercent }
                     .prefix(5)
                     .map { HistoryTopProcess(pid: $0.pid, name: $0.name, cpuPercent: $0.cpuPercent, memoryBytes: $0.memoryBytes) }
-                let d = diskSnap ?? self.lastDiskSnap
-                let g = gpuSnap ?? self.lastGPUSnap
-                let b = batSnap ?? self.lastBatterySnap
-                let netDown = (netSnap?.downBytesPerSec ?? 0) / 1_048_576.0
-                self.historyStore.record(
-                    cpu: cpuSnap.totalUsage,
-                    mem: memSnap.usedPercentage,
-                    diskMBs: (d.readBytesPerSec + d.writeBytesPerSec) / 1_048_576.0,
-                    netDownMBs: netDown,
-                    gpu: g.utilizationPercent,
-                    batteryWatts: abs(b.powerWatts),
-                    topProcesses: Array(top)
-                )
+                self.historyStore.record(sample, topProcesses: Array(top)) { [weak self] error in
+                    Task { @MainActor in
+                        self?.showToast(L10n.t("历史记录写入失败", "History write failed") + " · " + error.localizedDescription)
+                    }
+                }
                 if self.lastPruneTime == 0 || (now - self.lastPruneTime) >= 300.0 {
                     self.lastPruneTime = now
                     self.historyStore.pruneOlderThan(days: retentionDays)
@@ -616,84 +600,12 @@ final class SystemMonitor: ObservableObject {
                 self.objectWillChange.send()
                 self.cpu = cpuSnap
                 self.memory = memSnap
-                self.pushRing(&self.cpuHistory, cpuSnap.totalUsage)
-                self.pushRing(&self.cpuSysHistory, cpuSnap.systemUsage)
-                self.pushRing(&self.pCoreHistory, cpuSnap.pCoreAverage)
-                self.pushRing(&self.eCoreHistory, cpuSnap.eCoreAverage)
-                for cluster in cpuSnap.clusters {
-                    var history = self.clusterHistories[cluster.id] ?? Array(repeating: 0, count: self.ringCapacity)
-                    self.pushRing(&history, cluster.averageUsage)
-                    self.clusterHistories[cluster.id] = history
-                }
-                if !cpuSnap.coreUsages.isEmpty {
-                    if self.coreHistories.count != cpuSnap.coreUsages.count {
-                        self.coreHistories = Array(
-                            repeating: Array(repeating: 0, count: self.ringCapacity),
-                            count: cpuSnap.coreUsages.count
-                        )
-                    }
-                    for idx in 0..<cpuSnap.coreUsages.count {
-                        self.pushRing(&self.coreHistories[idx], cpuSnap.coreUsages[idx])
-                    }
-                }
-                self.pushRing(&self.memHistory, memSnap.usedPercentage)
-
-                if let netSnap {
-                    self.network = netSnap
-                    self.pushRing(&self.netDownHistory, netSnap.downBytesPerSec / 1_048_576.0)
-                    self.pushRing(&self.netUpHistory, netSnap.upBytesPerSec / 1_048_576.0)
-                }
-                if let diskSnap {
-                    self.disk = diskSnap
-                    self.pushRing(&self.diskReadHistory, diskSnap.readBytesPerSec / 1_048_576.0)
-                    self.pushRing(&self.diskWriteHistory, diskSnap.writeBytesPerSec / 1_048_576.0)
-                    self.pushRing(&self.diskIOPSHistory, diskSnap.readIOPS + diskSnap.writeIOPS)
-                }
-                if let gpuSnap {
-                    self.gpu = gpuSnap
-                    self.pushRing(&self.gpuHistory, gpuSnap.utilizationPercent)
-                    self.pushRing(&self.gpuRendererHistory, gpuSnap.rendererPercent)
-                    self.pushRing(&self.gpuTilerHistory, gpuSnap.tilerPercent)
-                    self.pushRing(&self.gpuMemoryGBHistory, Double(gpuSnap.inUseMemoryBytes) / 1_073_741_824.0)
-                    self.pushRing(&self.gpuPowerHistory, gpuSnap.powerWatts ?? 0)
-                    self.pushRing(&self.gpuFreqHistory, gpuSnap.frequencyMHz ?? 0)
-                }
-                if let batSnap {
-                    self.battery = batSnap
-                    self.pushRing(&self.batteryPowerHistory, abs(batSnap.powerWatts))
-                }
+                self.performanceHistory.append(sample, isSnapshot: shouldRecordHistory)
+                if let netSnap { self.network = netSnap }
+                if let diskSnap { self.disk = diskSnap }
+                if let gpuSnap { self.gpu = gpuSnap }
+                if let batSnap { self.battery = batSnap }
                 self.thermal = thermalSnap
-                self.pushRing(&self.fanSpeedHistory, thermalSnap.maxFanRPM)
-                if !thermalSnap.fans.isEmpty {
-                    if self.fanHistories.count != thermalSnap.fans.count {
-                        self.fanHistories = Array(
-                            repeating: Array(repeating: 0, count: self.ringCapacity),
-                            count: thermalSnap.fans.count
-                        )
-                    }
-                    for idx in 0..<thermalSnap.fans.count {
-                        self.pushRing(&self.fanHistories[idx], thermalSnap.fans[idx].currentRPM)
-                    }
-                } else if !self.fanHistories.isEmpty {
-                    self.fanHistories = []
-                }
-                if let cpuTemp = thermalSnap.cpuTemperatureC {
-                    self.pushRing(&self.cpuTempHistory, cpuTemp)
-                } else {
-                    self.pushRing(&self.cpuTempHistory, 0)
-                }
-                if let gpuTemp = thermalSnap.gpuTemperatureC {
-                    self.pushRing(&self.gpuTempHistory, gpuTemp)
-                } else {
-                    self.pushRing(&self.gpuTempHistory, 0)
-                }
-                if let sysPower = thermalSnap.systemPowerWatts {
-                    self.pushRing(&self.systemPowerHistory, sysPower)
-                } else if let dcPower = thermalSnap.dcInPowerWatts {
-                    self.pushRing(&self.systemPowerHistory, dcPower)
-                } else {
-                    self.pushRing(&self.systemPowerHistory, 0)
-                }
                 if let energySnap, (shouldScanEnergy || forceAll || existingEnergyEmpty) {
                     self.appEnergyState.apply(
                         liveItems: energySnap.liveItems,
@@ -762,13 +674,24 @@ final class SystemMonitor: ObservableObject {
         }
     }
 
-    func clusterHistory(for clusterId: String) -> [Double] {
-        clusterHistories[clusterId] ?? Array(repeating: 0, count: ringCapacity)
+    func loadPerformanceHistory() async {
+        guard !didLoadPerformanceHistory else { return }
+        do {
+            let stored = try await historyStore.fetchPerformance(through: Date().timeIntervalSince1970)
+            guard !Task.isCancelled else { return }
+            objectWillChange.send()
+            performanceHistory.prepend(stored)
+            didLoadPerformanceHistory = true
+        } catch {
+            showToast(L10n.t("性能历史读取失败", "Performance history unavailable") + " · " + error.localizedDescription)
+        }
     }
 
-    private func pushRing(_ arr: inout [Double], _ val: Double) {
-        if arr.count >= ringCapacity { arr.removeFirst() }
-        arr.append(val)
+    func clearHistory() async throws {
+        try await historyStore.clearAll()
+        objectWillChange.send()
+        performanceHistory = PerformanceHistory()
+        historySamples = []
     }
 
     // MARK: - Actions

@@ -27,28 +27,43 @@ private enum ThermalSensorDisplayMode: String, CaseIterable {
 }
 
 struct PerformanceView: View {
-    @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var monitor: SystemMonitor
+    @AppStorage("performance_range_minutes") private var range: PerformanceRange = .fiveMinutes
+
+    var body: some View {
+        let charts = monitor.performanceHistory.chart(for: range)
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Text(L10n.t("最近", "Last"))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+                TarsierSegmentedControl(
+                    options: PerformanceRange.allCases,
+                    selection: $range,
+                    title: \.localizedTitle,
+                    size: .compact
+                )
+                Spacer()
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 10)
+
+            PerformanceContent(monitor: monitor, navigation: monitor.navigation, charts: charts)
+        }
+        .task { await monitor.loadPerformanceHistory() }
+    }
+}
+
+private struct PerformanceContent: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let monitor: SystemMonitor
     @ObservedObject var navigation: SystemMonitor.NavigationState
     @ObservedObject private var settings = AppSettings.shared
+    let charts: PerformanceChartData
     @State private var hoveredTab: PerformanceSubTab? = nil
     @State private var cpuChartMode: CPUChartDisplayMode = .combined
     @State private var thermalSensorMode: ThermalSensorDisplayMode = .chassis
     @State private var customFanPercent: Double = 50
-
-    init(monitor: SystemMonitor) {
-        self.monitor = monitor
-        self.navigation = monitor.navigation
-    }
-
-    private var sampleIntervalSeconds: Double {
-        max(0.5, settings.refreshInterval)
-    }
-
-    private var timeWindowLabel: String {
-        let secs = Int(round(Double(monitor.ringCapacity) * sampleIntervalSeconds))
-        return L10n.t("\(secs) 秒", "\(secs)s")
-    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -157,8 +172,9 @@ struct PerformanceView: View {
         switch tab {
         case .cpu:
             SmoothWaveChart(
-                primary: monitor.cpuHistory,
-                secondary: monitor.cpuSysHistory,
+                axis: charts.axis,
+                primary: charts.values { $0.cpu },
+                secondary: charts.values { $0.details?.cpuSystem },
                 primaryColor: accent,
                 secondaryColor: TarsierPalette.cpuSystem,
                 maxValue: 100,
@@ -167,15 +183,17 @@ struct PerformanceView: View {
             )
         case .memory:
             SmoothWaveChart(
-                primary: monitor.memHistory,
+                axis: charts.axis,
+                primary: charts.values { $0.memory },
                 primaryColor: accent,
                 maxValue: 100,
                 lineWidth: 1.3
             )
         case .disk:
             SmoothWaveChart(
-                primary: monitor.diskReadHistory,
-                secondary: monitor.diskWriteHistory,
+                axis: charts.axis,
+                primary: charts.hasLegacySamples ? charts.values { $0.diskTotal } : charts.values { $0.details?.diskRead },
+                secondary: charts.hasLegacySamples ? nil : charts.values { $0.details?.diskWrite },
                 primaryColor: accent,
                 secondaryColor: TarsierPalette.memory,
                 maxValue: 0,
@@ -184,8 +202,9 @@ struct PerformanceView: View {
             )
         case .network:
             SmoothWaveChart(
-                primary: monitor.netDownHistory,
-                secondary: monitor.netUpHistory,
+                axis: charts.axis,
+                primary: charts.values { $0.netDown },
+                secondary: charts.values { $0.details?.netUp },
                 primaryColor: accent,
                 secondaryColor: TarsierPalette.cpu,
                 maxValue: 0,
@@ -194,23 +213,27 @@ struct PerformanceView: View {
             )
         case .gpu:
             SmoothWaveChart(
-                primary: monitor.gpuHistory,
+                axis: charts.axis,
+                primary: charts.values { $0.gpu },
                 primaryColor: accent,
                 maxValue: 100,
                 lineWidth: 1.3
             )
         case .battery:
             SmoothWaveChart(
-                primary: monitor.batteryPowerHistory,
+                axis: charts.axis,
+                primary: charts.values { $0.batteryPower },
                 primaryColor: accent,
                 maxValue: 0,
                 lineWidth: 1.3
             )
         case .thermal:
+            let hasFans = monitor.thermal.hasFans
             SmoothWaveChart(
-                primary: monitor.thermal.hasFans ? monitor.fanSpeedHistory : monitor.cpuTempHistory,
+                axis: charts.axis,
+                primary: charts.values { hasFans ? $0.details?.fanRPM.max() : $0.details?.cpuTemp },
                 primaryColor: accent,
-                maxValue: monitor.thermal.hasFans ? 0 : 100,
+                maxValue: hasFans ? 0 : 100,
                 lineWidth: 1.3
             )
         }
@@ -305,8 +328,9 @@ struct PerformanceView: View {
                     }
 
                     SmoothWaveChart(
-                        primary: monitor.cpuHistory,
-                        secondary: monitor.cpuSysHistory,
+                        axis: charts.axis,
+                        primary: charts.values { $0.cpu },
+                        secondary: charts.values { $0.details?.cpuSystem },
                         primaryColor: TarsierPalette.cpu,
                         secondaryColor: TarsierPalette.cpuSystem,
                         maxValue: 100,
@@ -318,11 +342,9 @@ struct PerformanceView: View {
                         showEndpointDot: true,
                         lineWidth: 1.8,
                         unitLabel: "%",
-                        timeWindowLabel: timeWindowLabel,
                         enableHoverTooltip: true,
                         primaryLabel: L10n.t("总计", "Total"),
-                        secondaryLabel: L10n.t("内核态", "System"),
-                        sampleIntervalSeconds: sampleIntervalSeconds
+                        secondaryLabel: L10n.t("内核态", "System")
                     )
                     .frame(height: 185)
                 }
@@ -336,7 +358,7 @@ struct PerformanceView: View {
                             clusterCurveCard(
                                 title: cluster.kind.localizedClusterTitle(coreCount: cluster.coreCount),
                                 valueText: String(format: "%.1f%%", cluster.averageUsage),
-                                history: monitor.clusterHistory(for: cluster.id),
+                                history: charts.values { $0.details?.clusters[cluster.id] },
                                 color: clusterAccentColor(for: cluster.kind)
                             )
                         }
@@ -461,7 +483,7 @@ struct PerformanceView: View {
         }
     }
 
-    private func clusterCurveCard(title: String, valueText: String, history: [Double], color: Color) -> some View {
+    private func clusterCurveCard(title: String, valueText: String, history: [Double?], color: Color) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text(title)
@@ -472,6 +494,7 @@ struct PerformanceView: View {
                     .foregroundStyle(color)
             }
             SmoothWaveChart(
+                axis: charts.axis,
                 primary: history,
                 primaryColor: color,
                 maxValue: 100,
@@ -482,8 +505,7 @@ struct PerformanceView: View {
                 lineWidth: 1.5,
                 unitLabel: "%",
                 enableHoverTooltip: true,
-                primaryLabel: title,
-                sampleIntervalSeconds: sampleIntervalSeconds
+                primaryLabel: title
             )
             .frame(height: 68)
         }
@@ -559,7 +581,10 @@ struct PerformanceView: View {
                         label: tile.label,
                         badge: tile.badge,
                         usage: idx < cpu.coreUsages.count ? cpu.coreUsages[idx] : 0,
-                        history: idx < monitor.coreHistories.count ? monitor.coreHistories[idx] : [],
+                        history: charts.values { sample in
+                            guard let cores = sample.details?.cores, cores.indices.contains(idx) else { return nil }
+                            return cores[idx]
+                        },
                         color: tile.color,
                         chartHeight: chartHeight,
                         showBadge: largeMode && tile.badge != nil
@@ -575,7 +600,7 @@ struct PerformanceView: View {
         label: String,
         badge: String?,
         usage: Double,
-        history: [Double],
+        history: [Double?],
         color: Color,
         chartHeight: CGFloat,
         showBadge: Bool
@@ -600,6 +625,7 @@ struct PerformanceView: View {
             }
 
             SmoothWaveChart(
+                axis: charts.axis,
                 primary: history,
                 primaryColor: usage >= 85 ? TarsierPalette.disk : color,
                 maxValue: 100,
@@ -610,8 +636,7 @@ struct PerformanceView: View {
                 lineWidth: showBadge ? 1.55 : 1.3,
                 unitLabel: "%",
                 enableHoverTooltip: true,
-                primaryLabel: label,
-                sampleIntervalSeconds: sampleIntervalSeconds
+                primaryLabel: label
             )
             .frame(height: chartHeight)
         }
@@ -662,7 +687,8 @@ struct PerformanceView: View {
                 }
 
                 SmoothWaveChart(
-                    primary: monitor.memHistory,
+                    axis: charts.axis,
+                    primary: charts.values { $0.memory },
                     primaryColor: TarsierPalette.memory,
                     maxValue: 100,
                     showGrid: true,
@@ -672,10 +698,8 @@ struct PerformanceView: View {
                     showEndpointDot: true,
                     lineWidth: 1.8,
                     unitLabel: "%",
-                    timeWindowLabel: timeWindowLabel,
                     enableHoverTooltip: true,
-                    primaryLabel: L10n.t("使用率", "Usage"),
-                    sampleIntervalSeconds: sampleIntervalSeconds
+                    primaryLabel: L10n.t("使用率", "Usage")
                 )
                 .frame(height: 170)
 
@@ -835,6 +859,25 @@ struct PerformanceView: View {
                     .foregroundStyle(TarsierPalette.disk)
             }
 
+            if charts.hasLegacySamples {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(L10n.t("磁盘读写合计", "Total Disk I/O"))
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    SmoothWaveChart(
+                        axis: charts.axis,
+                        primary: charts.values { $0.diskTotal },
+                        primaryColor: TarsierPalette.disk,
+                        maxValue: 0, showGrid: true, showVerticalGrid: true, showBorder: true,
+                        showScaleLabels: true, showEndpointDot: true, unitLabel: "MB/s",
+                        enableHoverTooltip: true, primaryLabel: L10n.t("合计", "Total")
+                    )
+                    .frame(height: 124)
+                }
+                .padding(14)
+                .tarsierGlassCard(cornerRadius: 12)
+            }
+
             // 磁盘吞吐量折线图
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
@@ -850,8 +893,9 @@ struct PerformanceView: View {
                 }
 
                 SmoothWaveChart(
-                    primary: monitor.diskReadHistory,
-                    secondary: monitor.diskWriteHistory,
+                    axis: charts.axis,
+                    primary: charts.values { $0.details?.diskRead },
+                    secondary: charts.values { $0.details?.diskWrite },
                     primaryColor: TarsierPalette.disk,
                     secondaryColor: TarsierPalette.memory,
                     maxValue: 0,
@@ -863,11 +907,9 @@ struct PerformanceView: View {
                     showEndpointDot: true,
                     lineWidth: 1.75,
                     unitLabel: "MB/s",
-                    timeWindowLabel: timeWindowLabel,
                     enableHoverTooltip: true,
                     primaryLabel: L10n.t("读取", "Read"),
-                    secondaryLabel: L10n.t("写入", "Write"),
-                    sampleIntervalSeconds: sampleIntervalSeconds
+                    secondaryLabel: L10n.t("写入", "Write")
                 )
                 .frame(height: 165)
             }
@@ -889,7 +931,8 @@ struct PerformanceView: View {
                                 .foregroundStyle(.secondary)
                         }
                         SmoothWaveChart(
-                            primary: monitor.diskIOPSHistory,
+                            axis: charts.axis,
+                            primary: charts.values { $0.details?.diskIOPS },
                             primaryColor: TarsierPalette.cpu,
                             maxValue: 0,
                             showGrid: true,
@@ -899,10 +942,8 @@ struct PerformanceView: View {
                             showEndpointDot: true,
                             lineWidth: 1.5,
                             unitLabel: "IOPS",
-                            timeWindowLabel: timeWindowLabel,
                             enableHoverTooltip: true,
-                            primaryLabel: "IOPS",
-                            sampleIntervalSeconds: sampleIntervalSeconds
+                            primaryLabel: "IOPS"
                         )
                         .frame(height: 124)
                     }
@@ -1019,8 +1060,9 @@ struct PerformanceView: View {
                 }
 
                 SmoothWaveChart(
-                    primary: monitor.netDownHistory,
-                    secondary: monitor.netUpHistory,
+                    axis: charts.axis,
+                    primary: charts.values { $0.netDown },
+                    secondary: charts.values { $0.details?.netUp },
                     primaryColor: TarsierPalette.network,
                     secondaryColor: TarsierPalette.cpu,
                     maxValue: 0,
@@ -1032,11 +1074,9 @@ struct PerformanceView: View {
                     showEndpointDot: true,
                     lineWidth: 1.75,
                     unitLabel: "MB/s",
-                    timeWindowLabel: timeWindowLabel,
                     enableHoverTooltip: true,
                     primaryLabel: L10n.t("下载", "Recv"),
-                    secondaryLabel: L10n.t("上传", "Send"),
-                    sampleIntervalSeconds: sampleIntervalSeconds
+                    secondaryLabel: L10n.t("上传", "Send")
                 )
                 .frame(height: 175)
             }
@@ -1176,7 +1216,7 @@ struct PerformanceView: View {
                 gpuEngineCard(
                     title: L10n.t("设备总利用率", "Device Utilization"),
                     valueText: String(format: "%.0f%%", gpu.utilizationPercent),
-                    history: monitor.gpuHistory,
+                    history: charts.values { $0.gpu },
                     color: TarsierPalette.gpu,
                     maxValue: 100,
                     unitLabel: "%"
@@ -1184,7 +1224,7 @@ struct PerformanceView: View {
                 gpuEngineCard(
                     title: L10n.t("渲染引擎", "Renderer Engine"),
                     valueText: String(format: "%.0f%%", gpu.rendererPercent),
-                    history: monitor.gpuRendererHistory,
+                    history: charts.values { $0.details?.gpuRenderer },
                     color: TarsierPalette.memory,
                     maxValue: 100,
                     unitLabel: "%"
@@ -1192,7 +1232,7 @@ struct PerformanceView: View {
                 gpuEngineCard(
                     title: L10n.t("几何处理引擎", "Tiler Engine"),
                     valueText: String(format: "%.0f%%", gpu.tilerPercent),
-                    history: monitor.gpuTilerHistory,
+                    history: charts.values { $0.details?.gpuTiler },
                     color: TarsierPalette.disk,
                     maxValue: 100,
                     unitLabel: "%"
@@ -1200,7 +1240,7 @@ struct PerformanceView: View {
                 gpuEngineCard(
                     title: L10n.t("显存已用", "VRAM In Use"),
                     valueText: ByteFormat.memory(gpu.inUseMemoryBytes),
-                    history: monitor.gpuMemoryGBHistory,
+                    history: charts.values { $0.details?.gpuMemoryGB },
                     color: TarsierPalette.cpu,
                     maxValue: 0,
                     unitLabel: "GB"
@@ -1209,7 +1249,7 @@ struct PerformanceView: View {
                     gpuEngineCard(
                         title: L10n.t("GPU 实时功耗", "GPU Power"),
                         valueText: gpu.powerWatts.map { EnergyFormat.watts($0) } ?? "--",
-                        history: monitor.gpuPowerHistory,
+                        history: charts.values { $0.details?.gpuPower },
                         color: TarsierPalette.battery,
                         maxValue: 0,
                         unitLabel: "W"
@@ -1217,7 +1257,7 @@ struct PerformanceView: View {
                     gpuEngineCard(
                         title: L10n.t("GPU 实时主频", "GPU Frequency"),
                         valueText: freqDisplayText,
-                        history: monitor.gpuFreqHistory,
+                        history: charts.values { $0.details?.gpuFrequency },
                         color: TarsierPalette.thermal,
                         maxValue: gpu.maxFrequencyMHz ?? 0,
                         unitLabel: "MHz"
@@ -1346,7 +1386,7 @@ struct PerformanceView: View {
     private func gpuEngineCard(
         title: String,
         valueText: String,
-        history: [Double],
+        history: [Double?],
         color: Color,
         maxValue: Double,
         unitLabel: String
@@ -1362,6 +1402,7 @@ struct PerformanceView: View {
                     .foregroundStyle(color)
             }
             SmoothWaveChart(
+                axis: charts.axis,
                 primary: history,
                 primaryColor: color,
                 maxValue: maxValue,
@@ -1372,10 +1413,8 @@ struct PerformanceView: View {
                 showEndpointDot: true,
                 lineWidth: 1.6,
                 unitLabel: unitLabel,
-                timeWindowLabel: timeWindowLabel,
                 enableHoverTooltip: true,
-                primaryLabel: title,
-                sampleIntervalSeconds: sampleIntervalSeconds
+                primaryLabel: title
             )
             .frame(height: 118)
         }
@@ -1466,7 +1505,8 @@ struct PerformanceView: View {
             }
 
             SmoothWaveChart(
-                primary: monitor.batteryPowerHistory,
+                axis: charts.axis,
+                primary: charts.values { $0.batteryPower },
                 primaryColor: TarsierPalette.battery,
                 maxValue: 0,
                 showGrid: true,
@@ -1476,10 +1516,8 @@ struct PerformanceView: View {
                 showEndpointDot: true,
                 lineWidth: 1.75,
                 unitLabel: "W",
-                timeWindowLabel: timeWindowLabel,
                 enableHoverTooltip: true,
-                primaryLabel: L10n.t("电池功率", "Battery Power"),
-                sampleIntervalSeconds: max(2.0, sampleIntervalSeconds)
+                primaryLabel: L10n.t("电池功率", "Battery Power")
             )
             .frame(minHeight: bat.isPresent ? 132 : 120, idealHeight: bat.isPresent ? 142 : 128, maxHeight: .infinity)
 
@@ -1591,8 +1629,8 @@ struct PerformanceView: View {
         let fans = thermal.fans
         let hasFans = !fans.isEmpty
         let allFansIdle = hasFans && fans.allSatisfy { $0.currentRPM < 50 }
-        let hasGPUHistory = thermal.gpuTemperatureC != nil || monitor.gpuTempHistory.contains(where: { $0 > 1.0 })
-        let hasSysPower = thermal.systemPowerWatts != nil || thermal.dcInPowerWatts != nil || monitor.systemPowerHistory.contains(where: { $0 > 0.05 })
+        let hasGPUHistory = thermal.gpuTemperatureC != nil || charts.samples.contains { $0.details?.gpuTemp != nil }
+        let hasSysPower = thermal.systemPowerWatts != nil || thermal.dcInPowerWatts != nil || charts.samples.contains { $0.details?.systemPower != nil }
         let heroText: String = {
             if hasFans {
                 return formatRPM(thermal.maxFanRPM)
@@ -1746,11 +1784,12 @@ struct PerformanceView: View {
                 )
             }
 
-            let primaryFanHist = monitor.fanHistories.indices.contains(0) ? monitor.fanHistories[0] : monitor.fanSpeedHistory
-            let secondaryFanHist: [Double]? = (fans.count >= 2 && monitor.fanHistories.indices.contains(1)) ? monitor.fanHistories[1] : nil
+            let primaryFanHist = charts.values { $0.details?.fanRPM.first }
+            let secondaryFanHist = fans.count >= 2 ? charts.values { $0.details?.fanRPM.dropFirst().first } : nil
             let maxRatedRPM = fans.compactMap(\.maxRPM).max() ?? 0
 
             SmoothWaveChart(
+                axis: charts.axis,
                 primary: primaryFanHist,
                 secondary: secondaryFanHist,
                 primaryColor: TarsierPalette.thermal,
@@ -1764,11 +1803,9 @@ struct PerformanceView: View {
                 showEndpointDot: true,
                 lineWidth: 1.75,
                 unitLabel: "RPM",
-                timeWindowLabel: timeWindowLabel,
                 enableHoverTooltip: true,
                 primaryLabel: fans.first?.localizedName ?? L10n.t("风扇 1", "Fan 1"),
-                secondaryLabel: fans.count >= 2 ? fans[1].localizedName : nil,
-                sampleIntervalSeconds: sampleIntervalSeconds
+                secondaryLabel: fans.count >= 2 ? fans[1].localizedName : nil
             )
             .frame(minHeight: 126, idealHeight: 136, maxHeight: .infinity)
 
@@ -1841,8 +1878,9 @@ struct PerformanceView: View {
             }
 
             SmoothWaveChart(
-                primary: monitor.cpuTempHistory,
-                secondary: hasGPUHistory ? monitor.gpuTempHistory : nil,
+                axis: charts.axis,
+                primary: charts.values { $0.details?.cpuTemp },
+                secondary: hasGPUHistory ? charts.values { $0.details?.gpuTemp } : nil,
                 primaryColor: TarsierPalette.disk,
                 secondaryColor: TarsierPalette.gpu,
                 maxValue: 100,
@@ -1854,11 +1892,9 @@ struct PerformanceView: View {
                 showEndpointDot: true,
                 lineWidth: 1.75,
                 unitLabel: "°C",
-                timeWindowLabel: timeWindowLabel,
                 enableHoverTooltip: true,
                 primaryLabel: "CPU",
-                secondaryLabel: hasGPUHistory ? "GPU" : nil,
-                sampleIntervalSeconds: sampleIntervalSeconds
+                secondaryLabel: hasGPUHistory ? "GPU" : nil
             )
             .frame(minHeight: 150, idealHeight: 156, maxHeight: .infinity)
         }
@@ -1891,7 +1927,8 @@ struct PerformanceView: View {
                     .lineLimit(1)
             }
             SmoothWaveChart(
-                primary: monitor.systemPowerHistory,
+                axis: charts.axis,
+                primary: charts.values { $0.details?.systemPower },
                 primaryColor: TarsierPalette.battery,
                 maxValue: 0,
                 showGrid: true,
@@ -1901,10 +1938,8 @@ struct PerformanceView: View {
                 showEndpointDot: true,
                 lineWidth: 1.55,
                 unitLabel: "W",
-                timeWindowLabel: timeWindowLabel,
                 enableHoverTooltip: true,
-                primaryLabel: L10n.t("整机功耗", "System Power"),
-                sampleIntervalSeconds: sampleIntervalSeconds
+                primaryLabel: L10n.t("整机功耗", "System Power")
             )
             .frame(minHeight: 150, idealHeight: 156, maxHeight: .infinity)
         }
