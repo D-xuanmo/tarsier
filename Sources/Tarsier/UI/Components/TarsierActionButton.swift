@@ -169,8 +169,9 @@ struct TarsierActionButton: View {
 
 /// 统一的轻量图标按钮（如列表删除/操作图标，带悬停柔和底色）
 struct TarsierIconButton: View {
-    @Environment(\.colorScheme) private var colorScheme
-    @State private var isHovered: Bool = false
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var hovering = false
+    private var isHovered: Bool { hovering && isEnabled }
 
     private let systemImage: String
     private let destructive: Bool
@@ -217,8 +218,7 @@ struct TarsierIconButton: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .onHover { hovering in
-            isHovered = hovering
-        }
+        .opacity(isEnabled ? 1 : 0.45)
+        .onHover { hovering = $0 }
     }
 }

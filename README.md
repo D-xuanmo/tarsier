@@ -18,7 +18,7 @@
 
 ---
 
-**Tarsier** is a native macOS system monitoring application built entirely with Swift, SwiftUI, and AppKit. It combines live menu bar metrics, a pinnable popover panel, and a full-featured diagnostics main window — covering hardware telemetry, process scheduling, port & file lock inspection, startup item management, automation rules, and local history playback — with **zero third-party dependencies**.
+**Tarsier** is a native macOS system monitoring application built entirely with Swift, SwiftUI, and AppKit. It combines live menu bar metrics, a pinnable popover panel, and a full-featured diagnostics main window — covering hardware telemetry, process scheduling, port & file lock inspection, startup item management, automation rules, and local history analysis — with **zero third-party dependencies**.
 
 ## Screenshots
 
@@ -140,7 +140,7 @@
 - **Quick Actions**: Reveal in Finder, copy path, toggle **Efficiency Mode (E-Core)**, gracefully quit, force quit, or terminate an entire process tree.
 
 ### 3. Seven Hardware Performance Monitors
-Use the selector at the top of Performance to view the last **2, 5, 10 or 30 minutes, or 1, 6 or 24 hours**. All charts share the selection, which defaults to 5 minutes and is remembered across launches. Ranges up to 10 minutes show live readings from the current session. Longer ranges and earlier sessions use [local snapshots](#5-local-history-playback). Hover for sample times and values. Gaps indicate missing readings.
+Use the selector at the top of Performance to view the last **2, 5, 10 or 30 minutes, or 1, 6 or 24 hours**. All charts share the selection, which defaults to 5 minutes and is remembered across launches. Ranges up to 10 minutes show live readings from the current session. Longer ranges and earlier sessions use [local snapshots](#5-local-history-analysis). Hover for sample times and values. Gaps indicate missing readings.
 
 - **CPU**: Overall & per-logical-core line charts, independent P-Core and E-Core cluster curves, core temperatures, load averages, L1/L2 caches, and system uptime.
 - **Memory**: App / Wired / Compressed / Cached composition breakdown, memory pressure level, Swap usage, and page-in/page-out statistics.
@@ -156,9 +156,14 @@ Use the selector at the top of Performance to view the last **2, 5, 10 or 30 min
 - **Startup Items & Services**: Scan user `LaunchAgents`, system `LaunchAgents`, and `LaunchDaemons`, inspect live running status and triggers, preview `.plist` files (automatically converting binary plists to readable XML), and start/stop user agents directly.
 - **Automation Rules**: Define rules by process name or path keyword to automatically apply **Efficiency Mode (E-Core)** or adjust priority (`Nice +15` / `Nice -5`) when matching processes launch, complete with hit counters and last-triggered timestamps.
 
-### 5. Local History Playback
-- Automatically records CPU, memory, disk, network, GPU, power draw, and top 5 processes every 10 seconds to a local SQLite database (WAL mode, stored at `~/Library/Application Support/Tarsier/history.sqlite`).
-- Scrub through **Last 1h / 24h / 7d / 30d** timelines to inspect historical resource usage and top processes at any point in time, with configurable retention (3 / 7 / 14 / 30 days) and one-click clear.
+### 5. Local History Analysis
+
+While running, Tarsier saves a snapshot about every 10 seconds in a local SQLite database (WAL mode, `~/Library/Application Support/Tarsier/history.sqlite`). Settings lets you keep 3, 7 (default), 14 or 30 days of history or clear the database.
+
+- **Find a peak.** Choose the last hour, 24 hours, 7 days, 30 days or a custom interval. CPU, memory, GPU and combined disk throughput cards show peaks and averages across all available readings in the range. Click a card to inspect the peak.
+- **Explore trends.** Switch between CPU and memory, GPU, combined or separate disk reads and writes, network traffic, temperatures, fastest fan speed and power. Hover for readings, click to select a snapshot, drag to zoom in or step back out. Details missing from older snapshots stay blank.
+- **Filter events.** Consecutive samples form an event when CPU, memory or GPU usage reaches 90%, CPU or GPU temperature reaches 90°C, or combined disk throughput reaches 100 MB/s. A missing reading or a gap over 30 seconds ends the event. Filter by metric or show only sustained events. Click a row to inspect the peak. Use the top CPU process at that instant as a starting point for investigation.
+- **Trace processes.** Each snapshot includes the five busiest processes by CPU and any other observed process using at least 80% CPU or 20% of physical memory. Search by name or PID, sort by peak CPU, high-load sample count or cumulative time, and click to inspect a process’s CPU trend. Time counts only adjacent high readings up to 30 seconds apart. Missing readings stay blank. Older records contain just the top five, grouped by name and PID. New records also distinguish process start times.
 
 ### 6. Low Overhead & Native Experience
 - **Visibility-Aware Throttling**: Automatically pauses heavy collectors (such as port scanning and process tree building) when windows and popovers are closed, and uses timer coalescing to minimize background wakeups and battery impact.

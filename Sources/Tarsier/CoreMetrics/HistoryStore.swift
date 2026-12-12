@@ -132,6 +132,25 @@ final class HistoryStore: @unchecked Sendable {
         return result
     }
 
+    /// 等待已提交的写入，再从独立的只读连接分析，避免长时间范围阻塞实时采集。
+    func fetchAnalysis(in window: ClosedRange<TimeInterval>) async throws -> HistoryAnalysis {
+        if let setupError { throw setupError }
+        await withCheckedContinuation { continuation in
+            queue.async { continuation.resume() }
+        }
+        try Task.checkCancellation()
+        var reader: OpaquePointer?
+        defer { if let reader { sqlite3_close(reader) } }
+        guard sqlite3_open_v2(dbURL.path, &reader, SQLITE_OPEN_READONLY, nil) == SQLITE_OK
+        else { throw Self.error(for: reader) }
+        sqlite3_busy_timeout(reader, 1500)
+        var samples: [HistorySample] = []
+        try Self.readSamples(on: reader, in: window, includingProcesses: true) { sample, processes in
+            samples.append(HistorySample(sample, topProcesses: processes))
+        }
+        return try HistoryAnalysis(samples: samples, window: window)
+    }
+
     private static func readSamples(on db: OpaquePointer?, in window: ClosedRange<TimeInterval>,
                                     includingProcesses: Bool,
                                     consume: (PerformanceSample, [HistoryTopProcess]) -> Void) throws {
@@ -180,56 +199,6 @@ final class HistoryStore: @unchecked Sendable {
                 sqlite3_step(stmt)
             }
             sqlite3_finalize(stmt)
-        }
-    }
-
-    func fetchSamples(lastHours: Double, maxPoints: Int = 180) -> [HistorySample] {
-        let since = Date().timeIntervalSince1970 - lastHours * 3600.0
-        return queue.sync {
-            guard let db else { return [] }
-            let sql = "SELECT id, ts, cpu, mem, disk_mbs, net_down_mbs, gpu, bat_w, top_json FROM samples WHERE ts >= ? ORDER BY ts ASC;"
-            var stmt: OpaquePointer?
-            var raw: [HistorySample] = []
-            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-                sqlite3_bind_double(stmt, 1, since)
-                while sqlite3_step(stmt) == SQLITE_ROW {
-                    let id = sqlite3_column_int64(stmt, 0)
-                    let ts = sqlite3_column_double(stmt, 1)
-                    let cpu = sqlite3_column_double(stmt, 2)
-                    let mem = sqlite3_column_double(stmt, 3)
-                    let disk = sqlite3_column_double(stmt, 4)
-                    let net = sqlite3_column_double(stmt, 5)
-                    let gpu = sqlite3_column_double(stmt, 6)
-                    let bat = sqlite3_column_double(stmt, 7)
-                    var top: [HistoryTopProcess] = []
-                    if let cStr = sqlite3_column_text(stmt, 8) {
-                        let s = String(cString: cStr)
-                        if let d = s.data(using: .utf8),
-                           let decoded = try? JSONDecoder().decode([HistoryTopProcess].self, from: d) {
-                            top = decoded
-                        }
-                    }
-                    raw.append(HistorySample(
-                        id: id,
-                        timestamp: Date(timeIntervalSince1970: ts),
-                        cpuPercent: cpu,
-                        memPercent: mem,
-                        diskMBs: disk,
-                        netDownMBs: net,
-                        gpuPercent: gpu,
-                        batteryWatts: bat,
-                        topProcesses: top
-                    ))
-                }
-            }
-            sqlite3_finalize(stmt)
-
-            // 均匀降采样至 maxPoints 以保证时间轴渲染流畅
-            guard raw.count > maxPoints else { return raw }
-            let stride = Double(raw.count - 1) / Double(maxPoints - 1)
-            return (0..<maxPoints).map { idx in
-                raw[min(raw.count - 1, Int(round(Double(idx) * stride)))]
-            }
         }
     }
 

@@ -136,7 +136,7 @@ struct PerformanceHistoryTests {
         let chart = monitor.performanceHistory.chart(for: .oneDay)
         #expect(chart.values { $0.diskTotal }.suffix(2) == [99, 3])
         #expect(chart.values { $0.details?.diskRead }.suffix(2) == [nil, 1])
-        #expect(store.fetchSamples(lastHours: 1).last?.topProcesses.first?.name == "测试")
+        #expect(try await store.fetchAnalysis(in: (end - 3600)...end).samples.last?.topProcesses.first?.name == "测试")
         try await monitor.clearHistory()
         #expect(monitor.performanceHistory.chart(for: .oneDay).samples.isEmpty)
         #expect(try await store.fetchPerformance(through: end).isEmpty)

@@ -927,7 +927,7 @@ struct MenuBarPopoverView: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            Button(L10n.t("查看历史回放 →", "History →")) {
+            Button(L10n.t("查看历史分析 →", "History Analysis →")) {
                 onOpenMainWindow(.history, nil)
             }
             .buttonStyle(.plain)

@@ -69,10 +69,7 @@ struct ProcessesView: View {
     @State private var hoveredRowPid: Int32? = nil
 
     private func isHighLoad(_ p: ProcessItem) -> Bool {
-        let memRatio = monitor.memory.totalBytes > 0
-            ? Double(p.memoryBytes) / Double(monitor.memory.totalBytes)
-            : 0
-        return p.cpuPercent >= 80.0 || memRatio >= 0.20
+        ProcessItem.isHighLoad(cpu: p.cpuPercent, memory: p.memoryBytes, totalMemory: monitor.memory.totalBytes)
     }
 
     private var baseFilteredProcesses: [ProcessItem] {
@@ -397,35 +394,7 @@ struct ProcessesView: View {
 
             Spacer()
 
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-                TextField(L10n.t("过滤进程 / PID / 用户", "Filter process / PID / user"), text: $searchText)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 12))
-                    .frame(width: 175)
-                if !searchText.isEmpty {
-                    Button {
-                        searchText = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.tertiary)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(
-                TarsierPalette.cardBackground,
-                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(TarsierPalette.hairline, lineWidth: 0.75)
-            )
+            TarsierSearchField(placeholder: L10n.t("过滤进程 / PID / 用户", "Filter process / PID / user"), text: $searchText)
         }
     }
 

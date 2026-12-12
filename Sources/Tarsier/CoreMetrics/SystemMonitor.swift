@@ -8,7 +8,7 @@ enum MainNavTab: String, CaseIterable, Identifiable {
     case performance = "性能"
     case connections = "端口"
     case fileLocks = "文件占用"
-    case history = "历史回放"
+    case history = "历史分析"
     case startup = "启动项与服务"
     case rules = "自动化规则"
     case settings = "设置"
@@ -22,7 +22,7 @@ enum MainNavTab: String, CaseIterable, Identifiable {
         case .performance: return L10n.t("性能", "Performance")
         case .connections: return L10n.t("端口", "Ports")
         case .fileLocks: return L10n.t("文件占用", "File Locks")
-        case .history: return L10n.t("历史回放", "History")
+        case .history: return L10n.t("历史分析", "History Analysis")
         case .startup: return L10n.t("启动项与服务", "Startup Items")
         case .rules: return L10n.t("自动化规则", "Automation")
         case .settings: return L10n.t("设置", "Settings")
@@ -85,7 +85,7 @@ final class SystemMonitor: ObservableObject {
     static let shared = SystemMonitor(historyStore: HistoryStore())
 
     // MARK: - Low-Frequency Sub-Stores
-    // 将导航、端口、文件锁、启动项与历史回放拆分为独立 ObservableObject，
+    // 将导航、端口、文件锁与启动项拆分为独立 ObservableObject，
     // 避免非实时页面被每秒一次的 CPU/内存高频采样唤醒重绘。
 
     @MainActor
@@ -112,11 +112,6 @@ final class SystemMonitor: ObservableObject {
     @MainActor
     final class StartupState: ObservableObject {
         @Published var startupItems: [StartupItem] = []
-    }
-
-    @MainActor
-    final class HistoryState: ObservableObject {
-        @Published var historySamples: [HistorySample] = []
     }
 
     /// 电池页「应用耗电排行」独立低频子状态：
@@ -156,7 +151,6 @@ final class SystemMonitor: ObservableObject {
     let connectionsState = ConnectionsState()
     let fileLocksState = FileLocksState()
     let startupState = StartupState()
-    let historyState = HistoryState()
     let appEnergyState = AppEnergyState()
 
     // Live Metrics (高频采样字段：每次 tick 合并发送一次 objectWillChange，避免逐字段重复广播)
@@ -219,10 +213,6 @@ final class SystemMonitor: ObservableObject {
     var startupItems: [StartupItem] {
         get { startupState.startupItems }
         set { startupState.startupItems = newValue }
-    }
-    var historySamples: [HistorySample] {
-        get { historyState.historySamples }
-        set { historyState.historySamples = newValue }
     }
     var activeNav: MainNavTab {
         get { navigation.activeNav }
@@ -374,8 +364,6 @@ final class SystemMonitor: ObservableObject {
             refreshConnectionsNow()
         case .startup:
             if startupItems.isEmpty { refreshStartupItems() }
-        case .history:
-            if historySamples.isEmpty { loadHistory(hours: 24) }
         default:
             break
         }
@@ -579,12 +567,8 @@ final class SystemMonitor: ObservableObject {
             // 10. 每 10 秒写一次本地历史记录
             if shouldRecordHistory {
                 self.lastHistoryRecordTime = now
-                let sourceProcs = procList ?? existingProcs
-                let top = sourceProcs
-                    .sorted { $0.cpuPercent > $1.cpuPercent }
-                    .prefix(5)
-                    .map { HistoryTopProcess(pid: $0.pid, name: $0.name, cpuPercent: $0.cpuPercent, memoryBytes: $0.memoryBytes) }
-                self.historyStore.record(sample, topProcesses: Array(top)) { [weak self] error in
+                let top = HistoryTopProcess.capture(procList ?? [], totalMemory: memSnap.totalBytes)
+                self.historyStore.record(sample, topProcesses: top) { [weak self] error in
                     Task { @MainActor in
                         self?.showToast(L10n.t("历史记录写入失败", "History write failed") + " · " + error.localizedDescription)
                     }
@@ -691,7 +675,6 @@ final class SystemMonitor: ObservableObject {
         try await historyStore.clearAll()
         objectWillChange.send()
         performanceHistory = PerformanceHistory()
-        historySamples = []
     }
 
     // MARK: - Actions
@@ -762,16 +745,6 @@ final class SystemMonitor: ObservableObject {
             Task { @MainActor in
                 self.startupItems = updated
                 self.showToast(res.localizedMessage)
-            }
-        }
-    }
-
-    func loadHistory(hours: Double) {
-        workerQueue.async { [weak self] in
-            guard let self else { return }
-            let samples = self.historyStore.fetchSamples(lastHours: hours)
-            Task { @MainActor in
-                self.historySamples = samples
             }
         }
     }

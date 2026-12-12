@@ -1,229 +1,375 @@
 import SwiftUI
 
-enum HistoryTimeRange: String, CaseIterable {
-    case oneHour = "近 1 小时"
-    case oneDay = "近 24 小时"
-    case sevenDays = "近 7 天"
-    case thirtyDays = "近 30 天"
+private struct HistoryQuery {
+    let id = UUID()
+    let hours: Int?
+    let window: ClosedRange<TimeInterval>
 
-    @MainActor
-    var localizedTitle: String {
-        switch self {
-        case .oneHour: return L10n.t("近 1 小时", "Last 1h")
-        case .oneDay: return L10n.t("近 24 小时", "Last 24h")
-        case .sevenDays: return L10n.t("近 7 天", "Last 7d")
-        case .thirtyDays: return L10n.t("近 30 天", "Last 30d")
-        }
+    init(hours: Int) {
+        let end = Date().timeIntervalSince1970
+        self.hours = hours
+        window = (end - Double(hours * 3600))...end
     }
 
-    var hours: Double {
-        switch self {
-        case .oneHour: return 1
-        case .oneDay: return 24
-        case .sevenDays: return 24 * 7
-        case .thirtyDays: return 24 * 30
-        }
+    init(window: ClosedRange<TimeInterval>) {
+        hours = nil
+        self.window = window
     }
 }
 
 struct HistoryView: View {
     let monitor: SystemMonitor
-    @ObservedObject var historyState: SystemMonitor.HistoryState
     @ObservedObject private var settings = AppSettings.shared
-    @State private var range: HistoryTimeRange = .oneDay
-    @State private var selectedIndex: Double = 0
+    @State private var query = HistoryQuery(hours: 24)
+    @State private var zoomHistory: [HistoryQuery] = []
+    @State private var showCustom = false
+    @State private var analysis: HistoryAnalysis?
+    @State private var errorMessage: String?
+    @State private var trend: HistoryTrend = .overview
 
-    init(monitor: SystemMonitor) {
-        self.monitor = monitor
-        self.historyState = monitor.historyState
+    var body: some View {
+        VStack(spacing: 0) {
+            toolbar
+            Divider()
+            Group {
+                if let errorMessage {
+                    placeholder("exclamationmark.triangle", L10n.t("读取历史记录失败", "Could not load history"), errorMessage)
+                } else if let analysis {
+                    if analysis.samples.isEmpty {
+                        placeholder("calendar.badge.clock", L10n.t("这段时间没有记录", "No samples in this range"),
+                                    L10n.t("运行期间约每 10 秒记录一次，当前保留 \(settings.historyRetentionDays) 天。可更换时段或稍后刷新。",
+                                           "Samples are saved about every 10 seconds while running and kept for \(settings.historyRetentionDays) days. Try another range or refresh later."))
+                    } else {
+                        ScrollViewReader { proxy in
+                            ScrollView {
+                                HistoryDashboard(analysis: analysis, trend: $trend, zoom: { window in
+                                    zoomHistory.append(query)
+                                    query = HistoryQuery(window: window)
+                                }, scroll: { section in
+                                    withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(section, anchor: .top) }
+                                })
+                                .padding(16)
+                            }
+                        }
+                        .id(query.id)
+                    }
+                } else {
+                    ProgressView(L10n.t("正在分析本地记录…", "Analyzing local history…"))
+                        .controlSize(.small)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .task(id: query.id) {
+            let request = query
+            errorMessage = nil
+            analysis = nil
+            do {
+                let result = try await monitor.historyStore.fetchAnalysis(in: request.window)
+                guard !Task.isCancelled, query.id == request.id else { return }
+                analysis = result
+            } catch {
+                guard !Task.isCancelled, query.id == request.id else { return }
+                errorMessage = error.localizedDescription
+            }
+        }
     }
 
-    private static let timeFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "MM-dd HH:mm:ss"
-        return f
-    }()
+    private var toolbar: some View {
+        HStack(spacing: 10) {
+            TarsierSegmentedControl(
+                items: [(L10n.t("近 1 小时", "Last 1h"), 1), (L10n.t("近 24 小时", "Last 24h"), 24),
+                        (L10n.t("近 7 天", "Last 7d"), 168), (L10n.t("近 30 天", "Last 30d"), 720)],
+                selection: query.hours ?? 0, size: .compact
+            ) { hours in
+                zoomHistory.removeAll()
+                query = HistoryQuery(hours: hours)
+            }
+            TarsierActionButton(L10n.t("自定义", "Custom"), systemImage: "calendar",
+                                variant: query.hours == nil ? .primary() : .secondary) {
+                showCustom = true
+            }
+            .popover(isPresented: $showCustom) {
+                HistoryDatePicker(window: query.window) { window in
+                    showCustom = false
+                    zoomHistory.removeAll()
+                    query = HistoryQuery(window: window)
+                }
+            }
+            if !zoomHistory.isEmpty {
+                TarsierActionButton(L10n.t("缩小", "Zoom out"), systemImage: "minus.magnifyingglass") {
+                    if let previous = zoomHistory.popLast() { query = previous }
+                }
+            }
+            Spacer(minLength: 0)
+            if query.hours == nil {
+                Text(HistoryFormat.time(query.window.lowerBound) + " – " + HistoryFormat.time(query.window.upperBound))
+                    .lineLimit(1).monospacedDigit().foregroundStyle(.secondary)
+            } else if let analysis {
+                Text(L10n.t("\(analysis.samples.count) 个采样点", "\(analysis.samples.count) samples"))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+            TarsierActionButton(L10n.t("刷新", "Refresh"), systemImage: "arrow.clockwise") {
+                query = query.hours.map { HistoryQuery(hours: $0) } ?? HistoryQuery(window: query.window)
+            }
+        }
+        .font(.system(size: 11.5, weight: .medium))
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+    }
 
-    private var samples: [HistorySample] { historyState.historySamples }
+    private func placeholder(_ symbol: String, _ title: String, _ caption: String) -> some View {
+        VStack(spacing: 9) {
+            Image(systemName: symbol).font(.system(size: 27)).foregroundStyle(.secondary)
+            Text(title).font(.headline)
+            Text(caption).font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: 430)
+    }
+}
 
-    private var selectedSample: HistorySample? {
-        guard !samples.isEmpty else { return nil }
-        let idx = min(samples.count - 1, max(0, Int(round(selectedIndex))))
-        return samples[idx]
+private struct HistoryDatePicker: View {
+    @State private var start: Date
+    @State private var end: Date
+    @Environment(\.dismiss) private var dismiss
+    let apply: (ClosedRange<TimeInterval>) -> Void
+
+    init(window: ClosedRange<TimeInterval>, apply: @escaping (ClosedRange<TimeInterval>) -> Void) {
+        _start = State(initialValue: Date(timeIntervalSince1970: floor(window.lowerBound / 60) * 60))
+        _end = State(initialValue: Date(timeIntervalSince1970: floor(window.upperBound / 60) * 60))
+        self.apply = apply
+    }
+
+    private func dateRow(_ title: String, value: Binding<Date>) -> some View {
+        HStack(spacing: 12) {
+            Text(title).font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
+            Spacer(minLength: 0)
+            DatePicker(title, selection: value, in: ...Date(), displayedComponents: [.date, .hourAndMinute])
+                .datePickerStyle(.field)
+                .labelsHidden()
+                .controlSize(.small)
+                .tint(TarsierPalette.accent)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(TarsierPalette.subtleSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(TarsierPalette.hairline, lineWidth: 0.75))
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                HStack(spacing: 10) {
-                    TarsierSegmentedControl(
-                        options: HistoryTimeRange.allCases,
-                        selection: $range,
-                        title: \.localizedTitle
-                    )
-                    .onChangeCompat(of: range) { newRange in
-                        monitor.loadHistory(hours: newRange.hours)
-                    }
-
-                    Button {
-                        monitor.loadHistory(hours: range.hours)
-                    } label: {
-                        Label(L10n.t("刷新", "Refresh"), systemImage: "arrow.clockwise")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5.5)
-                            .background(TarsierPalette.subtleSurface, in: RoundedRectangle(cornerRadius: 7.5, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 7.5, style: .continuous)
-                                    .strokeBorder(TarsierPalette.hairline, lineWidth: 0.75)
-                            )
-                    }
-                    .buttonStyle(.plain)
-
-                    Spacer()
+        VStack(alignment: .leading, spacing: 12) {
+            Text(L10n.t("自定义时间范围", "Custom range")).font(.system(size: 13, weight: .semibold))
+            dateRow(L10n.t("开始", "From"), value: $start)
+            dateRow(L10n.t("结束", "To"), value: $end)
+            HStack {
+                if start >= end {
+                    Text(L10n.t("结束时间需晚于开始时间", "End must be after start"))
+                        .foregroundStyle(TarsierPalette.danger).font(.caption)
                 }
+                Spacer()
+                TarsierActionButton(L10n.t("取消", "Cancel")) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                TarsierActionButton(L10n.t("应用", "Apply"), variant: .primary()) {
+                    guard start < end else { return }
+                    let upper = min(Date().timeIntervalSince1970, (end.timeIntervalSince1970 + 60).nextDown)
+                    apply(start.timeIntervalSince1970...upper)
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(start >= end)
+            }
+        }
+        .frame(width: 330)
+        .padding(18)
+    }
+}
 
-                if samples.count < 2 {
-                    VStack(spacing: 8) {
-                        Image(systemName: "clock.badge.checkmark")
-                            .font(.system(size: 28))
-                            .foregroundStyle(.secondary)
-                        Text(L10n.t("正在收集历史记录...", "Collecting history data..."))
-                            .font(.system(size: 14, weight: .semibold))
-                        Text(L10n.t(
-                            "系统资源与高占用进程将自动保存在本地，稍等片刻点击「刷新」即可拖动时间轴回看。",
-                            "System metrics and top processes are saved locally every 10s. Click Refresh shortly to scrub the timeline."
-                        ))
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                            .frame(maxWidth: 420)
+enum HistorySection: Hashable { case trends, events }
+
+struct HistoryDashboard: View {
+    let analysis: HistoryAnalysis
+    @Binding var trend: HistoryTrend
+    let zoom: (ClosedRange<TimeInterval>) -> Void
+    let scroll: (HistorySection) -> Void
+    @State private var selectedIndex: Int
+    @State private var expandedProcesses = false
+
+    init(analysis: HistoryAnalysis, trend: Binding<HistoryTrend>, zoom: @escaping (ClosedRange<TimeInterval>) -> Void,
+         scroll: @escaping (HistorySection) -> Void) {
+        self.analysis = analysis
+        _trend = trend
+        self.zoom = zoom
+        self.scroll = scroll
+        _selectedIndex = State(initialValue: max(0, analysis.samples.count - 1))
+    }
+
+    private func focus(_ metric: HistoryMetric, index: Int) {
+        trend = HistoryTrend.forMetric(metric)
+        selectedIndex = index
+        if case .process(let id) = metric {
+            expandedProcesses = analysis.samples[index].topProcesses.dropFirst(5).contains { $0.id == id }
+        } else {
+            expandedProcesses = false
+        }
+        scroll(.trends)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                ForEach(HistoryMetric.overview, id: \.self) { metric in
+                    let stats = analysis.summaries[metric]
+                    overviewButton(title: L10n.t("\(metric.title) 峰值", "Peak \(metric.title)"),
+                                   value: metric.format(stats?.peak), tint: metric.color,
+                                   subtitle: L10n.t("平均 ", "Avg ") + metric.format(stats?.mean)) {
+                        if let stats { focus(metric, index: stats.peakIndex) }
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 48)
-                    .tarsierGlassCard(cornerRadius: 12)
-                } else {
-                    VStack(spacing: 12) {
-                        ZStack {
-                            SmoothWaveChart(
-                                primary: samples.map(\.cpuPercent),
-                                secondary: samples.map(\.memPercent),
-                                primaryColor: TarsierPalette.cpu,
-                                secondaryColor: TarsierPalette.memory,
-                                maxValue: 100,
-                                showGrid: true
-                            )
-                            GeometryReader { geo in
-                                let ratio = samples.count > 1 ? selectedIndex / Double(samples.count - 1) : 0
-                                let x = geo.size.width * CGFloat(min(1, max(0, ratio)))
-                                Path { path in
-                                    path.move(to: CGPoint(x: x, y: 0))
-                                    path.addLine(to: CGPoint(x: x, y: geo.size.height))
-                                }
-                                .stroke(TarsierPalette.danger, lineWidth: 1.8)
-                                .contentShape(Rectangle())
-                                .gesture(
-                                    DragGesture(minimumDistance: 0)
-                                        .onChanged { val in
-                                            let r = min(1, max(0, val.location.x / max(1, geo.size.width)))
-                                            selectedIndex = r * Double(samples.count - 1)
-                                        }
-                                )
-                            }
-                        }
-                        .frame(height: 180)
-
-                        HStack(spacing: 12) {
-                            Text(L10n.t("时间游标", "Timeline")).font(.system(size: 12)).foregroundStyle(.secondary)
-                            Slider(value: $selectedIndex, in: 0...Double(max(1, samples.count - 1)), step: 1)
-                            if let cur = selectedSample {
-                                Text(Self.timeFormatter.string(from: cur.timestamp))
-                                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                            }
-                        }
-
-                        HStack(spacing: 16) {
-                            Label("CPU %", systemImage: "circle.fill").foregroundStyle(TarsierPalette.cpu)
-                            Label(L10n.t("内存 %", "Memory %"), systemImage: "circle.fill").foregroundStyle(TarsierPalette.memory)
-                            Spacer()
-                            Text(L10n.t("点击或拖动曲线查看对应时刻的 Top 进程", "Click or drag on the chart to inspect top processes at that moment")).foregroundStyle(.secondary)
-                        }
-                        .font(.system(size: 11))
-                    }
-                    .padding(14)
-                    .tarsierGlassCard(cornerRadius: 12)
-
-                    if let cur = selectedSample {
-                        HStack(alignment: .top, spacing: 14) {
-                            VStack(alignment: .leading, spacing: 10) {
-                                Text(L10n.t("时刻快照 · \(Self.timeFormatter.string(from: cur.timestamp))", "Snapshot · \(Self.timeFormatter.string(from: cur.timestamp))"))
-                                    .font(.system(size: 13, weight: .semibold))
-                                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
-                                    snapCell("CPU", String(format: "%.1f%%", cur.cpuPercent), TarsierPalette.cpu)
-                                    snapCell(L10n.t("内存", "Memory"), String(format: "%.1f%%", cur.memPercent), TarsierPalette.memory)
-                                    snapCell("GPU", String(format: "%.0f%%", cur.gpuPercent), TarsierPalette.gpu)
-                                    snapCell(L10n.t("磁盘", "Disk"), String(format: "%.1f MB/s", cur.diskMBs), TarsierPalette.disk)
-                                }
-                            }
-                            .padding(14)
-                            .frame(width: 250)
-                            .tarsierGlassCard(cornerRadius: 12)
-
-                            VStack(alignment: .leading, spacing: 8) {
-                                Text(L10n.t("该时刻 Top 占用进程", "Top Processes at This Moment"))
-                                    .font(.system(size: 13, weight: .semibold))
-                                ForEach(Array(cur.topProcesses.enumerated()), id: \.offset) { idx, tp in
-                                    HStack {
-                                        Text("\(idx + 1)")
-                                            .font(.system(size: 11, weight: .bold).monospacedDigit())
-                                            .frame(width: 20, height: 20)
-                                            .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 5))
-                                        Text(tp.name)
-                                            .font(.system(size: 12, weight: .medium))
-                                        Text(verbatim: "PID \(tp.pid)")
-                                            .font(.system(size: 11).monospacedDigit())
-                                            .foregroundStyle(.secondary)
-                                        Spacer()
-                                        Text(String(format: "CPU %.1f%%", tp.cpuPercent))
-                                            .font(.system(size: 12, weight: .semibold).monospacedDigit())
-                                            .foregroundStyle(TarsierPalette.cpu)
-                                        Text(ByteFormat.memoryCompact(tp.memoryBytes))
-                                            .font(.system(size: 12).monospacedDigit())
-                                            .foregroundStyle(.secondary)
-                                            .frame(width: 60, alignment: .trailing)
-                                    }
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
-                                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
-                                }
-                            }
-                            .padding(14)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .tarsierGlassCard(cornerRadius: 12)
-                        }
-                    }
+                    .disabled(stats == nil)
+                    .help(L10n.t("定位峰值", "Go to peak"))
+                }
+                overviewButton(title: L10n.t("异常事件", "Events"), value: String(analysis.events.count),
+                               tint: analysis.events.isEmpty ? TarsierPalette.success : TarsierPalette.warning,
+                               subtitle: L10n.t("持续事件 \(analysis.sustainedCount) 条", "\(analysis.sustainedCount) sustained")) {
+                    scroll(.events)
                 }
             }
-            .padding(18)
-        }
-        .onAppear {
-            monitor.loadHistory(hours: range.hours)
-        }
-        .onChangeCompat(of: historyState.historySamples.count) { newCount in
-            if newCount > 0 {
-                selectedIndex = Double(newCount - 1)
+            HistoryTrendView(analysis: analysis, trend: $trend, selectedIndex: $selectedIndex, zoom: zoom)
+                .id(HistorySection.trends)
+            if analysis.samples.indices.contains(selectedIndex) {
+                let sample = analysis.samples[selectedIndex]
+                EqualHeightSplitRow(trailingWidth: 390, minLeadingWidth: 400) {
+                    snapshot(sample)
+                    processes(sample)
+                }
+            }
+            HistoryEventList(analysis: analysis) { event in
+                focus(event.metric, index: event.peakIndex)
+            }
+            .id(HistorySection.events)
+            HistoryRanking(analysis: analysis) { item in
+                focus(.process(item.id), index: item.peakIndex)
             }
         }
     }
 
-    private func snapCell(_ title: String, _ value: String, _ tint: Color) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title).font(.system(size: 10)).foregroundStyle(.secondary)
-            Text(value).font(.system(size: 14, weight: .bold).monospacedDigit()).foregroundStyle(tint)
+    private func overviewButton(title: String, value: String, tint: Color, subtitle: String,
+                                action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
+                    Circle().fill(tint).frame(width: 7, height: 7)
+                    Text(title).font(.system(size: 12, weight: .medium))
+                    Spacer(minLength: 2)
+                    Image(systemName: "arrow.up.right").font(.system(size: 9)).foregroundStyle(.tertiary)
+                }
+                Text(value).font(.system(size: 21, weight: .semibold)).foregroundStyle(tint)
+                Text(subtitle).font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+            .lineLimit(1)
+            .monospacedDigit()
+            .minimumScaleFactor(0.75)
+            .padding(.horizontal, 13)
+            .padding(.vertical, 11)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .tarsierGlassCard(interactive: true)
+            .contentShape(Rectangle())
         }
-        .padding(8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+        .buttonStyle(.plain)
+    }
+
+    private func snapshot(_ sample: HistorySample) -> some View {
+        let metrics: [HistoryMetric] = sample.hasDetails
+            ? [.cpu, .memory, .gpu, .disk, .read, .write, .download, .upload, .cpuTemp, .gpuTemp, .fan,
+               sample.battery == nil ? .systemPower : .battery]
+            : [.cpu, .memory, .gpu, .disk, .download, .battery]
+        return VStack(alignment: .leading, spacing: 11) {
+            HStack {
+                Text(L10n.t("时刻快照", "Snapshot")).font(.system(size: 13, weight: .semibold))
+                Spacer()
+                Text(HistoryFormat.time(sample.timestamp)).foregroundStyle(.secondary)
+            }
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: sample.hasDetails ? 3 : 2), spacing: 8) {
+                ForEach(metrics, id: \.self) { metric in
+                    let value = metric.value(in: sample)
+                    Button {
+                        trend = HistoryTrend.forMetric(metric)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(metric.title).font(.system(size: 10)).foregroundStyle(.secondary)
+                            Text(metric.format(value))
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(value == nil ? Color.secondary : metric.color)
+                        }
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .padding(.horizontal, 9)
+                        .frame(maxWidth: .infinity, minHeight: sample.hasDetails ? 41 : 46, alignment: .leading)
+                        .background(TarsierPalette.subtleSurface, in: RoundedRectangle(cornerRadius: 7))
+                    }
+                    .buttonStyle(.plain)
+                    .help(L10n.t("查看趋势", "Show trend"))
+                }
+            }
+            if !sample.hasDetails {
+                Text(L10n.t("旧版快照仅记录了以上指标。", "Only these metrics were saved in this older snapshot."))
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+        }
+        .historyPanel()
+    }
+
+    private func processes(_ sample: HistorySample) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                Text(L10n.t("该时刻高占用进程", "Processes at selection")).font(.system(size: 13, weight: .semibold))
+                Spacer()
+                if sample.topProcesses.count > 5 {
+                    TarsierActionButton(
+                        expandedProcesses ? L10n.t("收起", "Less") : L10n.t("全部 \(sample.topProcesses.count)", "All \(sample.topProcesses.count)"),
+                        systemImage: expandedProcesses ? "chevron.up" : "chevron.down", size: .compact
+                    ) {
+                        expandedProcesses.toggle()
+                    }
+                }
+            }
+            HStack {
+                Text(L10n.t("进程 / PID", "Process / PID"))
+                Spacer()
+                Text("CPU").frame(width: 70, alignment: .trailing)
+                Text(L10n.t("内存", "Memory")).frame(width: 80, alignment: .trailing)
+            }
+            .foregroundStyle(.secondary).font(.system(size: 10.5))
+            if sample.topProcesses.isEmpty {
+                Text(L10n.t("未记录进程", "No processes recorded")).foregroundStyle(.secondary)
+            }
+            ForEach(sample.topProcesses.prefix(expandedProcesses ? sample.topProcesses.count : 5)) { process in
+                Button { focus(.process(process.id), index: selectedIndex) } label: {
+                    HStack(spacing: 7) {
+                        Text(process.name).lineLimit(1).truncationMode(.middle)
+                        Text(String(process.pid)).font(.system(size: 10)).foregroundStyle(.secondary)
+                        Spacer(minLength: 0)
+                        Text(HistoryMetric.cpu.format(process.cpuPercent))
+                            .foregroundStyle(TarsierPalette.cpu).fontWeight(.semibold).frame(width: 70, alignment: .trailing)
+                        Text(ByteFormat.memory(process.memoryBytes)).frame(width: 80, alignment: .trailing)
+                    }
+                    .frame(height: 28)
+                    .background(trend == .process(process.id) ? TarsierPalette.accentPillFill : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 5))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(HistoryRowButtonStyle())
+                .help(L10n.t("查看 \(process.name) 的 CPU 趋势", "View CPU trend for \(process.name)"))
+            }
+        }
+        .historyPanel()
+    }
+}
+
+extension View {
+    func historyPanel() -> some View {
+        self.font(.system(size: 12)).monospacedDigit()
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .padding(14)
+            .tarsierGlassCard()
     }
 }

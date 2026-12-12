@@ -626,6 +626,10 @@ enum ProcessArchitecture: String, Sendable, CaseIterable {
 }
 
 struct ProcessItem: Identifiable, Sendable {
+    static func isHighLoad(cpu: Double, memory: UInt64, totalMemory: UInt64) -> Bool {
+        cpu >= 80 || (totalMemory > 0 && Double(memory) / Double(totalMemory) >= 0.20)
+    }
+
     var id: Int32 { pid }
     var pid: Int32
     var ppid: Int32
@@ -861,23 +865,28 @@ struct AutomationRule: Identifiable, Codable, Sendable {
 // MARK: - History
 
 struct HistoryTopProcess: Codable, Sendable, Identifiable {
-    var id: String { "\(name)-\(pid)" }
+    struct ID: Hashable, Sendable {
+        let name: String
+        let pid: Int32
+        let startTimeKey: UInt64?
+    }
+
+    var id: ID { ID(name: name, pid: pid, startTimeKey: startTimeKey) }
     var pid: Int32
     var name: String
     var cpuPercent: Double
     var memoryBytes: UInt64
-}
+    // 旧记录仅有名称与 PID。新记录还用启动时间区分被复用的 PID。
+    var startTimeKey: UInt64?
 
-struct HistorySample: Identifiable, Sendable {
-    var id: Int64
-    var timestamp: Date
-    var cpuPercent: Double
-    var memPercent: Double
-    var diskMBs: Double
-    var netDownMBs: Double
-    var gpuPercent: Double
-    var batteryWatts: Double
-    var topProcesses: [HistoryTopProcess]
+    static func capture(_ processes: [ProcessItem], totalMemory: UInt64) -> [Self] {
+        processes.sorted { $0.cpuPercent > $1.cpuPercent }.enumerated().compactMap { rank, p in
+            guard rank < 5 || ProcessItem.isHighLoad(cpu: p.cpuPercent, memory: p.memoryBytes, totalMemory: totalMemory)
+            else { return nil }
+            return Self(pid: p.pid, name: p.name, cpuPercent: p.cpuPercent, memoryBytes: p.memoryBytes,
+                        startTimeKey: p.startTimeKey)
+        }
+    }
 }
 
 // MARK: - Formatting Helpers
