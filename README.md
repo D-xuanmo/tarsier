@@ -151,7 +151,7 @@ Use the selector at the top of Performance to view the last **2, 5, 10 or 30 min
 - **Thermal & Sensors**: Real-time fan speeds (RPM) with preset/custom fan control (via Touch ID / admin auth within hardware-safe limits), CPU & GPU core temperature trends, total system power draw (W), and an interactive chassis thermal map & sensor list.
 
 ### 4. System Diagnostics Toolbox
-- **Ports & Connections**: Scan TCP/UDP listening ports and active network connections, search by port number, address, PID, or process name, and release occupied ports in one click.
+- **Ports & Connections**: Browse TCP listeners, bound UDP ports and active connections. Search by local or remote address, PID or process name, or enter `:3000` for an exact port match. Refresh rescans running processes. When process access is limited, Tarsier adds read-only entries from macOS `nettop`. For verified entries, **Release** asks the owning process to quit.
 - **File Locks**: Drag and drop any file, folder, or un-ejectable external drive into the window (or menu bar popover) to locate locking processes and release them individually or all at once.
 - **Startup Items & Services**: Scan user `LaunchAgents`, system `LaunchAgents`, and `LaunchDaemons`, inspect live running status and triggers, preview `.plist` files (automatically converting binary plists to readable XML), and start/stop user agents directly.
 - **Automation Rules**: Define rules by process name or path keyword to automatically apply **Efficiency Mode (E-Core)** or adjust priority (`Nice +15` / `Nice -5`) when matching processes launch, complete with hit counters and last-triggered timestamps.

@@ -716,7 +716,7 @@ struct ProcessTreeNode: Identifiable, Sendable {
 // MARK: - Ports & File Locks
 
 struct PortConnection: Identifiable, Sendable {
-    var id: String { "\(proto)-\(pid)-\(localAddress):\(localPort)-\(remoteAddress):\(remotePort)-\(state)" }
+    var id: String { "\(proto)-\(pid)-\(localEndpoint)-\(remoteEndpoint)" }
     var proto: String // TCP / UDP
     var localAddress: String
     var localPort: UInt16
@@ -725,6 +725,68 @@ struct PortConnection: Identifiable, Sendable {
     var state: String
     var pid: Int32
     var processName: String
+    var isSystemReported = false
+
+    var canRelease: Bool { !isSystemReported && pid > 1 }
+    var localEndpoint: String { Self.endpoint(localAddress, localPort) }
+    var remoteEndpoint: String { remotePort == 0 ? "*:*" : Self.endpoint(remoteAddress, remotePort) }
+
+    private static func endpoint(_ address: String, _ port: UInt16) -> String {
+        address.contains(":") ? "[\(address)]:\(port)" : "\(address):\(port)"
+    }
+}
+
+struct PortScanResult: Sendable {
+    let connections: [PortConnection]
+    let listenPortCount: Int
+    let processListUnavailable: Bool
+    let systemTableUnavailable: Bool
+
+    init(connections: [PortConnection] = [], processListUnavailable: Bool = false, systemTableUnavailable: Bool = false) {
+        // 文件描述符记录在前，同一连接跨两次采样改变状态时保留已核实的归属。
+        var seen = Set<String>()
+        let unique = connections.filter { seen.insert($0.id).inserted }
+        self.connections = unique.sorted { a, b in
+            if (a.state == "LISTEN") != (b.state == "LISTEN") { return a.state == "LISTEN" }
+            if a.localPort != b.localPort { return a.localPort < b.localPort }
+            if a.pid != b.pid { return a.pid < b.pid }
+            return a.id < b.id
+        }
+        listenPortCount = unique.lazy.filter { $0.state == "LISTEN" }.count
+        self.processListUnavailable = processListUnavailable
+        self.systemTableUnavailable = systemTableUnavailable
+    }
+
+    @MainActor
+    var warning: String? {
+        if processListUnavailable && systemTableUnavailable {
+            return L10n.t("无法读取进程列表，系统连接表也不完整", "Process list unavailable. System connection data is incomplete.")
+        }
+        if processListUnavailable {
+            return L10n.t("无法读取进程列表，仅显示系统报告的连接", "Process list unavailable. Showing system-reported connections only.")
+        }
+        if systemTableUnavailable {
+            return L10n.t("系统连接表读取不完整，可能遗漏部分端口", "System connection data is incomplete. Some ports may be missing.")
+        }
+        return nil
+    }
+
+    func filtered(_ searchText: String, listeningOnly: Bool, proto: String = "ALL") -> [PortConnection] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let portQuery = query.hasPrefix(":") && query.dropFirst().allSatisfy(\.isNumber)
+        return connections.filter { c in
+            if listeningOnly && c.state != "LISTEN" { return false }
+            if proto != "ALL" && c.proto != proto { return false }
+            if query.isEmpty || query == ":" { return true }
+            if portQuery {
+                let port = query.dropFirst()
+                return String(c.localPort) == port || (c.remotePort > 0 && String(c.remotePort) == port)
+            }
+            return String(c.pid).contains(query) || c.processName.lowercased().contains(query)
+                || c.localEndpoint.lowercased().contains(query)
+                || (c.remotePort > 0 && c.remoteEndpoint.lowercased().contains(query))
+        }
+    }
 }
 
 enum FileLockAccessMode: Sendable {

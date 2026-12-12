@@ -920,26 +920,39 @@ struct ProcessesView: View {
                         }
                     }
 
-                    let procPorts = monitor.selectedProcessConnections
-                    VStack(alignment: .leading, spacing: 5) {
+                    let scan = monitor.selectedProcessPorts
+                    let procPorts = scan.connections
+                    LazyVStack(alignment: .leading, spacing: 5) {
                         Text(L10n.t("关联端口与连接 (\(procPorts.count))", "Ports & Connections (\(procPorts.count))"))
                             .font(.system(size: 10.5, weight: .semibold))
                             .foregroundStyle(.secondary)
-                        if procPorts.isEmpty {
+                        if let warning = scan.warning {
+                            Label(warning, systemImage: "exclamationmark.triangle")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
+                        if procPorts.isEmpty && scan.warning == nil {
                             Text(L10n.t("暂无网络连接", "No active network connections"))
                                 .font(.system(size: 11))
                                 .foregroundStyle(.tertiary)
                         } else {
-                            ForEach(procPorts.prefix(8)) { c in
+                            ForEach(procPorts) { c in
                                 HStack {
                                     Text(verbatim: "\(c.proto) :\(c.localPort)")
                                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
                                         .foregroundStyle(TarsierPalette.cpu)
                                     Spacer()
+                                    if c.isSystemReported {
+                                        Image(systemName: "lock")
+                                            .font(.system(size: 10))
+                                            .foregroundStyle(.secondary)
+                                            .help(L10n.t("由 macOS nettop 报告", "Reported by macOS nettop"))
+                                    }
                                     Text(c.state)
                                         .font(.system(size: 10, weight: .medium))
                                         .foregroundStyle(c.state == "LISTEN" ? TarsierPalette.battery : .secondary)
                                 }
+                                .help(c.remotePort == 0 ? c.localEndpoint : "\(c.localEndpoint) → \(c.remoteEndpoint)")
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 5)
                                 .background(TarsierPalette.subtleSurface, in: RoundedRectangle(cornerRadius: 7, style: .continuous))

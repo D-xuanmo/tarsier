@@ -1,0 +1,122 @@
+import Foundation
+
+/// nettop 按进程分组提供系统连接快照。仅补充 libproc 读不到的记录，不能据此结束进程。
+enum SystemConnectionTable {
+    struct Snapshot {
+        var connections: [PortConnection] = []
+        var incomplete = false
+    }
+
+    static func read(processNames: [Int32: String], onlyPID: Int32?) throws -> Snapshot {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/nettop")
+        var arguments = ["-n", "-L", "1", "-J", "state"]
+        if let onlyPID { arguments += ["-p", String(onlyPID)] }
+        task.arguments = arguments
+        task.standardInput = FileHandle.nullDevice
+        let pipe = Pipe()
+        task.standardOutput = pipe
+        task.standardError = pipe
+        try task.run()
+        // 采样队列还负责其余系统指标，系统工具异常时避免一直阻塞。
+        let timeout = DispatchWorkItem { [weak task] in
+            if let task, task.isRunning { task.terminate() }
+        }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2, execute: timeout)
+        defer { timeout.cancel() }
+        let data = try pipe.fileHandleForReading.readToEnd() ?? Data()
+        task.waitUntilExit()
+        guard task.terminationReason == .exit, task.terminationStatus == 0 else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        return parse(String(decoding: data, as: UTF8.self), processNames: processNames, onlyPID: onlyPID)
+    }
+
+    static func parse(_ output: String, processNames: [Int32: String], onlyPID: Int32? = nil) -> Snapshot {
+        var snapshot = Snapshot()
+        var owner: (pid: Int32, name: String)?
+        var sawHeader = false
+        var sawProcess = false
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            let line = rawLine.drop(while: { $0.isWhitespace })
+            if line == ",state," || line == ",state" {
+                sawHeader = true
+                owner = nil
+                continue
+            }
+            guard sawHeader else {
+                snapshot.incomplete = true
+                continue
+            }
+            // 进程名可以包含空格、点或逗号，从行尾解析最后一个 .PID。
+            let kind = line.prefix(while: { !$0.isWhitespace })
+            let ipv6 = kind == "tcp6" || kind == "udp6"
+            guard (ipv6 || kind == "tcp4" || kind == "udp4") && line.contains("<->") else {
+                owner = nil
+                let label = line.dropLast(line.hasSuffix(",,") ? 2 : 1)
+                guard !line.contains("<->"), line.hasSuffix(","), let dot = label.lastIndex(of: "."),
+                      let pid = Int32(label[label.index(after: dot)...]), pid >= 0 else {
+                    snapshot.incomplete = true
+                    continue
+                }
+                sawProcess = true
+                if let onlyPID, pid != onlyPID { continue }
+                if let name = processNames[pid] {
+                    owner = (pid, name)
+                } else if processNames.isEmpty {
+                    owner = (pid, String(label[..<dot]))
+                }
+                continue
+            }
+            guard let owner else {
+                if !sawProcess { snapshot.incomplete = true }
+                continue
+            }
+            let fields = line.dropFirst(kind.count).split(separator: ",", omittingEmptySubsequences: false)
+            guard fields.count >= 2 else {
+                snapshot.incomplete = true
+                continue
+            }
+            let pair = fields[0].trimmingCharacters(in: .whitespaces).components(separatedBy: "<->")
+            guard pair.count == 2,
+                  let local = endpoint(pair[0], ipv6: ipv6), let remote = endpoint(pair[1], ipv6: ipv6) else {
+                snapshot.incomplete = true
+                continue
+            }
+            guard local.port != 0 else { continue }
+            let tcp = kind.hasPrefix("tcp")
+            let state = tcp ? tcpState(fields[1]) : (remote.port == 0 ? "LISTEN" : "ACTIVE")
+            snapshot.connections.append(PortConnection(
+                proto: tcp ? "TCP" : "UDP", localAddress: local.address, localPort: local.port,
+                remoteAddress: remote.port == 0 ? "*" : remote.address, remotePort: remote.port,
+                state: state, pid: owner.pid, processName: owner.name, isSystemReported: true
+            ))
+        }
+        // 单个 PID 可以没有连接。全机只返回表头时不能据此判定没有端口。
+        if !sawHeader || (!sawProcess && onlyPID == nil) { snapshot.incomplete = true }
+        return snapshot
+    }
+
+    // nettop 使用 127.0.0.1:端口 和 ::1.端口，IPv6 地址可能含接口作用域。
+    private static func endpoint(_ text: String, ipv6: Bool) -> (address: String, port: UInt16)? {
+        guard let separator = text.lastIndex(of: ipv6 ? "." : ":"), separator != text.startIndex else { return nil }
+        let port = text[text.index(after: separator)...]
+        guard let number = port == "*" ? 0 : UInt16(port) else { return nil }
+        let address = String(text[..<separator])
+        return (address == "*" && !ipv6 ? "0.0.0.0" : address, number)
+    }
+
+    private static func tcpState(_ name: Substring) -> String {
+        switch name {
+        case "SynSent": return "SYN_SENT"
+        case "SynReceived", "SynRcvd": return "SYN_RCVD"
+        case "CloseWait": return "CLOSE_WAIT"
+        case "FinWait1": return "FIN_WAIT_1"
+        case "FinWait2": return "FIN_WAIT_2"
+        case "LastAck": return "LAST_ACK"
+        case "TimeWait": return "TIME_WAIT"
+        case "": return "UNKNOWN"
+        default: return name.uppercased()
+        }
+    }
+}

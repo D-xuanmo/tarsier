@@ -97,8 +97,8 @@ final class SystemMonitor: ObservableObject {
 
     @MainActor
     final class ConnectionsState: ObservableObject {
-        @Published var connections: [PortConnection] = []
-        @Published var listenPortCount: Int = 0
+        @Published var scan = PortScanResult()
+        var listenPortCount: Int { scan.listenPortCount }
     }
 
     @MainActor
@@ -180,24 +180,17 @@ final class SystemMonitor: ObservableObject {
     var processes: [ProcessItem] = []
     var appGroups: [AppProcessGroup] = []
     var runningAppCount: Int = 0
-    var selectedProcessConnections: [PortConnection] = []
+    private(set) var selectedProcessPorts = PortScanResult()
     var selectedPid: Int32? = nil {
         willSet {
             if selectedPid != newValue {
                 objectWillChange.send()
+                selectedProcessPorts = PortScanResult()
             }
         }
     }
 
     // Convenience forwarding properties to low-frequency sub-stores
-    var connections: [PortConnection] {
-        get { connectionsState.connections }
-        set { connectionsState.connections = newValue }
-    }
-    var listenPortCount: Int {
-        get { connectionsState.listenPortCount }
-        set { connectionsState.listenPortCount = newValue }
-    }
     var fileLocks: [FileLockItem] {
         get { fileLocksState.fileLocks }
         set { fileLocksState.fileLocks = newValue }
@@ -328,8 +321,8 @@ final class SystemMonitor: ObservableObject {
         isMainWindowVisible = visible
         if visible {
             let needPorts = (activeNav == .connections)
+            if needPorts && isSampling { refreshConnectionsNow() }
             sampleNow(includeConnections: needPorts, forceAll: true)
-            refreshSelectedProcessConnections()
         }
     }
 
@@ -355,13 +348,10 @@ final class SystemMonitor: ObservableObject {
         guard activeNav != tab else { return }
         activeNav = tab
         switch tab {
-        case .processes:
-            sampleNow(includeConnections: false, forceAll: true)
-            refreshSelectedProcessConnections()
-        case .performance:
+        case .processes, .performance:
             sampleNow(includeConnections: false, forceAll: true)
         case .connections:
-            refreshConnectionsNow()
+            if isMainWindowVisible { refreshConnectionsNow() }
         case .startup:
             if startupItems.isEmpty { refreshStartupItems() }
         default:
@@ -541,15 +531,14 @@ final class SystemMonitor: ObservableObject {
             }
 
             // 8. 仅当用户正在看端口页面或手动刷新时，才扫描全机 Socket 端口
-            var conns: [PortConnection]? = nil
-            if shouldScanConnections {
-                let sourceProcs = procList ?? existingProcs
-                conns = self.portLockScanner.scanConnections(processes: sourceProcs)
+            var portScan: PortScanResult?
+            if shouldScanConnections, let procList {
+                portScan = self.portLockScanner.scanConnections(processes: procList)
                 self.lastConnectionsScanTime = now
             }
 
-            // 9. 进程页右侧详情：仅针对当前选中的单个 PID 扫端口（开销降数百倍）
-            var selectedPorts: [PortConnection]? = nil
+            // 9. 进程页右侧详情：仅针对当前选中的单个 PID 扫端口。
+            var selectedPorts: PortScanResult?
             if let selPid = currentSelectedPid,
                (forceAll || self.lastSelectedPidPortScanTime == 0 || (now - self.lastSelectedPidPortScanTime) >= 2.0) {
                 let sourceProcs = procList ?? existingProcs
@@ -613,12 +602,11 @@ final class SystemMonitor: ObservableObject {
                         }
                     }
                 }
-                if let conns {
-                    self.connections = conns
-                    self.listenPortCount = conns.reduce(0) { $0 + ($1.state == "LISTEN" ? 1 : 0) }
+                if let portScan {
+                    self.connectionsState.scan = portScan
                 }
-                if let selectedPorts {
-                    self.selectedProcessConnections = selectedPorts
+                if let selectedPorts, self.selectedPid == currentSelectedPid {
+                    self.selectedProcessPorts = selectedPorts
                 }
 
                 if !triggeredRuleIDs.isEmpty {
@@ -637,13 +625,7 @@ final class SystemMonitor: ObservableObject {
     }
 
     func refreshSelectedProcessConnections() {
-        guard let pid = selectedPid else {
-            if !selectedProcessConnections.isEmpty {
-                objectWillChange.send()
-                selectedProcessConnections = []
-            }
-            return
-        }
+        guard let pid = selectedPid else { return }
         let procName = processes.first(where: { $0.pid == pid })?.name ?? "PID \(pid)"
         workerQueue.async { [weak self] in
             guard let self else { return }
@@ -652,7 +634,7 @@ final class SystemMonitor: ObservableObject {
             Task { @MainActor in
                 if self.selectedPid == pid {
                     self.objectWillChange.send()
-                    self.selectedProcessConnections = found
+                    self.selectedProcessPorts = found
                 }
             }
         }
@@ -708,16 +690,14 @@ final class SystemMonitor: ObservableObject {
     }
 
     func refreshConnectionsNow() {
-        let currentProcs = processes
         workerQueue.async { [weak self] in
             guard let self else { return }
-            let procs = currentProcs.isEmpty ? self.processCollector.collectProcesses() : currentProcs
-            let conns = self.portLockScanner.scanConnections(processes: procs)
+            // 进程页隐藏期间不会持续发布 processes，手动刷新必须重新枚举。
+            let procs = self.processCollector.collectProcesses()
+            let scan = self.portLockScanner.scanConnections(processes: procs)
             self.lastConnectionsScanTime = Date().timeIntervalSinceReferenceDate
-            let listenCount = conns.reduce(0) { $0 + ($1.state == "LISTEN" ? 1 : 0) }
             Task { @MainActor in
-                self.connections = conns
-                self.listenPortCount = listenCount
+                self.connectionsState.scan = scan
             }
         }
     }

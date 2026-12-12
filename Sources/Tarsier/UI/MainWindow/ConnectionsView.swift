@@ -14,21 +14,9 @@ struct ConnectionsView: View {
         self.connectionsState = monitor.connectionsState
     }
 
-    private var filtered: [PortConnection] {
-        let q = searchText.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ":", with: "").lowercased()
-        return connectionsState.connections.filter { c in
-            if listenOnly && c.state != "LISTEN" { return false }
-            if protoFilter != "ALL" && c.proto != protoFilter { return false }
-            if q.isEmpty { return true }
-            return "\(c.localPort)".contains(q)
-                || "\(c.remotePort)".contains(q)
-                || c.processName.lowercased().contains(q)
-                || c.localAddress.lowercased().contains(q)
-                || "\(c.pid)".contains(q)
-        }
-    }
-
     var body: some View {
+        let scan = connectionsState.scan
+        let filtered = scan.filtered(searchText, listeningOnly: listenOnly, proto: protoFilter)
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 TarsierSegmentedControl(
@@ -63,7 +51,7 @@ struct ConnectionsView: View {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
-                    TextField(L10n.t("端口号 (如 3000) 或进程名", "Port (e.g. 3000) or process name"), text: $searchText)
+                    TextField(L10n.t("端口、地址、进程或 PID", "Port, address, process or PID"), text: $searchText)
                         .textFieldStyle(.plain)
                         .font(.system(size: 12))
                         .frame(width: 190)
@@ -110,10 +98,17 @@ struct ConnectionsView: View {
 
             Divider()
 
+            if let warning = scan.warning {
+                Label(warning, systemImage: "exclamationmark.triangle")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 6)
+            }
+
             ScrollView {
                 LazyVStack(spacing: 1) {
-                    if filtered.isEmpty {
-                        Text(L10n.t("暂无匹配的端口连接（当前仅显示本用户的进程端口）", "No matching connections (shows current user's processes only)"))
+                    if filtered.isEmpty && (scan.warning == nil || !scan.connections.isEmpty) {
+                        Text(L10n.t("暂无匹配的端口连接", "No matching connections"))
                             .font(.system(size: 12))
                             .foregroundStyle(.secondary)
                             .padding(.vertical, 36)
@@ -123,12 +118,16 @@ struct ConnectionsView: View {
                                 Text(conn.proto)
                                     .font(.system(size: 11, design: .monospaced))
                                     .frame(width: 48, alignment: .leading)
-                                Text(verbatim: "\(conn.localAddress):\(conn.localPort)")
+                                Text(verbatim: conn.localEndpoint)
+                                    .help(conn.localEndpoint)
+                                    .truncationMode(.middle)
                                     .font(.system(size: 12, weight: .semibold, design: .monospaced))
                                     .foregroundStyle(TarsierPalette.accent)
                                     .frame(width: 180, alignment: .leading)
                                     .lineLimit(1)
-                                Text(verbatim: conn.remotePort > 0 ? "\(conn.remoteAddress):\(conn.remotePort)" : "*:*")
+                                Text(verbatim: conn.remoteEndpoint)
+                                    .help(conn.remoteEndpoint)
+                                    .truncationMode(.middle)
                                     .font(.system(size: 11, design: .monospaced))
                                     .foregroundStyle(.secondary)
                                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -141,10 +140,8 @@ struct ConnectionsView: View {
                                     .font(.system(size: 12))
                                     .frame(width: 180, alignment: .leading)
                                     .lineLimit(1)
-                                TarsierActionButton(L10n.t("释放端口", "Release"), variant: .destructive, size: .compact) {
-                                    monitor.terminateProcess(pid: conn.pid, name: conn.processName, force: false)
-                                }
-                                .frame(width: 80, alignment: .trailing)
+                                PortReleaseAction(connection: conn, monitor: monitor)
+                                    .frame(width: 80, alignment: .trailing)
                             }
                             .padding(.horizontal, 14)
                             .padding(.vertical, 6)
@@ -154,8 +151,26 @@ struct ConnectionsView: View {
                 }
             }
         }
-        .onAppear {
-            monitor.refreshConnectionsNow()
+    }
+}
+
+struct PortReleaseAction: View {
+    let connection: PortConnection
+    let monitor: SystemMonitor
+
+    var body: some View {
+        if connection.canRelease {
+            TarsierActionButton(L10n.t("释放端口", "Release"), variant: .destructive, size: .compact) {
+                monitor.terminateProcess(pid: connection.pid, name: connection.processName, force: false)
+            }
+            .help(L10n.t("请求退出占用端口的进程", "Ask the process using this port to quit"))
+        } else {
+            Label(L10n.t("只读", "Read-only"), systemImage: "lock")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .help(connection.isSystemReported
+                    ? L10n.t("由 macOS nettop 报告，无法直接核实端口归属", "Reported by macOS nettop. Port ownership could not be verified directly.")
+                    : L10n.t("受保护的系统进程", "Protected system process"))
         }
     }
 }

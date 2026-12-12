@@ -3,58 +3,68 @@ import Darwin
 
 final class PortAndFileLockScanner {
 
-    /// 仅扫描单个指定进程的 TCP / UDP 端口和连接（供进程详情抽屉轻量查询）
-    func scanConnections(forPid pid: Int32, processName: String) -> [PortConnection] {
-        var results: [PortConnection] = []
-        let sockStructSize = Int32(MemoryLayout<socket_fdinfo>.stride)
-        scanSocketsForProcess(pid: pid, processName: processName, sockStructSize: sockStructSize, into: &results)
-        var seen = Set<String>()
-        let unique = results.filter { seen.insert($0.id).inserted }
-        return unique.sorted { a, b in
-            if (a.state == "LISTEN") != (b.state == "LISTEN") { return a.state == "LISTEN" }
-            return a.localPort < b.localPort
-        }
+    func scanConnections(forPid pid: Int32, processName: String) -> PortScanResult {
+        scanConnections(targets: [(pid, processName)], onlyPID: pid)
     }
 
-    /// 扫描当前用户（或权限允许范围）下所有 TCP / UDP 端口和连接
-    func scanConnections(processes: [ProcessItem]) -> [PortConnection] {
-        var results: [PortConnection] = []
-        let sockStructSize = Int32(MemoryLayout<socket_fdinfo>.stride)
-
-        for p in processes {
-            scanSocketsForProcess(pid: p.pid, processName: p.name, sockStructSize: sockStructSize, into: &results)
-        }
-
-        // 去重并排序（LISTEN 优先，再按端口升序）
-        var seen = Set<String>()
-        let unique = results.filter { seen.insert($0.id).inserted }
-        return unique.sorted { a, b in
-            if (a.state == "LISTEN") != (b.state == "LISTEN") { return a.state == "LISTEN" }
-            if a.localPort != b.localPort { return a.localPort < b.localPort }
-            return a.pid < b.pid
-        }
+    func scanConnections(processes: [ProcessItem]) -> PortScanResult {
+        scanConnections(targets: processes.map { ($0.pid, $0.name) }, onlyPID: nil)
     }
 
+    private func scanConnections(targets: [(pid: Int32, name: String)], onlyPID: Int32?) -> PortScanResult {
+        var results: [PortConnection] = []
+        var incomplete: [Int32: String] = [:]
+        for target in targets {
+            if !scanSocketsForProcess(pid: target.pid, processName: target.name, into: &results) {
+                incomplete[target.pid] = target.name
+            }
+        }
+
+        // 可完整读取的进程无需二次采样，尤其避免每次打开普通进程详情都启动 nettop。
+        var tableUnavailable = false
+        if !incomplete.isEmpty || targets.isEmpty {
+            do {
+                let table = try SystemConnectionTable.read(processNames: incomplete, onlyPID: onlyPID)
+                results += table.connections
+                tableUnavailable = table.incomplete
+            } catch {
+                tableUnavailable = true
+            }
+        }
+        return PortScanResult(connections: results, processListUnavailable: targets.isEmpty,
+                              systemTableUnavailable: tableUnavailable)
+    }
+
+    /// 返回是否完整读取了该进程。扫描时退出的进程和已关闭的描述符无需补查。
     private func scanSocketsForProcess(
         pid: Int32,
         processName: String,
-        sockStructSize: Int32,
         into results: inout [PortConnection]
-    ) {
+    ) -> Bool {
+        let sockStructSize = Int32(MemoryLayout<socket_fdinfo>.stride)
+        let stride = MemoryLayout<proc_fdinfo>.stride
+        errno = 0
         let bufSize = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
-        guard bufSize > 0 else { return }
+        guard bufSize > 0 else { return errno == ESRCH || (bufSize == 0 && errno == 0) }
 
-        let fdCount = Int(bufSize) / MemoryLayout<proc_fdinfo>.stride
+        // 两次 proc_pidinfo 之间可能新增文件描述符。
+        let fdCount = Int(bufSize) / stride + 16
         var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: fdCount)
-        let actual = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &fds, bufSize)
-        guard actual > 0 else { return }
-        let actualCount = Int(actual) / MemoryLayout<proc_fdinfo>.stride
+        errno = 0
+        let actual = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &fds, Int32(fdCount * stride))
+        guard actual > 0 else { return errno == ESRCH || (actual == 0 && errno == 0) }
+        let actualCount = Int(actual) / stride
+        var complete = actualCount < fdCount
 
         for i in 0..<actualCount {
             if fds[i].proc_fdtype != PROX_FDTYPE_SOCKET { continue }
             var sockInfo = socket_fdinfo()
+            errno = 0
             let ret = proc_pidfdinfo(pid, fds[i].proc_fd, PROC_PIDFDSOCKETINFO, &sockInfo, sockStructSize)
-            guard ret == sockStructSize else { continue }
+            guard ret == sockStructSize else {
+                if errno != EBADF && errno != ESRCH && errno != ENOENT { complete = false }
+                continue
+            }
 
             let family = sockInfo.psi.soi_family
             guard family == AF_INET || family == AF_INET6 else { continue }
@@ -81,7 +91,7 @@ final class PortAndFileLockScanner {
                     pid: pid,
                     processName: processName
                 ))
-            } else if kind == SOCKINFO_IN {
+            } else if kind == SOCKINFO_IN && sockInfo.psi.soi_protocol == IPPROTO_UDP {
                 let ini = sockInfo.psi.soi_proto.pri_in
                 let lport = UInt16(bigEndian: UInt16(truncatingIfNeeded: ini.insi_lport))
                 let fport = UInt16(bigEndian: UInt16(truncatingIfNeeded: ini.insi_fport))
@@ -101,6 +111,7 @@ final class PortAndFileLockScanner {
                 ))
             }
         }
+        return complete
     }
 
     /// 扫描占用目标文件、目录或外接卷标路径的全部进程（FD + CWD），并返回覆盖率诊断信息

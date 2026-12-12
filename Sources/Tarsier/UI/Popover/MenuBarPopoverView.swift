@@ -684,20 +684,22 @@ struct MenuBarPopoverView: View {
     }
 
     private var popoverPortsList: some View {
-        let q = searchText.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ":", with: "").lowercased()
-        let listening = connectionsState.connections.filter { conn in
-            guard conn.state == "LISTEN" else { return false }
-            if q.isEmpty { return true }
-            return "\(conn.localPort)".contains(q) || conn.processName.lowercased().contains(q)
-        }
+        let scan = connectionsState.scan
+        let listening = scan.filtered(searchText, listeningOnly: true)
         return Group {
-            if listening.isEmpty {
+            if let warning = scan.warning {
+                Label(warning, systemImage: "exclamationmark.triangle")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 4)
+            }
+            if listening.isEmpty && (scan.warning == nil || !scan.connections.isEmpty) {
                 Text(L10n.t("当前没有匹配的监听端口", "No matching listening ports"))
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 28)
             } else {
-                ForEach(Array(listening.prefix(15))) { conn in
+                ForEach(listening) { conn in
                     HStack(spacing: 8) {
                         Text(verbatim: ":\(conn.localPort)")
                             .font(.system(size: 12, weight: .bold, design: .monospaced))
@@ -719,21 +721,7 @@ struct MenuBarPopoverView: View {
                                 .lineLimit(1)
                         }
                         Spacer()
-                        Button {
-                            monitor.terminateProcess(pid: conn.pid, name: conn.processName, force: false)
-                        } label: {
-                            Text(L10n.t("释放", "Free"))
-                                .font(.system(size: 11, weight: .medium))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(TarsierPalette.dangerPillFill, in: RoundedRectangle(cornerRadius: 5.5, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 5.5, style: .continuous)
-                                        .strokeBorder(TarsierPalette.dangerPillBorder, lineWidth: 0.75)
-                                )
-                                .foregroundStyle(TarsierPalette.danger)
-                        }
-                        .buttonStyle(.plain)
+                        PortReleaseAction(connection: conn, monitor: monitor)
                     }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 6)
