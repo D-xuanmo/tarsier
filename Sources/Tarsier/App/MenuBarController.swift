@@ -72,8 +72,7 @@ final class MenuBarController: NSObject {
         let hasFans = monitor.thermal.hasFans
         let iconVisible = settings.effectiveShowMenuBarIcon(hasTemperature: hasTemp, hasBattery: hasBattery, hasFans: hasFans)
         eyeAnimator.setActive(visible: iconVisible, animationsEnabled: settings.animateMenuBarIcon)
-        let isAlert = monitor.cpu.totalUsage >= 85.0 || (monitor.cpu.temperatureC ?? 0) >= 82.0
-        eyeAnimator.updateMetrics(cpuUsage: monitor.cpu.totalUsage, isAlert: isAlert)
+        eyeAnimator.updateMetrics(cpuUsage: monitor.cpu.totalUsage, isAlert: MenuBarStatus.isAlert(monitor.cpu))
     }
 
     func updateSize(force: Bool = false) {
@@ -226,15 +225,12 @@ private struct MenuBarStatusLabelView: View {
             }
 
             if settings.showMenuBarTemp, let tempC = monitor.cpu.temperatureC {
-                Text(String(format: "%.0f°C", tempC))
-                    .font(.system(size: 11, weight: .medium).monospacedDigit())
-                    .foregroundStyle(tempC >= 82 ? TarsierPalette.danger : (tempC >= 68 ? TarsierPalette.warning : .secondary))
+                MenuBarTemperatureView(celsius: tempC)
             }
 
             if settings.showMenuBarMemory {
                 Text(ByteFormat.memoryCompact(monitor.memory.usedBytes))
                     .font(.system(size: 11, weight: .medium).monospacedDigit())
-                    .foregroundStyle(.secondary)
             }
 
             if settings.showMenuBarNetwork {
@@ -255,6 +251,39 @@ private struct MenuBarStatusLabelView: View {
     }
 }
 
+enum MenuBarStatus {
+    private static let hotTemperatureC = 82.0
+
+    static func isAlert(_ cpu: CPUMetrics) -> Bool {
+        cpu.totalUsage >= 85 || (cpu.temperatureC ?? 0) >= hotTemperatureC
+    }
+
+    static func temperatureIndicator(for celsius: Double) -> Color? {
+        if celsius >= hotTemperatureC { return TarsierPalette.danger }
+        if celsius >= 68 { return TarsierPalette.warning }
+        return nil
+    }
+}
+
+struct MenuBarTemperatureView: View {
+    let celsius: Double
+    var fontSize: CGFloat = 11
+
+    var body: some View {
+        Text(String(format: "%.0f°C", celsius))
+            .font(.system(size: fontSize, weight: .medium).monospacedDigit())
+            .foregroundStyle(.primary)
+            .overlay(alignment: .bottom) {
+                if let color = MenuBarStatus.temperatureIndicator(for: celsius) {
+                    Capsule()
+                        .fill(color)
+                        .frame(height: 2)
+                        .offset(y: 2)
+                }
+            }
+    }
+}
+
 struct MenuBarFanSpeedView: View {
     let fans: [FanSensorMetrics]
 
@@ -268,7 +297,7 @@ struct MenuBarFanSpeedView: View {
                 .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(iconTint)
 
-            VStack(alignment: .trailing, spacing: -1.5) {
+            VStack(alignment: .trailing, spacing: -0.5) {
                 if fans.count >= 2 {
                     fanLine(rpm: fans[0].currentRPM, isManual: fans[0].isManualMode)
                     fanLine(rpm: fans[1].currentRPM, isManual: fans[1].isManualMode)
@@ -276,7 +305,6 @@ struct MenuBarFanSpeedView: View {
                     fanLine(rpm: first.currentRPM, isManual: first.isManualMode)
                     Text("RPM")
                         .font(.system(size: 7.5, weight: .medium))
-                        .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
             }
@@ -287,7 +315,8 @@ struct MenuBarFanSpeedView: View {
         let rounded = Int(round(max(0, rpm)))
         return Text(verbatim: String(rounded))
             .font(.system(size: 8.5, weight: .semibold).monospacedDigit())
-            .foregroundStyle(isManual ? TarsierPalette.warning : (rounded >= 50 ? .primary : .secondary))
+            .foregroundStyle(.primary)
+            .underline(isManual, color: TarsierPalette.warning)
             .lineLimit(1)
     }
 }

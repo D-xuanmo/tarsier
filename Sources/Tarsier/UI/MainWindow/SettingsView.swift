@@ -978,7 +978,7 @@ private struct SettingsMenuBarLivePreview: View {
     }
 
     private var isAlertState: Bool {
-        monitor.cpu.totalUsage >= 85.0 || (monitor.cpu.temperatureC ?? 0) >= 82.0
+        MenuBarStatus.isAlert(monitor.cpu)
     }
 
     var body: some View {
@@ -1020,16 +1020,12 @@ private struct SettingsMenuBarLivePreview: View {
                     }
 
                     if settings.showMenuBarTemp {
-                        let temp = monitor.cpu.temperatureC ?? 46
-                        Text(String(format: "%.0f°C", temp))
-                            .font(.system(size: 11.5, weight: .medium).monospacedDigit())
-                            .foregroundStyle(temp >= 82 ? TarsierPalette.danger : (temp >= 68 ? TarsierPalette.warning : .secondary))
+                        MenuBarTemperatureView(celsius: monitor.cpu.temperatureC ?? 46, fontSize: 11.5)
                     }
 
                     if settings.showMenuBarMemory {
                         Text(ByteFormat.memoryCompact(monitor.memory.usedBytes))
                             .font(.system(size: 11.5, weight: .medium).monospacedDigit())
-                            .foregroundStyle(.secondary)
                     }
 
                     if settings.showMenuBarNetwork {

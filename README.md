@@ -131,7 +131,7 @@
 
 ### 1. Menu Bar Status & Floating Popover
 - **Customizable Menu Bar Metrics**: Freely combine a mini CPU sparkline (18-second trend), CPU usage, CPU temperature, memory usage, live download speed, and battery percentage with a real-time preview in Settings.
-- **Alert State Indicator**: Automatically switches the menu bar icon to an alert style when CPU usage ≥ 85% or temperature ≥ 82°C.
+- **Status Indicators**: Menu bar readings use the system text color. An orange line appears under the CPU temperature at 68°C and turns red at 82°C. An orange underline also marks each manually controlled fan’s speed. The menu bar icon shows an alert when CPU usage reaches 85% or temperature reaches 82°C.
 - **Quick Popover**: Left-click the menu bar icon to toggle the popover (with one-click pin support) or right-click for a quick menu. Includes a 2×3 hardware overview grid, a live thermal & fan strip, plus **Processes**, **Ports**, **File Locks**, and **Thermals** quick tabs. Typing `:port` (e.g. `:3000`) in the search box automatically switches to the listening ports list.
 
 ### 2. Process Management & Scheduling
