@@ -409,11 +409,15 @@ final class SystemMonitor: ObservableObject {
         let viewingThermalPerf = mainVisible && nav == .performance && perfTab == .thermal
         let viewingPerfOrProcs = popVisible || (mainVisible && (nav == .processes || nav == .performance))
         let viewingPorts = (mainVisible && nav == .connections) || (popVisible && popoverTab == .ports)
+        let wantPower = settings.showMenuBarPower
         let wantCPUHeat = anyVisible || settings.showMenuBarTemp || settings.effectiveShowMenuBarIcon(
-            hasTemperature: cpu.temperatureC != nil, hasBattery: battery.isPresent, hasFans: thermal.hasFans
+            hasTemperature: cpu.temperatureC != nil,
+            hasBattery: battery.isPresent,
+            hasFans: thermal.hasFans,
+            hasPower: thermal.effectiveSystemPowerWatts != nil
         )
         let wantFans = settings.showMenuBarFan
-        let wantTemp = wantCPUHeat || wantFans || forceAll || thermal.hasManualFanMode
+        let wantTemp = wantCPUHeat || wantFans || wantPower || forceAll || thermal.hasManualFanMode
         let wantNet = viewingPerfOrProcs || (mainVisible && nav == .settings) || settings.showMenuBarNetwork || forceAll
         let wantBattery = popVisible || (mainVisible && nav == .performance) || settings.showMenuBarBattery || forceAll
         let currentSelectedPid = processPage ? selectedPid : nil
@@ -448,7 +452,7 @@ final class SystemMonitor: ObservableObject {
             var sampledThermal: ThermalMetrics?
             if shouldScanTemp {
                 let full = anyVisible || shouldRecordHistory || forceAll || self.lastThermalSnap.hasManualFanMode
-                let scope: HardwareSensorsCollector.ThermalScope = full ? .full : .menuBar(cpu: wantCPUHeat, fans: wantFans)
+                let scope: HardwareSensorsCollector.ThermalScope = full ? .full : .menuBar(cpu: wantCPUHeat, fans: wantFans, power: wantPower)
                 let reading = self.sensorCollector.collectTemperatures(scope: scope)
                 sampledThermal = reading
                 if full {
@@ -456,6 +460,12 @@ final class SystemMonitor: ObservableObject {
                 } else {
                     if wantCPUHeat { self.lastThermalSnap.cpuTemperatureC = reading.cpuTemperatureC }
                     if wantFans { self.lastThermalSnap.fans = reading.fans }
+                    if wantPower {
+                        self.lastThermalSnap.systemPowerWatts = reading.systemPowerWatts
+                        self.lastThermalSnap.dcInPowerWatts = reading.dcInPowerWatts
+                        self.lastThermalSnap.dcInVoltageV = reading.dcInVoltageV
+                        self.lastThermalSnap.dcInCurrentA = reading.dcInCurrentA
+                    }
                 }
                 self.lastTempSampleTime = now
             }

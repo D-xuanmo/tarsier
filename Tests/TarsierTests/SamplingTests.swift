@@ -37,9 +37,15 @@ struct SamplingTests {
         #expect(cpuOnly.fans.isEmpty)
         #expect(cpuOnly.gpuTemperatureC == nil)
         #expect(cpuOnly.systemPowerWatts == nil)
+        #expect(cpuOnly.dcInPowerWatts == nil)
         let fansOnly = collector.collectTemperatures(scope: .menuBar(cpu: false, fans: true))
         #expect(fansOnly.cpuTemperatureC == nil)
         #expect(fansOnly.gpuTemperatureC == nil)
         #expect(fansOnly.systemPowerWatts == nil)
+        #expect(fansOnly.dcInPowerWatts == nil)
+        let powerOnly = collector.collectTemperatures(scope: .menuBar(cpu: false, fans: false, power: true))
+        #expect(powerOnly.cpuTemperatureC == nil)
+        #expect(powerOnly.fans.isEmpty)
+        #expect(powerOnly.gpuTemperatureC == nil)
     }
 }

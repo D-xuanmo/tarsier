@@ -593,6 +593,10 @@ struct ThermalMetrics: Sendable {
 
     var hasFans: Bool { !fans.isEmpty }
 
+    var effectiveSystemPowerWatts: Double? {
+        systemPowerWatts ?? dcInPowerWatts
+    }
+
     var hasManualFanMode: Bool {
         fans.contains(where: \.isManualMode)
     }
@@ -1009,6 +1013,14 @@ enum ByteFormat {
 }
 
 enum EnergyFormat {
+    static func wattsCompact(_ watts: Double) -> String {
+        let w = max(0, watts)
+        if w >= 99.95 {
+            return String(format: "%.0fW", w)
+        }
+        return String(format: "%.1fW", w)
+    }
+
     static func watts(_ watts: Double) -> String {
         let w = max(0, watts)
         if w >= 10.0 {

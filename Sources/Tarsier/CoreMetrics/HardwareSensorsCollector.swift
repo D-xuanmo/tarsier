@@ -149,10 +149,10 @@ final class HardwareSensorsCollector {
 
     enum ThermalScope: Equatable {
         case full
-        case menuBar(cpu: Bool, fans: Bool)
+        case menuBar(cpu: Bool, fans: Bool, power: Bool = false)
 
         var includesCPU: Bool {
-            if case let .menuBar(cpu, _) = self { return cpu }
+            if case let .menuBar(cpu, _, _) = self { return cpu }
             return true
         }
     }
@@ -563,9 +563,10 @@ final class HardwareSensorsCollector {
         var metrics = ThermalMetrics()
         metrics.hasSMCConnection = true
 
-        if case let .menuBar(cpu, fans) = scope {
+        if case let .menuBar(cpu, fans, power) = scope {
             if cpu { metrics.cpuTemperatureC = avgTemp(for: activeCPUKeys) }
             if fans { metrics.fans = collectFans() }
+            if power { collectPower(into: &metrics) }
             return metrics
         }
 
@@ -621,6 +622,12 @@ final class HardwareSensorsCollector {
         metrics.fans = collectFans()
 
         // 读取整机功耗与直流输入
+        collectPower(into: &metrics)
+
+        return metrics
+    }
+
+    private func collectPower(into metrics: inout ThermalMetrics) {
         if let key = activeSystemPowerKey {
             metrics.systemPowerWatts = readSMCNumeric(key, validRange: 0.0...500.0)
         }
@@ -635,8 +642,6 @@ final class HardwareSensorsCollector {
         } else if let v = metrics.dcInVoltageV, let a = metrics.dcInCurrentA {
             metrics.dcInPowerWatts = v * a
         }
-
-        return metrics
     }
 
     private func collectFans() -> [FanSensorMetrics] {

@@ -34,6 +34,7 @@ final class AppSettings: ObservableObject {
     @Published var showMenuBarMemory: Bool { didSet { defaults.set(showMenuBarMemory, forKey: "mb_mem") } }
     @Published var showMenuBarNetwork: Bool { didSet { defaults.set(showMenuBarNetwork, forKey: "mb_net") } }
     @Published var showMenuBarBattery: Bool { didSet { defaults.set(showMenuBarBattery, forKey: "mb_bat") } }
+    @Published var showMenuBarPower: Bool { didSet { defaults.set(showMenuBarPower, forKey: "mb_power") } }
     @Published var showMenuBarFan: Bool { didSet { defaults.set(showMenuBarFan, forKey: "mb_fan") } }
 
     @Published var appearanceMode: AppAppearanceMode {
@@ -81,6 +82,7 @@ final class AppSettings: ObservableObject {
         self.showMenuBarMemory = defaults.object(forKey: "mb_mem") as? Bool ?? true
         self.showMenuBarNetwork = defaults.object(forKey: "mb_net") as? Bool ?? true
         self.showMenuBarBattery = defaults.object(forKey: "mb_bat") as? Bool ?? false
+        self.showMenuBarPower = defaults.object(forKey: "mb_power") as? Bool ?? false
         self.showMenuBarFan = defaults.object(forKey: "mb_fan") as? Bool ?? true
         if let rawAppearance = defaults.string(forKey: "appearance_mode"),
            let mode = AppAppearanceMode(rawValue: rawAppearance) {
@@ -111,21 +113,22 @@ final class AppSettings: ObservableObject {
         }
     }
 
-    func hasVisibleMenuBarMetric(hasTemperature: Bool, hasBattery: Bool, hasFans: Bool = false) -> Bool {
+    func hasVisibleMenuBarMetric(hasTemperature: Bool, hasBattery: Bool, hasFans: Bool = false, hasPower: Bool = false) -> Bool {
         showMenuBarSparkline
             || showMenuBarCPU
             || (showMenuBarTemp && hasTemperature)
             || showMenuBarMemory
             || showMenuBarNetwork
             || (showMenuBarBattery && hasBattery)
+            || (showMenuBarPower && hasPower)
             || (showMenuBarFan && hasFans)
     }
 
-    func effectiveShowMenuBarIcon(hasTemperature: Bool, hasBattery: Bool, hasFans: Bool = false) -> Bool {
-        showMenuBarIcon || !hasVisibleMenuBarMetric(hasTemperature: hasTemperature, hasBattery: hasBattery, hasFans: hasFans)
+    func effectiveShowMenuBarIcon(hasTemperature: Bool, hasBattery: Bool, hasFans: Bool = false, hasPower: Bool = false) -> Bool {
+        showMenuBarIcon || !hasVisibleMenuBarMetric(hasTemperature: hasTemperature, hasBattery: hasBattery, hasFans: hasFans, hasPower: hasPower)
     }
 
-    func visibleMenuBarItemCount(hasTemperature: Bool, hasBattery: Bool, hasFans: Bool = false) -> Int {
+    func visibleMenuBarItemCount(hasTemperature: Bool, hasBattery: Bool, hasFans: Bool = false, hasPower: Bool = false) -> Int {
         var count = 0
         if showMenuBarIcon { count += 1 }
         if showMenuBarSparkline { count += 1 }
@@ -134,6 +137,7 @@ final class AppSettings: ObservableObject {
         if showMenuBarMemory { count += 1 }
         if showMenuBarNetwork { count += 1 }
         if showMenuBarBattery && hasBattery { count += 1 }
+        if showMenuBarPower && hasPower { count += 1 }
         if showMenuBarFan && hasFans { count += 1 }
         return count
     }

@@ -11,6 +11,7 @@ final class MenuBarController: NSObject {
     private var suggestionSubscription: AnyCancellable?
     private var lastSuggestionBlink = Date.distantPast
     private var lastAppliedLength: CGFloat = 0
+    private var lastLayoutSignature: MenuBarReadings.LayoutSignature?
 
     var onLeftClick: ((NSStatusBarButton?) -> Void)?
     var onOpenMainWindow: (() -> Void)?
@@ -68,10 +69,12 @@ final class MenuBarController: NSObject {
         content.readings = readings
         let hint = content.hasSuggestion ? L10n.t("，有能效建议", ", efficiency suggestion available") : ""
         statusItem.button?.setAccessibilityLabel(readings.accessibilityLabel + hint)
+        let layoutSignature = readings.layoutSignature
         let desired = ceil(max(28, content.contentWidth + 8))
-        // 避免每秒细微宽度跳动反复触发布局与 WindowServer 重排：
-        // 需要变宽时立即扩展，变窄超过 8pt 或显式刷新（如切换显示项）时才收缩
-        if force || lastAppliedLength == 0 || desired > lastAppliedLength || (lastAppliedLength - desired) >= 8 {
+        let layoutChanged = layoutSignature != lastLayoutSignature
+        // 各指标已按固定槽位渲染，仅在显示项/传感器结构变化或显式刷新时调整状态栏宽度，避免数值刷新导致状态栏重排
+        if force || lastAppliedLength == 0 || layoutChanged || desired > lastAppliedLength {
+            lastLayoutSignature = layoutSignature
             lastAppliedLength = desired
             statusItem.length = desired
         }
@@ -237,8 +240,100 @@ private final class MenuBarContentView: NSView {
     }
 }
 
+enum MenuBarMetricFormat {
+    static func cpu(_ usage: Double) -> String {
+        String(format: "%.0f%%", min(100, max(0, usage)))
+    }
+
+    static func memory(_ bytes: UInt64) -> String {
+        let gb = Double(bytes) / 1_073_741_824.0
+        if gb >= 99.95 {
+            return String(format: "%.0fG", gb)
+        }
+        if gb >= 1.0 {
+            return String(format: "%.1fG", gb)
+        }
+        let mb = Double(bytes) / 1_048_576.0
+        if mb >= 999.5 {
+            return "1.0G"
+        }
+        return String(format: "%.0fM", max(0, mb))
+    }
+
+    static func network(_ bytesPerSec: Double) -> String {
+        let bps = max(0, bytesPerSec)
+        if bps >= 1_073_741_824.0 {
+            let gb = bps / 1_073_741_824.0
+            return gb >= 99.95 ? String(format: "↓%.0fG", gb) : String(format: "↓%.1fG", gb)
+        }
+        if bps >= 1_048_576.0 {
+            let mb = bps / 1_048_576.0
+            if mb >= 999.5 {
+                return String(format: "↓%.1fG", bps / 1_073_741_824.0)
+            }
+            return mb >= 99.95 ? String(format: "↓%.0fM", mb) : String(format: "↓%.1fM", mb)
+        }
+        if bps >= 1024.0 {
+            let kb = bps / 1024.0
+            if kb >= 999.5 {
+                return "↓1.0M"
+            }
+            return String(format: "↓%.0fK", kb)
+        }
+        return "↓0K"
+    }
+
+    static func battery(_ percentage: Int) -> String {
+        "\(min(100, max(0, percentage)))%"
+    }
+
+    static func power(_ watts: Double) -> String {
+        EnergyFormat.wattsCompact(watts)
+    }
+}
+
+enum MenuBarMetricSlotTemplate {
+    static let cpu = "100%"
+    static let temperature = "100°C"
+    static let memory = "99.9G"
+    static let network = "↓99.9M"
+    static let battery = "100%"
+    static let power = "99.9W"
+    static let fanRPM = "9999"
+}
+
+struct MenuBarFixedWidthSlot<Content: View>: View {
+    let template: String
+    let font: Font
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        ZStack(alignment: .trailing) {
+            Text(verbatim: template)
+                .font(font)
+                .lineLimit(1)
+                .hidden()
+                .accessibilityHidden(true)
+            content()
+        }
+        .fixedSize()
+    }
+}
+
 /// 只比较菜单栏实际显示的内容，进程、端口和隐藏指标变化无需更新状态栏。
-private struct MenuBarReadings: Equatable {
+struct MenuBarReadings: Equatable {
+    struct LayoutSignature: Equatable {
+        let showIcon: Bool
+        let hasSparkline: Bool
+        let hasCPU: Bool
+        let hasTemperature: Bool
+        let hasMemory: Bool
+        let hasNetwork: Bool
+        let hasBattery: Bool
+        let hasPower: Bool
+        let fanSlotCount: Int
+    }
+
     var showIcon = false
     var sparkline: [Double]?
     var cpu: String?
@@ -246,40 +341,84 @@ private struct MenuBarReadings: Equatable {
     var memory: String?
     var network: String?
     var battery: String?
+    var power: String?
     var fans: [FanSensorMetrics] = []
 
     var hasMetrics: Bool {
-        sparkline != nil || cpu != nil || temperature != nil || memory != nil || network != nil || battery != nil || !fans.isEmpty
+        sparkline != nil || cpu != nil || temperature != nil || memory != nil || network != nil || battery != nil || power != nil || !fans.isEmpty
+    }
+
+    var layoutSignature: LayoutSignature {
+        LayoutSignature(
+            showIcon: showIcon,
+            hasSparkline: sparkline != nil,
+            hasCPU: cpu != nil,
+            hasTemperature: temperature != nil,
+            hasMemory: memory != nil,
+            hasNetwork: network != nil,
+            hasBattery: battery != nil,
+            hasPower: power != nil,
+            fanSlotCount: min(fans.count, 2)
+        )
     }
 
     @MainActor
     var accessibilityLabel: String {
-        let readings = ["Tarsier", cpu, temperature?.text, memory, network, battery].compactMap { $0 }
+        let readings = ["Tarsier", cpu, temperature?.text, memory, network, battery, power].compactMap { $0 }
         return (readings + fans.prefix(2).map { "\(Int($0.currentRPM.rounded())) RPM" }).joined(separator: ", ")
     }
 
     init() {}
 
+    init(
+        showIcon: Bool = false,
+        sparkline: [Double]? = nil,
+        cpu: String? = nil,
+        temperature: MenuBarTemperatureView? = nil,
+        memory: String? = nil,
+        network: String? = nil,
+        battery: String? = nil,
+        power: String? = nil,
+        fans: [FanSensorMetrics] = []
+    ) {
+        self.showIcon = showIcon
+        self.sparkline = sparkline
+        self.cpu = cpu
+        self.temperature = temperature
+        self.memory = memory
+        self.network = network
+        self.battery = battery
+        self.power = power
+        self.fans = fans
+    }
+
     @MainActor
     init(monitor: SystemMonitor, settings: AppSettings) {
+        let systemPower = monitor.thermal.effectiveSystemPowerWatts
         showIcon = settings.effectiveShowMenuBarIcon(
             hasTemperature: monitor.cpu.temperatureC != nil,
             hasBattery: monitor.battery.isPresent,
-            hasFans: monitor.thermal.hasFans
+            hasFans: monitor.thermal.hasFans,
+            hasPower: systemPower != nil
         )
         if settings.showMenuBarSparkline { sparkline = Array(monitor.cpuHistory.suffix(18)) }
-        if settings.showMenuBarCPU { cpu = String(format: "%.0f%%", monitor.cpu.totalUsage) }
+        if settings.showMenuBarCPU { cpu = MenuBarMetricFormat.cpu(monitor.cpu.totalUsage) }
         if settings.showMenuBarTemp, let temp = monitor.cpu.temperatureC {
             temperature = MenuBarTemperatureView(celsius: temp)
         }
-        if settings.showMenuBarMemory { memory = ByteFormat.memoryCompact(monitor.memory.usedBytes) }
-        if settings.showMenuBarNetwork { network = "↓\(ByteFormat.speedCompact(monitor.network.downBytesPerSec))" }
-        if settings.showMenuBarBattery && monitor.battery.isPresent { battery = "\(monitor.battery.percentage)%" }
+        if settings.showMenuBarMemory { memory = MenuBarMetricFormat.memory(monitor.memory.usedBytes) }
+        if settings.showMenuBarNetwork { network = MenuBarMetricFormat.network(monitor.network.downBytesPerSec) }
+        if settings.showMenuBarBattery && monitor.battery.isPresent {
+            battery = MenuBarMetricFormat.battery(monitor.battery.percentage)
+        }
+        if settings.showMenuBarPower, let watts = systemPower {
+            power = MenuBarMetricFormat.power(watts)
+        }
         if settings.showMenuBarFan { fans = monitor.thermal.fans }
     }
 }
 
-private struct MenuBarStatusLabelView: View {
+struct MenuBarStatusLabelView: View {
     let readings: MenuBarReadings
 
     var body: some View {
@@ -290,25 +429,57 @@ private struct MenuBarStatusLabelView: View {
             }
 
             if let cpu = readings.cpu {
-                Text(cpu)
-                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                let font = Font.system(size: 11, weight: .semibold).monospacedDigit()
+                MenuBarFixedWidthSlot(template: MenuBarMetricSlotTemplate.cpu, font: font) {
+                    Text(cpu)
+                        .font(font)
+                        .lineLimit(1)
+                }
             }
 
-            readings.temperature
+            if let temperature = readings.temperature {
+                MenuBarFixedWidthSlot(
+                    template: MenuBarMetricSlotTemplate.temperature,
+                    font: .system(size: 11, weight: .medium).monospacedDigit()
+                ) {
+                    temperature
+                }
+            }
 
             if let memory = readings.memory {
-                Text(memory)
-                    .font(.system(size: 11, weight: .medium).monospacedDigit())
+                let font = Font.system(size: 11, weight: .medium).monospacedDigit()
+                MenuBarFixedWidthSlot(template: MenuBarMetricSlotTemplate.memory, font: font) {
+                    Text(memory)
+                        .font(font)
+                        .lineLimit(1)
+                }
             }
 
             if let network = readings.network {
-                Text(network)
-                    .font(.system(size: 10, weight: .medium).monospacedDigit())
+                let font = Font.system(size: 10, weight: .medium).monospacedDigit()
+                MenuBarFixedWidthSlot(template: MenuBarMetricSlotTemplate.network, font: font) {
+                    Text(network)
+                        .font(font)
+                        .lineLimit(1)
+                }
             }
 
             if let battery = readings.battery {
-                Text(battery)
-                    .font(.system(size: 11, weight: .medium).monospacedDigit())
+                let font = Font.system(size: 11, weight: .medium).monospacedDigit()
+                MenuBarFixedWidthSlot(template: MenuBarMetricSlotTemplate.battery, font: font) {
+                    Text(battery)
+                        .font(font)
+                        .lineLimit(1)
+                }
+            }
+
+            if let power = readings.power {
+                let font = Font.system(size: 11, weight: .medium).monospacedDigit()
+                MenuBarFixedWidthSlot(template: MenuBarMetricSlotTemplate.power, font: font) {
+                    Text(power)
+                        .font(font)
+                        .lineLimit(1)
+                }
             }
 
             if !readings.fans.isEmpty {
@@ -371,6 +542,7 @@ struct MenuBarFanSpeedView: View {
             Image(systemName: anyRunning ? "fanblades.fill" : "fanblades")
                 .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(iconTint)
+                .frame(width: 11, alignment: .center)
 
             VStack(alignment: .trailing, spacing: -0.5) {
                 if fans.count >= 2 {
@@ -388,11 +560,14 @@ struct MenuBarFanSpeedView: View {
 
     private func fanLine(rpm: Double, isManual: Bool) -> some View {
         let rounded = Int(round(max(0, rpm)))
-        return Text(verbatim: String(rounded))
-            .font(.system(size: 8.5, weight: .semibold).monospacedDigit())
-            .foregroundStyle(.primary)
-            .underline(isManual, color: TarsierPalette.warning)
-            .lineLimit(1)
+        let font = Font.system(size: 8.5, weight: .semibold).monospacedDigit()
+        return MenuBarFixedWidthSlot(template: MenuBarMetricSlotTemplate.fanRPM, font: font) {
+            Text(verbatim: String(rounded))
+                .font(font)
+                .foregroundStyle(.primary)
+                .underline(isManual, color: TarsierPalette.warning)
+                .lineLimit(1)
+        }
     }
 }
 

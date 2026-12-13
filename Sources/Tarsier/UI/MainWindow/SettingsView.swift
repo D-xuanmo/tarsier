@@ -42,7 +42,7 @@ struct SettingsView: View {
                     // 实时菜单栏预览条（独立子视图订阅高频指标，避免整页设置表单每秒重绘）
                     SettingsMenuBarLivePreview(monitor: monitor, settings: settings)
 
-                    // 2x4 开关卡片网格
+                    // 2x5 开关卡片网格
                     LazyVGrid(
                         columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
                         spacing: 10
@@ -109,6 +109,13 @@ struct SettingsView: View {
                             isOn: guardedMenuBarBinding(\.showMenuBarBattery)
                         )
                         menuBarToggleTile(
+                            icon: "bolt.fill",
+                            accent: TarsierPalette.battery,
+                            title: L10n.t("整机功耗", "System Power"),
+                            subtitle: L10n.t("整机实时功耗 (W)", "Whole-machine live power (W)"),
+                            isOn: guardedMenuBarBinding(\.showMenuBarPower)
+                        )
+                        menuBarToggleTile(
                             icon: "fanblades",
                             accent: TarsierPalette.thermal,
                             title: L10n.t("风扇转速", "Fan Speed"),
@@ -131,6 +138,10 @@ struct SettingsView: View {
                     }
                     .onChangeCompat(of: settings.showMenuBarBattery) { enabled in
                         if enabled { monitor.sampleNow(forceAll: true) }
+                        monitor.onMenuBarLayoutChange?()
+                    }
+                    .onChangeCompat(of: settings.showMenuBarPower) { enabled in
+                        if enabled { monitor.refreshThermalNow() }
                         monitor.onMenuBarLayoutChange?()
                     }
                     .onChangeCompat(of: settings.showMenuBarFan) { enabled in
@@ -839,6 +850,7 @@ struct SettingsView: View {
                 if !newValue && settings[keyPath: keyPath] {
                     let hasTemp = monitor.cpu.temperatureC != nil
                     let hasBattery = monitor.battery.isPresent
+                    let hasPower = monitor.thermal.effectiveSystemPowerWatts != nil
                     let hasFans = monitor.thermal.hasFans
                     let icon = (keyPath == \.showMenuBarIcon) ? false : settings.showMenuBarIcon
                     let spark = (keyPath == \.showMenuBarSparkline) ? false : settings.showMenuBarSparkline
@@ -847,8 +859,9 @@ struct SettingsView: View {
                     let mem = (keyPath == \.showMenuBarMemory) ? false : settings.showMenuBarMemory
                     let net = (keyPath == \.showMenuBarNetwork) ? false : settings.showMenuBarNetwork
                     let bat = ((keyPath == \.showMenuBarBattery) ? false : settings.showMenuBarBattery) && hasBattery
+                    let power = ((keyPath == \.showMenuBarPower) ? false : settings.showMenuBarPower) && hasPower
                     let fan = ((keyPath == \.showMenuBarFan) ? false : settings.showMenuBarFan) && hasFans
-                    if !(icon || spark || cpu || temp || mem || net || bat || fan) {
+                    if !(icon || spark || cpu || temp || mem || net || bat || power || fan) {
                         monitor.showToast(L10n.t("菜单栏至少需保留一项可见内容", "Keep at least one visible item in the menu bar"))
                         return
                     }
@@ -974,7 +987,7 @@ private struct SettingsMenuBarLivePreview: View {
     @State private var previewPeekTask: Task<Void, Never>?
 
     private var shouldShowPreviewIcon: Bool {
-        settings.effectiveShowMenuBarIcon(hasTemperature: true, hasBattery: true, hasFans: true)
+        settings.effectiveShowMenuBarIcon(hasTemperature: true, hasBattery: true, hasFans: true, hasPower: true)
     }
 
     private var isAlertState: Bool {
@@ -1015,27 +1028,62 @@ private struct SettingsMenuBarLivePreview: View {
                     }
 
                     if settings.showMenuBarCPU {
-                        Text(String(format: "%.0f%%", monitor.cpu.totalUsage))
-                            .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                        MenuBarFixedWidthSlot(
+                            template: MenuBarMetricSlotTemplate.cpu,
+                            font: .system(size: 11.5, weight: .semibold).monospacedDigit()
+                        ) {
+                            Text(MenuBarMetricFormat.cpu(monitor.cpu.totalUsage))
+                                .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                        }
                     }
 
                     if settings.showMenuBarTemp {
-                        MenuBarTemperatureView(celsius: monitor.cpu.temperatureC ?? 46, fontSize: 11.5)
+                        MenuBarFixedWidthSlot(
+                            template: MenuBarMetricSlotTemplate.temperature,
+                            font: .system(size: 11.5, weight: .medium).monospacedDigit()
+                        ) {
+                            MenuBarTemperatureView(celsius: monitor.cpu.temperatureC ?? 46, fontSize: 11.5)
+                        }
                     }
 
                     if settings.showMenuBarMemory {
-                        Text(ByteFormat.memoryCompact(monitor.memory.usedBytes))
-                            .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                        MenuBarFixedWidthSlot(
+                            template: MenuBarMetricSlotTemplate.memory,
+                            font: .system(size: 11.5, weight: .medium).monospacedDigit()
+                        ) {
+                            Text(MenuBarMetricFormat.memory(monitor.memory.usedBytes))
+                                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                        }
                     }
 
                     if settings.showMenuBarNetwork {
-                        Text("↓\(ByteFormat.speedCompact(monitor.network.downBytesPerSec))")
-                            .font(.system(size: 11, weight: .medium).monospacedDigit())
+                        MenuBarFixedWidthSlot(
+                            template: MenuBarMetricSlotTemplate.network,
+                            font: .system(size: 11, weight: .medium).monospacedDigit()
+                        ) {
+                            Text(MenuBarMetricFormat.network(monitor.network.downBytesPerSec))
+                                .font(.system(size: 11, weight: .medium).monospacedDigit())
+                        }
                     }
 
                     if settings.showMenuBarBattery {
-                        Text("\(monitor.battery.isPresent ? monitor.battery.percentage : 100)%")
-                            .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                        MenuBarFixedWidthSlot(
+                            template: MenuBarMetricSlotTemplate.battery,
+                            font: .system(size: 11.5, weight: .medium).monospacedDigit()
+                        ) {
+                            Text(MenuBarMetricFormat.battery(monitor.battery.isPresent ? monitor.battery.percentage : 100))
+                                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                        }
+                    }
+
+                    if settings.showMenuBarPower {
+                        MenuBarFixedWidthSlot(
+                            template: MenuBarMetricSlotTemplate.power,
+                            font: .system(size: 11.5, weight: .medium).monospacedDigit()
+                        ) {
+                            Text(MenuBarMetricFormat.power(monitor.thermal.effectiveSystemPowerWatts ?? 12.4))
+                                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                        }
                     }
 
                     if settings.showMenuBarFan {
