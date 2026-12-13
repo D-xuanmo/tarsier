@@ -136,8 +136,8 @@
 
 ### 2. Process Management & Scheduling
 - **Three View Modes**: Switch effortlessly between **Apps** (grouped by `.app`), **Tree**, and **List** views. Sort by Name, PID, CPU, Memory, Disk Read/Write, Threads, or Handles, and filter by **Apple / Rosetta** architecture or high-load processes.
-- **Process Inspector**: Inspect executable paths, launch command lines, associated TCP/UDP ports, architecture, and scheduling attributes (`Nice`, `E-Core`).
-- **Quick Actions**: Reveal in Finder, copy path, toggle **Efficiency Mode (E-Core)**, gracefully quit, force quit, or terminate an entire process tree.
+- **Process Inspector**: Inspect executable paths, launch command lines, associated TCP/UDP ports, architecture, and scheduling attributes (`Nice`, Efficiency Mode).
+- **Quick Actions**: Reveal in Finder, copy path, toggle **Efficiency Mode**, gracefully quit, force quit, or terminate an entire process tree.
 
 ### 3. Seven Hardware Performance Monitors
 Use the selector at the top of Performance to view the last **2, 5, 10 or 30 minutes, or 1, 6 or 24 hours**. All charts share the selection, which defaults to 5 minutes and is remembered across launches. Ranges up to 10 minutes show live readings from the current session. Longer ranges and earlier sessions use [local snapshots](#5-local-history-analysis). Hover for sample times and values. Gaps indicate missing readings.
@@ -154,7 +154,9 @@ Use the selector at the top of Performance to view the last **2, 5, 10 or 30 min
 - **Ports & Connections**: Browse TCP listeners, bound UDP ports and active connections. Search by local or remote address, PID or process name, or enter `:3000` for an exact port match. Refresh rescans running processes. When process access is limited, Tarsier adds read-only entries from macOS `nettop`. For verified entries, **Release** asks the owning process to quit.
 - **File Locks**: Drag and drop any file, folder, or un-ejectable external drive into the window (or menu bar popover) to locate locking processes and release them individually or all at once.
 - **Startup Items & Services**: Scan user `LaunchAgents`, system `LaunchAgents`, and `LaunchDaemons`, inspect live running status and triggers, preview `.plist` files (automatically converting binary plists to readable XML), and start/stop user agents directly.
-- **Automation Rules**: Define rules by process name or path keyword to automatically apply **Efficiency Mode (E-Core)** or adjust priority (`Nice +15` / `Nice -5`) when matching processes launch, complete with hit counters and last-triggered timestamps.
+- **Efficiency suggestions** appear in the menu bar and popover by default on Macs with both performance and efficiency cores. A process owned by the current user must spend at least 60 seconds in the background, average at least 80% of one CPU core for 30 seconds, spend half or more of its CPU time on performance cores, and still be using them. Suggestions require battery power, at least 60% system CPU usage, or thermal pressure. Foreground apps, apps with power assertions and their subprocesses are excluded.
+- Use Automation to turn off suggestions, unmute apps or opt in to silent system notifications. Tarsier combines suggestions into at most one notification every 30 minutes across all apps, skips notifications while the popover is open and withdraws stale suggestions. Choosing Enable Efficiency Mode applies background scheduling to the selected process only. Tarsier restores that change when the app returns to the foreground, the load and power conditions clear for 60 seconds, suggestions are disabled, the Mac sleeps or Tarsier quits normally. The system decides which cores to use.
+- **Automation Rules**: Define rules by process name or path keyword to automatically apply **Efficiency Mode** or adjust priority (`Nice +15` / `Nice -5`) when matching processes launch, complete with hit counters and last-triggered timestamps.
 
 ### 5. Local History Analysis
 
@@ -241,7 +243,7 @@ Tarsier talks directly to macOS system frameworks without external packages or p
 
 - **UI Layer**: `SwiftUI` + `AppKit` (`NSStatusItem`, `NSPopover`, `NSVisualEffectView`)
 - **CPU / Memory**: `Darwin` / `Mach` / `sysctl`
-- **Processes / Ports / File Locks**: `libproc` (`proc_pidinfo`, `proc_pidfdinfo`), `setpriority`, and `taskpolicy`
+- **Processes / Ports / File Locks**: `libproc` (`proc_pidinfo`, `proc_pidfdinfo`) and `setpriority`
 - **Thermals / GPU / Battery / Disk**: `IOKit` (AppleSMC primary + IOHID sensor fallback, IOAccelerator, IOPowerSources, NVMe SMART)
 - **Network Interfaces**: BSD `getifaddrs`
 - **History & System Integration**: Built-in `SQLite3` (WAL mode), `ServiceManagement` (`SMAppService`), and `launchctl`

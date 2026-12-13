@@ -8,6 +8,8 @@ final class MenuBarController: NSObject {
     private let content = MenuBarContentView()
     private let eyeAnimator = TarsierEyeAnimator(isInteractivePreview: false)
     private var eyeSubscription: AnyCancellable?
+    private var suggestionSubscription: AnyCancellable?
+    private var lastSuggestionBlink = Date.distantPast
     private var lastAppliedLength: CGFloat = 0
 
     var onLeftClick: ((NSStatusBarButton?) -> Void)?
@@ -36,7 +38,19 @@ final class MenuBarController: NSObject {
                 content?.pose = pose
             }
         }
-        updateSize(force: true)
+        suggestionSubscription = SystemMonitor.shared.advisor.$suggestions
+            .map { !$0.isEmpty }
+            .removeDuplicates()
+            .sink { [weak self] visible in
+                guard let self else { return }
+                self.content.hasSuggestion = visible
+                self.content.needsDisplay = true
+                self.updateSize(force: true)
+                if visible && Date().timeIntervalSince(self.lastSuggestionBlink) >= 1800 {
+                    self.eyeAnimator.triggerBlink(double: true)
+                    self.lastSuggestionBlink = Date()
+                }
+            }
     }
 
     func setPopoverOpen(_ open: Bool) {
@@ -52,7 +66,8 @@ final class MenuBarController: NSObject {
 
         guard force || readings != content.readings else { return }
         content.readings = readings
-        statusItem.button?.setAccessibilityLabel(readings.accessibilityLabel)
+        let hint = content.hasSuggestion ? L10n.t("，有能效建议", ", efficiency suggestion available") : ""
+        statusItem.button?.setAccessibilityLabel(readings.accessibilityLabel + hint)
         let desired = ceil(max(28, content.contentWidth + 8))
         // 避免每秒细微宽度跳动反复触发布局与 WindowServer 重排：
         // 需要变宽时立即扩展，变窄超过 8pt 或显式刷新（如切换显示项）时才收缩
@@ -124,6 +139,7 @@ private final class MenuBarContentView: NSView {
             if readings.showIcon { needsDisplay = true }
         }
     }
+    var hasSuggestion = false
     private var labels: [ColorScheme: NSImage] = [:]
     private var eyes: [ColorScheme: NSImage] = [:]
     private let eyeWidth: CGFloat = 20
@@ -168,6 +184,11 @@ private final class MenuBarContentView: NSView {
             x += eyeWidth + 6
         }
         if let label = label(for: scheme) { drawImage(label) }
+        if hasSuggestion {
+            let dot = NSRect(x: readings.showIcon ? eyeWidth + 1 : 0, y: 2, width: 5, height: 5)
+            NSColor.systemGreen.setFill()
+            NSBezierPath(ovalIn: dot).fill()
+        }
     }
 
     override func viewDidChangeEffectiveAppearance() {

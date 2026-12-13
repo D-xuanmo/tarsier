@@ -31,11 +31,6 @@ final class ProcessCollector {
         }
     }
 
-    private struct PriorityCacheEntry {
-        let isEfficiency: Bool
-        let timestamp: TimeInterval
-    }
-
     private struct RunningAppInfo {
         let architecture: ProcessArchitecture
         let bundlePath: String?
@@ -53,9 +48,7 @@ final class ProcessCollector {
 
     private var prevSamples: [Int32: PrevSample] = [:]
     private var metaCache: [Int32: StaticMeta] = [:]
-    private var priorityCache: [Int32: PriorityCacheEntry] = [:]
     private var uidNameCache: [UInt32: String] = [:]
-    private let currentUID: UInt32 = getuid()
     private let timebaseNumer: UInt64
     private let timebaseDenom: UInt64
 
@@ -64,10 +57,6 @@ final class ProcessCollector {
         mach_timebase_info(&info)
         self.timebaseNumer = UInt64(info.numer)
         self.timebaseDenom = max(1, UInt64(info.denom))
-    }
-
-    func invalidatePriorityCache(for pid: Int32) {
-        priorityCache.removeValue(forKey: pid)
     }
 
     func collectProcesses(includeInspectorDetails: Bool = true) -> [ProcessItem] {
@@ -90,8 +79,6 @@ final class ProcessCollector {
         nextSamples.reserveCapacity(procCount)
         var nextMetaCache: [Int32: StaticMeta] = [:]
         nextMetaCache.reserveCapacity(procCount)
-        var nextPriorityCache: [Int32: PriorityCacheEntry] = [:]
-        nextPriorityCache.reserveCapacity(procCount)
         var results: [ProcessItem] = []
         results.reserveCapacity(procCount)
 
@@ -307,23 +294,12 @@ final class ProcessCollector {
             }
 
             let nice = hasTaskAll ? taskAll.pbsd.pbi_nice : kpNice
-            let isEfficiency: Bool
-            if nice >= 10 {
-                isEfficiency = true
-            } else if includeInspectorDetails && uid == currentUID {
-                // 对当前用户进程缓存 5 秒能效模式检测，避免每轮几百次 getpriority 系统调用
-                if cached != nil, let cachedPrio = priorityCache[pid], (now - cachedPrio.timestamp) < 5.0 {
-                    isEfficiency = cachedPrio.isEfficiency
-                    nextPriorityCache[pid] = cachedPrio
-                } else {
-                    let bgPrio = getpriority(PRIO_DARWIN_PROCESS, id_t(pid))
-                    let eff = (bgPrio == PRIO_DARWIN_BG)
-                    isEfficiency = eff
-                    nextPriorityCache[pid] = PriorityCacheEntry(isEfficiency: eff, timestamp: now)
-                }
-            } else {
-                isEfficiency = false
-            }
+            // 只标记外部施加的后台策略。Nice 和进程自己的后台策略均独立。
+            let isEfficiency = hasTaskAll && taskAll.pbsd.pbi_flags & UInt32(PROC_FLAG_EXT_DARWINBG) != 0
+            let times = rusageRet == 0 ? ProcessCPUTimes(
+                total: Double(cpuTimeNs) / 1e9,
+                performance: Double((rusage.ri_user_ptime + rusage.ri_system_ptime) * timebaseNumer / timebaseDenom) / 1e9
+            ) : nil
 
             // 直接复用 taskAll.pbsd.pbi_nfiles（准确且零额外锁表开销）
             let handleCount: Int32 = hasTaskAll ? Int32(max(0, taskAll.pbsd.pbi_nfiles)) : 0
@@ -346,6 +322,7 @@ final class ProcessCollector {
                 diskWriteBytesPerSec: diskWriteRate,
                 architecture: meta.architecture,
                 isEfficiencyMode: isEfficiency,
+                cpuTimes: times,
                 niceValue: nice,
                 threadCount: threadCount,
                 handleCount: handleCount,
@@ -362,7 +339,6 @@ final class ProcessCollector {
 
         prevSamples = nextSamples
         metaCache = nextMetaCache
-        priorityCache = nextPriorityCache
         return results
     }
 
@@ -399,17 +375,20 @@ final class ProcessCollector {
         return killed
     }
 
-    static func setEfficiencyMode(pid: Int32, enabled: Bool) -> Bool {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/sbin/taskpolicy")
-        proc.arguments = enabled ? ["-b", "-p", "\(pid)"] : ["-B", "-p", "\(pid)"]
-        do {
-            try proc.run()
-            proc.waitUntilExit()
-            return proc.terminationStatus == 0
-        } catch {
-            return false
-        }
+    static func backgroundFlags(for item: ProcessItem) -> UInt32? {
+        guard item.pid > 1, item.uid == getuid() else { return nil }
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(item.pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
+              info.pbi_uid == item.uid,
+              (info.pbi_start_tvsec << 20) ^ info.pbi_start_tvusec == item.startTimeKey else { return nil }
+        return info.pbi_flags & UInt32(PROC_FLAG_DARWINBG | PROC_FLAG_EXT_DARWINBG)
+    }
+
+    static func setEfficiencyMode(for item: ProcessItem, enabled: Bool) -> Bool {
+        guard let flags = backgroundFlags(for: item) else { return false }
+        if (flags & UInt32(PROC_FLAG_EXT_DARWINBG) != 0) == enabled { return true }
+        return setpriority(PRIO_DARWIN_PROCESS, id_t(item.pid), enabled ? PRIO_DARWIN_BG : 0) == 0
     }
 
     static func setNiceValue(pid: Int32, nice: Int32) -> Bool {

@@ -38,7 +38,15 @@ final class TarsierAppDelegate: NSObject, NSApplicationDelegate {
             menuBar?.updateSize(force: true)
         }
 
-        SystemMonitor.shared.start()
+        let monitor = SystemMonitor.shared
+        monitor.advisor.showPopover = { [weak self] in
+            guard let self, !self.floatingPanel.isVisible else { return }
+            self.floatingPanel.show(relativeTo: self.menuBarController?.anchorButton)
+        }
+        monitor.advisor.feedback = { [weak monitor] message in monitor?.showToast(message) }
+        monitor.advisor.refresh = { [weak monitor] in monitor?.sampleNow(forceAll: true) }
+        monitor.advisor.start()
+        monitor.start()
 
         // 首次启动时自动展开一次菜单栏浮窗，方便用户立即看到效果
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
@@ -94,6 +102,7 @@ final class TarsierAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        SystemMonitor.shared.advisor.stop()
         SystemMonitor.shared.stop()
     }
 }

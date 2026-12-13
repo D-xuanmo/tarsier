@@ -732,7 +732,7 @@ struct ProcessesView: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                 if proc.isEfficiencyMode {
-                    Text("E-Core")
+                    Text(L10n.t("能效", "Efficiency"))
                         .font(.system(size: 9, weight: .semibold))
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
@@ -849,8 +849,8 @@ struct ProcessesView: View {
                         }
                         inspectorActionButton(
                             title: proc.isEfficiencyMode
-                                ? L10n.t("恢复默认核", "Default Cores")
-                                : L10n.t("后台能效核", "E-Core Mode"),
+                                ? L10n.t("恢复默认调度", "Restore Scheduling")
+                                : L10n.t("后台能效模式", "Efficiency Mode"),
                             icon: "leaf",
                             destructive: false
                         ) {
@@ -888,7 +888,7 @@ struct ProcessesView: View {
                         inspectorChip(L10n.t("架构 \(proc.architecture.localizedTitle)", "Arch \(proc.architecture.localizedTitle)"), accent: proc.architecture == .rosetta ? TarsierPalette.warning : .secondary)
                         inspectorChip("Nice \(proc.niceValue)", accent: .secondary)
                         if proc.isEfficiencyMode {
-                            inspectorChip("E-Core", accent: TarsierPalette.battery)
+                            inspectorChip(L10n.t("后台能效", "Efficiency"), accent: TarsierPalette.battery)
                         }
                     }
 

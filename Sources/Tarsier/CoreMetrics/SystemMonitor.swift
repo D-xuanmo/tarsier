@@ -235,6 +235,7 @@ final class SystemMonitor: ObservableObject {
     private let portLockScanner = PortAndFileLockScanner()
     private let startupManager = StartupManager()
     let historyStore: HistoryStore
+    let advisor = EfficiencyAdvisor()
 
     // Cached snapshots & timestamps (accessed exclusively on workerQueue)
     nonisolated(unsafe) private var lastThermalSnap = ThermalMetrics()
@@ -545,14 +546,13 @@ final class SystemMonitor: ObservableObject {
                                 let ok: Bool
                                 switch rule.action {
                                 case .efficiencyMode:
-                                    ok = ProcessCollector.setEfficiencyMode(pid: p.pid, enabled: true)
+                                    ok = ProcessCollector.setEfficiencyMode(for: p, enabled: true)
                                 case .lowPriority:
                                     ok = ProcessCollector.setNiceValue(pid: p.pid, nice: 15)
                                 case .highPriority:
                                     ok = ProcessCollector.setNiceValue(pid: p.pid, nice: -5)
                                 }
                                 if ok {
-                                    self.processCollector.invalidatePriorityCache(for: p.pid)
                                     self.appliedRuleKeys.insert(key)
                                     triggeredRuleIDs.append(rule.id)
                                 }
@@ -622,6 +622,10 @@ final class SystemMonitor: ObservableObject {
                         totalCumulativeWh: energySnap.totalCumulativeWh,
                         sinceDate: energySnap.sinceDate
                     )
+                }
+                if let procList {
+                    self.advisor.update(processes: procList, cpu: cpuSnap, battery: self.battery, thermal: thermalSnap,
+                                        sampledAt: now, popoverOpen: self.isPopoverVisible)
                 }
                 if let procList, let groups {
                     self.processes = procList
@@ -795,15 +799,12 @@ final class SystemMonitor: ObservableObject {
 
     func toggleEfficiencyMode(for item: ProcessItem) {
         let target = !item.isEfficiencyMode
-        let pid = item.pid
-        let ok = ProcessCollector.setEfficiencyMode(pid: pid, enabled: target)
+        let ok = ProcessCollector.setEfficiencyMode(for: item, enabled: target)
         if ok {
             showToast(target
                 ? L10n.t("\(item.name) 已开启后台能效模式", "Enabled Efficiency Mode for \(item.name)")
                 : L10n.t("\(item.name) 已关闭后台能效模式", "Disabled Efficiency Mode for \(item.name)"))
-            workerQueue.async { [weak self] in
-                self?.processCollector.invalidatePriorityCache(for: pid)
-            }
+            advisor.manualChange(item)
             sampleNow(forceAll: true)
         } else {
             showToast(L10n.t(

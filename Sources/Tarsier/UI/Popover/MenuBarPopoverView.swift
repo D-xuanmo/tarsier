@@ -34,6 +34,7 @@ enum PopoverProcSort: String, CaseIterable {
 struct MenuBarPopoverView: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var monitor: SystemMonitor
+    @ObservedObject var advisor: EfficiencyAdvisor
     @ObservedObject var navigation: SystemMonitor.NavigationState
     @ObservedObject var connectionsState: SystemMonitor.ConnectionsState
     @ObservedObject var fileLocksState: SystemMonitor.FileLocksState
@@ -51,6 +52,7 @@ struct MenuBarPopoverView: View {
         onOpenMainWindow: @escaping (MainNavTab, PerformanceSubTab?) -> Void
     ) {
         self.monitor = monitor
+        self.advisor = monitor.advisor
         self.navigation = monitor.navigation
         self.connectionsState = monitor.connectionsState
         self.fileLocksState = monitor.fileLocksState
@@ -600,6 +602,9 @@ struct MenuBarPopoverView: View {
                 LazyVStack(spacing: 4) {
                     switch selectedTab {
                     case .procs:
+                        if searchText.isEmpty {
+                            EfficiencyCards(items: advisor.suggestions, accept: advisor.accept, ignore: advisor.ignore)
+                        }
                         popoverProcessList
                     case .ports:
                         popoverPortsList
@@ -1046,5 +1051,51 @@ struct MenuBarPopoverView: View {
             }
         }
         return true
+    }
+}
+
+struct EfficiencyCards: View {
+    let items: [EfficiencySuggestion]
+    let accept: (EfficiencySuggestion) -> Void
+    let ignore: (String, Bool) -> Void
+
+    var body: some View {
+        if !items.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                Label(L10n.t("能效建议", "Efficiency Suggestions"), systemImage: "leaf.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(TarsierPalette.success)
+                ForEach(items) { item in
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.name)
+                                .font(.system(size: 12, weight: .medium))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .help("\(item.name) · PID \(item.process.pid)")
+                            Text(item.detail)
+                                .font(.system(size: 10).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 0)
+                        Menu {
+                            Button(L10n.t("忽略本次", "Ignore Once")) { ignore(item.key, false) }
+                            Button(L10n.t("不再提醒此应用", "Mute This App")) { ignore(item.key, true) }
+                        } label: {
+                            Image(systemName: "ellipsis.circle")
+                        }
+                        .menuStyle(.borderlessButton)
+                        .menuIndicator(.hidden)
+                        .fixedSize()
+                        .accessibilityLabel(L10n.t("提醒选项", "Suggestion Options"))
+                        Button(L10n.t("开启能效模式", "Enable Efficiency Mode")) { accept(item) }
+                            .controlSize(.small)
+                            .fixedSize()
+                    }
+                }
+            }
+            .padding(10)
+            .background(TarsierPalette.success.opacity(0.09), in: RoundedRectangle(cornerRadius: 9))
+        }
     }
 }

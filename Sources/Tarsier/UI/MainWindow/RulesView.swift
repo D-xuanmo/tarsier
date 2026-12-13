@@ -14,6 +14,8 @@ struct RulesView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
+                EfficiencyPreferences(advisor: monitor.advisor)
+
                 VStack(alignment: .leading, spacing: 12) {
                     HStack(spacing: 10) {
                         ZStack {
@@ -27,7 +29,7 @@ struct RulesView: View {
                         VStack(alignment: .leading, spacing: 1.5) {
                             Text(L10n.t("新增进程自动化规则", "New Process Automation Rule"))
                                 .font(.system(size: 14, weight: .semibold))
-                            Text(L10n.t("当匹配的进程启动时，自动将其限制在能效核运行或调整优先级", "Automatically move matching processes to Efficiency cores or adjust priority on launch"))
+                            Text(L10n.t("匹配的进程启动时，自动开启后台能效模式或调整优先级", "Apply Efficiency Mode or change priority when a matching process launches"))
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
                         }
@@ -188,5 +190,58 @@ struct RulesView: View {
         case .lowPriority: return TarsierPalette.disk
         case .highPriority: return TarsierPalette.cpu
         }
+    }
+}
+
+struct EfficiencyPreferences: View {
+    @ObservedObject var advisor: EfficiencyAdvisor
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label(L10n.t("能效建议", "Efficiency Suggestions"), systemImage: "leaf.fill")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(TarsierPalette.success)
+                Spacer()
+                Toggle(L10n.t("能效建议", "Efficiency Suggestions"), isOn: $advisor.enabled)
+                    .labelsHidden()
+            }
+            if advisor.enabled {
+                Text(L10n.t("后台进程持续占用性能核时，在菜单栏和浮窗中提示。", "Show a menu bar indicator and suggestions in the popover for sustained background P-core use."))
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                Divider()
+                HStack {
+                    Text(L10n.t("系统通知", "System Notifications"))
+                    Text(L10n.t("静音 · 每 30 分钟最多一条", "Silent · At most once every 30 minutes"))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Toggle(L10n.t("系统通知", "System Notifications"),
+                           isOn: Binding(get: { advisor.banners }, set: advisor.setBanners))
+                        .labelsHidden()
+                        .disabled(advisor.requesting)
+                }
+            }
+            if let message = advisor.message {
+                Text(message).font(.caption).foregroundStyle(TarsierPalette.warning)
+            }
+            if !advisor.muted.isEmpty {
+                DisclosureGroup(L10n.t("不再提醒 (\(advisor.muted.count))", "Muted (\(advisor.muted.count))")) {
+                    ForEach(advisor.muted.sorted(), id: \.self) { key in
+                        HStack {
+                            Text(URL(fileURLWithPath: key).lastPathComponent).lineLimit(1).help(key)
+                            Spacer()
+                            Button(L10n.t("恢复提醒", "Unmute")) { advisor.unmute(key) }
+                        }
+                    }
+                }
+            }
+        }
+        .font(.system(size: 12))
+        .toggleStyle(.switch)
+        .controlSize(.small)
+        .padding(16)
+        .tarsierGlassCard(cornerRadius: 12)
     }
 }

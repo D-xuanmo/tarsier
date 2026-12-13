@@ -645,6 +645,7 @@ struct ProcessItem: Identifiable, Sendable {
     var diskWriteBytesPerSec: Double
     var architecture: ProcessArchitecture
     var isEfficiencyMode: Bool
+    var cpuTimes: ProcessCPUTimes? = nil
     var niceValue: Int32
     var threadCount: Int32
     var handleCount: Int32
