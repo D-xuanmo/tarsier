@@ -49,14 +49,14 @@ final class ProcessCollector {
     private var prevSamples: [Int32: PrevSample] = [:]
     private var metaCache: [Int32: StaticMeta] = [:]
     private var uidNameCache: [UInt32: String] = [:]
-    private let timebaseNumer: UInt64
-    private let timebaseDenom: UInt64
-
-    init() {
+    private static let timebase: mach_timebase_info_data_t = {
         var info = mach_timebase_info_data_t()
         mach_timebase_info(&info)
-        self.timebaseNumer = UInt64(info.numer)
-        self.timebaseDenom = max(1, UInt64(info.denom))
+        return info
+    }()
+
+    static func nanoseconds(_ ticks: UInt64) -> UInt64 {
+        ticks * UInt64(timebase.numer) / max(1, UInt64(timebase.denom))
     }
 
     func collectProcesses(includeInspectorDetails: Bool = true) -> [ProcessItem] {
@@ -123,11 +123,7 @@ final class ProcessCollector {
             let isRosettaFlag = (kp.kp_proc.p_flag & 0x00020000) != 0
 
             var rusage = rusage_info_v6()
-            let rusageRet = withUnsafeMutablePointer(to: &rusage) { ptr -> Int32 in
-                ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { raw in
-                    proc_pid_rusage(pid, RUSAGE_INFO_V6, raw)
-                }
-            }
+            let rusageRet = Self.readUsage(pid: pid, into: &rusage)
 
             let cached = metaCache[pid].flatMap { $0.matches(kp) ? $0 : nil }
             // 历史和耗电统计只用 rusage。新进程、物理内存缺失或权限受限时仍取 task 信息。
@@ -231,7 +227,7 @@ final class ProcessCollector {
                 diskRead = rusage.ri_diskio_bytesread
                 diskWrite = rusage.ri_diskio_byteswritten
                 let rawMach = rusage.ri_user_time + rusage.ri_system_time
-                cpuTimeNs = (rawMach * timebaseNumer) / timebaseDenom
+                cpuTimeNs = Self.nanoseconds(rawMach)
                 totalEnergyNj = rusage.ri_energy_nj &+ rusage.ri_billed_energy
                 pCoreEnergyNj = rusage.ri_penergy_nj
                 interruptWakeups = rusage.ri_interrupt_wkups
@@ -240,7 +236,7 @@ final class ProcessCollector {
                 diskRead = 0
                 diskWrite = 0
                 let rawMach = taskAll.ptinfo.pti_total_user + taskAll.ptinfo.pti_total_system
-                cpuTimeNs = (rawMach * timebaseNumer) / timebaseDenom
+                cpuTimeNs = Self.nanoseconds(rawMach)
                 totalEnergyNj = 0
                 pCoreEnergyNj = 0
                 interruptWakeups = 0
@@ -298,7 +294,7 @@ final class ProcessCollector {
             let isEfficiency = hasTaskAll && taskAll.pbsd.pbi_flags & UInt32(PROC_FLAG_EXT_DARWINBG) != 0
             let times = rusageRet == 0 ? ProcessCPUTimes(
                 total: Double(cpuTimeNs) / 1e9,
-                performance: Double((rusage.ri_user_ptime + rusage.ri_system_ptime) * timebaseNumer / timebaseDenom) / 1e9
+                performance: Double(Self.nanoseconds(rusage.ri_user_ptime + rusage.ri_system_ptime)) / 1e9
             ) : nil
 
             // 直接复用 taskAll.pbsd.pbi_nfiles（准确且零额外锁表开销）
@@ -375,13 +371,26 @@ final class ProcessCollector {
         return killed
     }
 
-    static func backgroundFlags(for item: ProcessItem) -> UInt32? {
-        guard item.pid > 1, item.uid == getuid() else { return nil }
+    static func readUsage(pid: Int32, into usage: inout rusage_info_v6) -> Int32 {
+        withUnsafeMutablePointer(to: &usage) { ptr in
+            ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
+                proc_pid_rusage(pid, RUSAGE_INFO_V6, $0)
+            }
+        }
+    }
+
+    static func verifiedInfo(for item: ProcessItem) -> proc_bsdinfo? {
         var info = proc_bsdinfo()
         let size = Int32(MemoryLayout<proc_bsdinfo>.size)
-        guard proc_pidinfo(item.pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
+        guard item.pid > 0, item.startTimeKey != 0,
+              proc_pidinfo(item.pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
               info.pbi_uid == item.uid,
               (info.pbi_start_tvsec << 20) ^ info.pbi_start_tvusec == item.startTimeKey else { return nil }
+        return info
+    }
+
+    static func backgroundFlags(for item: ProcessItem) -> UInt32? {
+        guard item.pid > 1, item.uid == getuid(), let info = verifiedInfo(for: item) else { return nil }
         return info.pbi_flags & UInt32(PROC_FLAG_DARWINBG | PROC_FLAG_EXT_DARWINBG)
     }
 

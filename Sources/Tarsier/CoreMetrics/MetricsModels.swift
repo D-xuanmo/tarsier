@@ -626,8 +626,14 @@ enum ProcessArchitecture: String, Sendable, CaseIterable {
 }
 
 struct ProcessItem: Identifiable, Sendable {
+    static func isHighCPU(_ cpu: Double) -> Bool { cpu >= 80 }
+
+    static func isHighMemory(_ memory: UInt64, totalMemory: UInt64) -> Bool {
+        totalMemory > 0 && Double(memory) / Double(totalMemory) >= 0.20
+    }
+
     static func isHighLoad(cpu: Double, memory: UInt64, totalMemory: UInt64) -> Bool {
-        cpu >= 80 || (totalMemory > 0 && Double(memory) / Double(totalMemory) >= 0.20)
+        isHighCPU(cpu) || isHighMemory(memory, totalMemory: totalMemory)
     }
 
     var id: Int32 { pid }

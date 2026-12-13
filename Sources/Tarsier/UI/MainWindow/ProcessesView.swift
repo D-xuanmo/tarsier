@@ -64,6 +64,7 @@ struct ProcessesView: View {
     @State private var searchText: String = ""
     @State private var expandedGroups: Set<String> = []
     @State private var cachedCommandLine: String = ""
+    @State private var diagnosisTarget: ProcessItem?
     @State private var hoveredMetricTab: PerformanceSubTab? = nil
     @State private var hoveredSortCol: ProcessSortColumn? = nil
     @State private var hoveredRowPid: Int32? = nil
@@ -117,6 +118,9 @@ struct ProcessesView: View {
         .onAppear {
             updateCommandLine(for: monitor.selectedPid)
             monitor.refreshSelectedProcessConnections()
+        }
+        .sheet(item: $diagnosisTarget) { target in
+            ProcessDiagnosisSheet(target: target, monitor: monitor)
         }
     }
 
@@ -835,6 +839,12 @@ struct ProcessesView: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
+
+                    inspectorActionButton(title: L10n.t("深度诊断", "Deep Diagnosis"), icon: "waveform.path.ecg", destructive: false) {
+                        diagnosisTarget = proc
+                    }
+                    .help(L10n.t("在本机采样 5 秒，分析此进程及同一应用的资源占用",
+                                 "Sample this process and compare app resource use locally for 5 seconds"))
 
                     // 精致操作块（按安全 -> 温和控制 -> 危险终止分层，红色操作置底）
                     LazyVGrid(columns: [GridItem(.flexible(), spacing: 7), GridItem(.flexible(), spacing: 7)], spacing: 7) {

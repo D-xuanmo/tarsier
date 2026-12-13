@@ -133,11 +133,8 @@ final class PortAndFileLockScanner {
         var locks: [FileLockItem] = []
         var diagnostics = FileLockScanDiagnostics(totalProcesses: processes.count)
 
-        let vnodeInfoSize = Int32(MemoryLayout<vnode_fdinfowithpath>.stride)
-        let minVnodeInfoSize = Int32(MemoryLayout<vnode_fdinfowithpath>.size)
         let cwdInfoSize = Int32(MemoryLayout<proc_vnodepathinfo>.stride)
         let minCwdInfoSize = Int32(MemoryLayout<proc_vnodepathinfo>.size)
-        let fdInfoStride = MemoryLayout<proc_fdinfo>.stride
 
         for p in processes {
             let pid = p.pid
@@ -163,78 +160,26 @@ final class PortAndFileLockScanner {
             }
 
             // 2. 检查所有打开的 VNODE 文件描述符
-            errno = 0
-            let bufSize = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
-            if bufSize <= 0 {
-                let err = errno
-                if bufSize == 0 && err == 0 {
-                    diagnostics.inspectedProcesses += 1
-                } else if err != ESRCH {
-                    if p.uid == currentUID {
-                        diagnostics.skippedOwnUserProcesses += 1
-                    } else {
-                        diagnostics.skippedOtherUserProcesses += 1
-                    }
-                }
-                continue
-            }
-
-            let fdCount = (Int(bufSize) / fdInfoStride) + 16
-            var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: fdCount)
-            let allocBytes = Int32(fdCount * fdInfoStride)
-            errno = 0
-            let actual = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &fds, allocBytes)
-            if actual <= 0 {
-                let err = errno
-                if actual == 0 && err == 0 {
-                    diagnostics.inspectedProcesses += 1
-                } else if err != ESRCH {
-                    if p.uid == currentUID {
-                        diagnostics.skippedOwnUserProcesses += 1
-                    } else {
-                        diagnostics.skippedOtherUserProcesses += 1
-                    }
-                }
-                continue
-            }
-
-            diagnostics.inspectedProcesses += 1
-            let actualCount = Int(actual) / fdInfoStride
-
-            for i in 0..<actualCount {
-                if fds[i].proc_fdtype != PROX_FDTYPE_VNODE { continue }
-                var vnodeInfo = vnode_fdinfowithpath()
-                errno = 0
-                let ret = proc_pidfdinfo(pid, fds[i].proc_fd, PROC_PIDFDVNODEPATHINFO, &vnodeInfo, vnodeInfoSize)
-                guard ret >= minVnodeInfoSize else {
-                    let err = errno
-                    // 忽略扫描瞬间 fd 关闭或进程退出的瞬态错误，其余记录为读取失败
-                    if err != EBADF && err != ESRCH && err != ENOENT {
-                        diagnostics.failedVnodeFds += 1
-                    }
-                    continue
-                }
-                diagnostics.inspectedVnodeFds += 1
-
-                let openPath = Self.extractPath(from: vnodeInfo.pvip.vip_path)
+            let coverage = Self.visitFiles(pid: pid) { fd, vnode, openPath, mode in
                 let inodeMatch = hasTargetStat && !targetIsDirectory
-                    && vnodeInfo.pvip.vip_vi.vi_stat.vst_dev == targetDev
-                    && vnodeInfo.pvip.vip_vi.vi_stat.vst_ino == targetIno
+                    && vnode.pvip.vip_vi.vi_stat.vst_dev == targetDev
+                    && vnode.pvip.vip_vi.vi_stat.vst_ino == targetIno
                 if inodeMatch || Self.pathMatchesAny(candidate: openPath, targets: targets) {
-                    let flags = Int32(bitPattern: vnodeInfo.pfi.fi_openflags)
-                    let mode: FileLockAccessMode
-                    if (flags & FWRITE) != 0 && (flags & FREAD) != 0 { mode = .readWrite }
-                    else if (flags & FWRITE) != 0 { mode = .writeOnly }
-                    else { mode = .readOnly }
-
                     locks.append(FileLockItem(
-                        pid: pid,
-                        processName: p.name,
-                        fd: "\(fds[i].proc_fd)",
-                        accessMode: mode,
-                        path: openPath.isEmpty ? statPath : openPath,
-                        executablePath: p.executablePath
+                        pid: pid, processName: p.name, fd: String(fd), accessMode: mode,
+                        path: openPath.isEmpty ? statPath : openPath, executablePath: p.executablePath
                     ))
+                }
+            }
+            if let coverage {
+                diagnostics.inspectedProcesses += 1
+                diagnostics.inspectedVnodeFds += coverage.inspected
+                diagnostics.failedVnodeFds += coverage.failed
+            } else if errno != ESRCH {
+                if p.uid == currentUID {
+                    diagnostics.skippedOwnUserProcesses += 1
+                } else {
+                    diagnostics.skippedOtherUserProcesses += 1
                 }
             }
         }
@@ -242,6 +187,40 @@ final class PortAndFileLockScanner {
         var seen = Set<String>()
         let uniqueLocks = locks.filter { seen.insert("\($0.pid)-\($0.path)").inserted }
         return FileLockScanResult(locks: uniqueLocks, diagnostics: diagnostics)
+    }
+
+    /// 文件占用排查遍历整个表。单进程短时取样限制每轮开销，并明确返回截断状态。
+    static func visitFiles(
+        pid: Int32, limit: Int = .max,
+        visit: (Int32, vnode_fdinfowithpath, String, FileLockAccessMode) -> Void
+    ) -> (inspected: Int, failed: Int, truncated: Bool)? {
+        let stride = MemoryLayout<proc_fdinfo>.stride
+        errno = 0
+        let size = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+        guard size > 0 else { return size == 0 && errno == 0 ? (0, 0, false) : nil }
+        let count = min(Int(size) / stride + 16, limit)
+        var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: count)
+        errno = 0
+        let actual = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &fds, Int32(count * stride))
+        guard actual > 0 else { return actual == 0 && errno == 0 ? (0, 0, false) : nil }
+        var inspected = 0, failed = 0
+        for fd in fds.prefix(Int(actual) / stride) where fd.proc_fdtype == PROX_FDTYPE_VNODE {
+            var vnode = vnode_fdinfowithpath()
+            errno = 0
+            let ret = proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDVNODEPATHINFO, &vnode,
+                                     Int32(MemoryLayout<vnode_fdinfowithpath>.stride))
+            guard ret >= MemoryLayout<vnode_fdinfowithpath>.size else {
+                if errno != EBADF && errno != ESRCH && errno != ENOENT { failed += 1 }
+                continue
+            }
+            inspected += 1
+            let flags = Int32(bitPattern: vnode.pfi.fi_openflags)
+            let mode: FileLockAccessMode
+            if flags & FWRITE == 0 { mode = .readOnly }
+            else { mode = flags & FREAD == 0 ? .writeOnly : .readWrite }
+            visit(fd.proc_fd, vnode, extractPath(from: vnode.pvip.vip_path), mode)
+        }
+        return (inspected, failed, Int(actual) / stride == count)
     }
 
     private static func normalizedTargetPaths(for rawPath: String) -> [String] {

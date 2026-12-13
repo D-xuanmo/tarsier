@@ -2,9 +2,22 @@ import Foundation
 
 /// nettop 按进程分组提供系统连接快照。仅补充 libproc 读不到的记录，不能据此结束进程。
 enum SystemConnectionTable {
-    struct Snapshot {
+    struct Traffic: Sendable, Equatable {
+        let received: UInt64
+        let sent: UInt64
+    }
+
+    struct Snapshot: Sendable {
         var connections: [PortConnection] = []
         var incomplete = false
+        // 仅在单进程诊断请求流量列时记录。没有进程行的快照不能当作零流量。
+        var counters: [Traffic?] = []
+
+        var transfer: Traffic? {
+            guard counters.count == 2, let start = counters[0], let end = counters[1],
+                  end.received >= start.received, end.sent >= start.sent else { return nil }
+            return Traffic(received: end.received - start.received, sent: end.sent - start.sent)
+        }
     }
 
     static func read(processNames: [Int32: String], onlyPID: Int32?) throws -> Snapshot {
@@ -39,7 +52,9 @@ enum SystemConnectionTable {
         var sawProcess = false
         for rawLine in output.split(whereSeparator: \.isNewline) {
             let line = rawLine.drop(while: { $0.isWhitespace })
-            if line == ",state," || line == ",state" {
+            let traffic = line == ",state,bytes_in,bytes_out," || line == ",state,bytes_in,bytes_out"
+            if line == ",state," || line == ",state" || traffic {
+                if traffic { snapshot.counters.append(nil) }
                 sawHeader = true
                 owner = nil
                 continue
@@ -53,7 +68,24 @@ enum SystemConnectionTable {
             let ipv6 = kind == "tcp6" || kind == "udp6"
             guard (ipv6 || kind == "tcp4" || kind == "udp4") && line.contains("<->") else {
                 owner = nil
-                let label = line.dropLast(line.hasSuffix(",,") ? 2 : 1)
+                var row = line
+                var counters: Traffic?
+                if !snapshot.counters.isEmpty {
+                    // 从右侧剥离 bytes_out、bytes_in，保留名称中的逗号和空的 state 列。
+                    guard row.last == "," else { snapshot.incomplete = true; continue }
+                    row = row.dropLast()
+                    guard let sent = row.lastIndex(of: ","),
+                          let received = row[..<sent].lastIndex(of: ",") else {
+                        snapshot.incomplete = true
+                        continue
+                    }
+                    if let down = UInt64(row[row.index(after: received)..<sent]),
+                       let up = UInt64(row[row.index(after: sent)...]) {
+                        counters = Traffic(received: down, sent: up)
+                    }
+                    row = row[...received]
+                }
+                let label = row.dropLast(row.hasSuffix(",,") ? 2 : 1)
                 guard !line.contains("<->"), line.hasSuffix(","), let dot = label.lastIndex(of: "."),
                       let pid = Int32(label[label.index(after: dot)...]), pid >= 0 else {
                     snapshot.incomplete = true
@@ -61,6 +93,9 @@ enum SystemConnectionTable {
                 }
                 sawProcess = true
                 if let onlyPID, pid != onlyPID { continue }
+                if onlyPID != nil, !snapshot.counters.isEmpty {
+                    snapshot.counters[snapshot.counters.count - 1] = counters
+                }
                 if let name = processNames[pid] {
                     owner = (pid, name)
                 } else if processNames.isEmpty {

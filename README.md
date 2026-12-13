@@ -137,6 +137,8 @@
 ### 2. Process Management & Scheduling
 - **Three View Modes**: Switch effortlessly between **Apps** (grouped by `.app`), **Tree**, and **List** views. Sort by Name, PID, CPU, Memory, Disk Read/Write, Threads, or Handles, and filter by **Apple / Rosetta** architecture or high-load processes.
 - **Process Inspector**: Inspect executable paths, launch command lines, associated TCP/UDP ports, architecture, and scheduling attributes (`Nice`, Efficiency Mode).
+- **Deep Diagnosis**. Select a process, click **Deep Diagnosis**, and reproduce the slowdown during the five-second sample. Review average CPU, starting and ending memory, disk rates, interrupt wakeups, active threads, hot functions, memory regions, file activity, and network transfers. For processes owned by the same user in the same app bundle, rank the top five by CPU, memory, or disk I/O. Click **Sample** to investigate a different process in the ranking.
+- Sampling runs locally on demand and can be cancelled. Tarsier keeps diagnostic details out of the history database and does not upload reports. System permissions and available symbols may limit what `sample`, `vmmap`, and `nettop` can show. Stack counts do not measure CPU share. Open modes and file offset changes are clues only. Seeking also changes offsets, so per-file byte counts cannot be inferred. Brief activity may go unobserved.
 - **Quick Actions**: Reveal in Finder, copy path, toggle **Efficiency Mode**, gracefully quit, force quit, or terminate an entire process tree.
 
 ### 3. Seven Hardware Performance Monitors
