@@ -151,6 +151,7 @@ Use the selector at the top of Performance to view the last **2, 5, 10 or 30 min
 - **GPU**: Overall device utilization, Renderer & Tiler load, VRAM footprint, real-time GPU power & frequency, and multi-zone GPU thermal sensors.
 - **Battery**: Charge percentage, live power draw/charge (W), battery health, cycle count, design/full capacity, voltage/current, and power adapter wattage (automatically switches to AC mode on desktop Macs).
 - **Thermal & Sensors**. View fan speeds (RPM), CPU and GPU core temperature trends, system power (W) and a chassis thermal map. Choose a preset or set custom fan speeds. The first adjustment prompts you to install the [fan control helper](#permissions--privacy).
+- **Quitting with manual fan speeds**. Choose **Restore Auto & Quit** before quitting or installing an update. If you cancel authorization or Tarsier cannot restore and verify automatic control, the app stays open and installation does not start. **Quit Without Restoring** keeps the manual settings.
 
 ### 4. System Diagnostics Toolbox
 - **Ports & Connections**. Browse TCP listeners, bound UDP ports and active connections. Search by local or remote address, PID or process name, or enter `:3000` for an exact port match. Refresh rescans running processes. When process access is limited, Tarsier adds read-only entries from macOS `nettop`, showing QUIC connections as UDP. For verified entries, **Release** asks the owning process to quit.

@@ -203,8 +203,9 @@ public final class SMCFanWriter {
     }
 
     private func fanCount() -> Int {
-        guard let spec = getKeyInfo("FNum"), let v = decodeNumeric(spec) else { return 0 }
-        return min(FanHelperProtocol.maxFanCount, max(0, Int(round(v))))
+        guard let spec = getKeyInfo("FNum"), let v = decodeNumeric(spec),
+              let count = Int(exactly: v), (1...FanHelperProtocol.maxFanCount).contains(count) else { return 0 }
+        return count
     }
 
     private func fanBounds(index: Int) -> (minRPM: Double, maxRPM: Double) {
@@ -215,12 +216,12 @@ public final class SMCFanWriter {
         return (safeMin, safeMax)
     }
 
-    private func setThermalUnlockIfPresent(_ unlocked: Bool) {
-        guard let ftstSpec = getKeyInfo("Ftst"),
-              let payload = encodeNumeric(unlocked ? 1.0 : 0.0, spec: ftstSpec) else {
-            return
+    private func setThermalUnlockIfPresent(_ unlocked: Bool) -> Result<Void, SMCWriteError> {
+        guard let ftstSpec = getKeyInfo("Ftst") else { return .success(()) }
+        guard let payload = encodeNumeric(unlocked ? 1.0 : 0.0, spec: ftstSpec) else {
+            return .failure(SMCWriteError(message: "Unsupported Ftst type: \(ftstSpec.type)"))
         }
-        _ = writeBytes(ftstSpec, payload: payload)
+        return writeBytes(ftstSpec, payload: payload)
     }
 
     private func setMode(fanIndex: Int, manual: Bool) -> Result<Void, SMCWriteError> {
@@ -231,7 +232,10 @@ public final class SMCFanWriter {
             return writeBytes(mdSpec, payload: payload)
         }
         if let fsSpec = getKeyInfo("FS! ") {
-            let currentMask = Int(round(decodeNumeric(fsSpec) ?? 0))
+            guard let value = decodeNumeric(fsSpec), let currentMask = Int(exactly: value),
+                  (0...65535).contains(currentMask) else {
+                return .failure(SMCWriteError(message: "Cannot read fan mode mask"))
+            }
             let bit = 1 << fanIndex
             let nextMask = manual ? (currentMask | bit) : (currentMask & ~bit)
             guard let payload = encodeNumeric(Double(nextMask), spec: fsSpec) else {
@@ -277,7 +281,7 @@ public final class SMCFanWriter {
         guard fanIndex >= 0, fanIndex < count else {
             return .failure(SMCWriteError(message: "Fan index \(fanIndex) out of range (count=\(count))"))
         }
-        setThermalUnlockIfPresent(true)
+        if case .failure(let e) = setThermalUnlockIfPresent(true) { return .failure(e) }
         if case .failure(let e) = setMode(fanIndex: fanIndex, manual: true) { return .failure(e) }
         return writeTargetRPM(fanIndex: fanIndex, rpm: targetRPM)
     }
@@ -289,7 +293,7 @@ public final class SMCFanWriter {
             return .failure(SMCWriteError(message: "No physical fans detected"))
         }
         let ratio = min(1.0, max(0.0, percent / 100.0))
-        setThermalUnlockIfPresent(true)
+        if case .failure(let e) = setThermalUnlockIfPresent(true) { return .failure(e) }
         for idx in 0..<count {
             let (minRPM, maxRPM) = fanBounds(index: idx)
             let target = minRPM + (maxRPM - minRPM) * ratio
@@ -305,7 +309,7 @@ public final class SMCFanWriter {
         guard count > 0 else {
             return .failure(SMCWriteError(message: "No physical fans detected"))
         }
-        setThermalUnlockIfPresent(true)
+        if case .failure(let e) = setThermalUnlockIfPresent(true) { return .failure(e) }
         for idx in 0..<min(count, rpms.count) {
             if case .failure(let e) = setMode(fanIndex: idx, manual: true) { return .failure(e) }
             if case .failure(let e) = writeTargetRPM(fanIndex: idx, rpm: rpms[idx]) { return .failure(e) }
@@ -320,27 +324,46 @@ public final class SMCFanWriter {
             return .failure(SMCWriteError(message: "Fan index \(fanIndex) out of range (count=\(count))"))
         }
         if case .failure(let e) = setMode(fanIndex: fanIndex, manual: false) { return .failure(e) }
-        // 若所有风扇均已恢复自动，则释放 Ftst 锁
-        let anyManual = (0..<count).contains { idx in
-            if let mdSpec = getKeyInfo("F\(idx)Md"), let v = decodeNumeric(mdSpec) {
-                return Int(round(v)) != 0
-            }
-            return false
-        }
-        if !anyManual {
-            setThermalUnlockIfPresent(false)
-        }
-        return .success(())
+        return finishRestore(count: count, restoring: fanIndex)
     }
 
     public func setAllAuto() -> Result<Void, SMCWriteError> {
         if case .failure(let e) = openSMC() { return .failure(e) }
         let count = fanCount()
-        guard count > 0 else { return .success(()) }
+        guard count > 0 else {
+            return .failure(SMCWriteError(message: "Cannot determine the number of fans to restore"))
+        }
         for idx in 0..<count {
             if case .failure(let e) = setMode(fanIndex: idx, manual: false) { return .failure(e) }
         }
-        setThermalUnlockIfPresent(false)
+        // 先释放手动控制，再回读验证。读回失败也不能让全局手动控制保持开启。
+        if case .failure(let e) = setThermalUnlockIfPresent(false) { return .failure(e) }
+        return finishRestore(count: count, restoring: nil)
+    }
+
+    private func finishRestore(count: Int, restoring index: Int?) -> Result<Void, SMCWriteError> {
+        let mask = getKeyInfo("FS! ").flatMap(decodeNumeric)
+        var otherFanIsManual = false
+        for i in 0..<count {
+            let mode = getKeyInfo("F\(i)Md").flatMap(decodeNumeric)
+            guard let manual = Self.manualMode(index: i, mode: mode, mask: mask) else {
+                return .failure(SMCWriteError(message: "Cannot verify fan \(i + 1) mode"))
+            }
+            if manual {
+                if index == nil || index == i {
+                    return .failure(SMCWriteError(message: "Fan \(i + 1) is still in manual mode"))
+                }
+                otherFanIsManual = true
+            }
+        }
+        if index != nil && !otherFanIsManual { return setThermalUnlockIfPresent(false) }
         return .success(())
+    }
+
+    public static func manualMode(index: Int, mode: Double?, mask: Double?) -> Bool? {
+        guard (0..<FanHelperProtocol.maxFanCount).contains(index) else { return nil }
+        if let mode, (0...10).contains(mode) { return mode.rounded() != 0 }
+        guard let mask, let bits = UInt16(exactly: mask) else { return nil }
+        return bits & (1 << index) != 0
     }
 }

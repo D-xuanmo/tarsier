@@ -1,6 +1,7 @@
 import Foundation
 import IOKit
 import IOKit.ps
+import TarsierFanCore
 
 final class HardwareSensorsCollector {
     // MARK: - HID Dynamic Loading (Fallback)
@@ -647,19 +648,12 @@ final class HardwareSensorsCollector {
     private func collectFans() -> [FanSensorMetrics] {
         guard !activeFans.isEmpty else { return [] }
         let forceMask = activeFanForceMaskKey.flatMap {
-            readSMCNumeric($0, validRange: 0.0...65535.0).map { Int(round($0)) }
+            readSMCNumeric($0, validRange: 0.0...65535.0)
         }
         return activeFans.compactMap { fan in
             guard let current = readSMCNumeric(fan.actualKey, validRange: 0.0...15000.0) else { return nil }
-            let isManual: Bool
-            if let modeKey = fan.modeKey,
-               let modeVal = readSMCNumeric(modeKey, validRange: 0.0...10.0) {
-                isManual = Int(round(modeVal)) != 0
-            } else if let mask = forceMask {
-                isManual = (mask & (1 << fan.index)) != 0
-            } else {
-                isManual = false
-            }
+            let mode = fan.modeKey.flatMap { readSMCNumeric($0, validRange: 0.0...10.0) }
+            let isManual = SMCFanWriter.manualMode(index: fan.index, mode: mode, mask: forceMask) ?? false
             return FanSensorMetrics(
                 index: fan.index,
                 rawName: fan.rawName,

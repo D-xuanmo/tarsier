@@ -161,7 +161,10 @@ final class SystemMonitor: ObservableObject {
     var gpu = GPUMetrics()
     var battery = BatteryMetrics()
     var thermal = ThermalMetrics()
-    var isUpdatingFanControl: Bool = false
+    private var fanControlInFlight = false
+    var isUpdatingFanControl: Bool {
+        fanControlInFlight || AppUpdateManager.shared.isInstalling
+    }
     private var isPrivilegedTerminationInFlight: Bool = false
 
     private(set) var performanceHistory = PerformanceHistory()
@@ -1345,7 +1348,7 @@ final class SystemMonitor: ObservableObject {
     func applyFanPreset(_ preset: FanControlPreset) {
         guard !isUpdatingFanControl else { return }
         objectWillChange.send()
-        isUpdatingFanControl = true
+        fanControlInFlight = true
         Task { @MainActor in
             let res: FanControlResult
             if let pct = preset.speedPercent {
@@ -1354,7 +1357,7 @@ final class SystemMonitor: ObservableObject {
                 res = await FanControlService.restoreAllAuto()
             }
             self.objectWillChange.send()
-            self.isUpdatingFanControl = false
+            self.fanControlInFlight = false
             self.handleFanControlResult(
                 res,
                 successMessage: preset == .auto
@@ -1368,11 +1371,11 @@ final class SystemMonitor: ObservableObject {
         guard !isUpdatingFanControl else { return }
         let clamped = min(100, max(0, Int(round(percent))))
         objectWillChange.send()
-        isUpdatingFanControl = true
+        fanControlInFlight = true
         Task { @MainActor in
             let res = await FanControlService.setAllPercent(Double(clamped))
             self.objectWillChange.send()
-            self.isUpdatingFanControl = false
+            self.fanControlInFlight = false
             self.handleFanControlResult(
                 res,
                 successMessage: L10n.t("已将全部风扇设为 \(clamped)% 转速", "All fans set to \(clamped)% speed")
@@ -1384,11 +1387,11 @@ final class SystemMonitor: ObservableObject {
         guard !isUpdatingFanControl else { return }
         let rounded = Int(round(rpm))
         objectWillChange.send()
-        isUpdatingFanControl = true
+        fanControlInFlight = true
         Task { @MainActor in
             let res = await FanControlService.setFanRPM(index: index, rpm: rpm)
             self.objectWillChange.send()
-            self.isUpdatingFanControl = false
+            self.fanControlInFlight = false
             self.handleFanControlResult(
                 res,
                 successMessage: L10n.t("风扇 \(index + 1) 目标转速已设为 \(rounded) RPM", "Fan \(index + 1) target set to \(rounded) RPM")
@@ -1399,11 +1402,11 @@ final class SystemMonitor: ObservableObject {
     func restoreFanAuto(index: Int) {
         guard !isUpdatingFanControl else { return }
         objectWillChange.send()
-        isUpdatingFanControl = true
+        fanControlInFlight = true
         Task { @MainActor in
             let res = await FanControlService.restoreFanAuto(index: index)
             self.objectWillChange.send()
-            self.isUpdatingFanControl = false
+            self.fanControlInFlight = false
             self.handleFanControlResult(
                 res,
                 successMessage: L10n.t("风扇 \(index + 1) 已恢复系统自动温控", "Fan \(index + 1) restored to automatic control")

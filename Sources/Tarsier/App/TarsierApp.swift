@@ -78,7 +78,23 @@ final class TarsierAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard SystemMonitor.shared.thermal.hasManualFanMode else {
+        // 安装更新之前已经确认过温控。安装过程中仅接受更新器发起的重启。
+        let updater = AppUpdateManager.shared
+        if updater.isInstalling {
+            return updater.isRelaunching ? .terminateNow : .terminateCancel
+        }
+        return Self.confirmFanControlBeforeQuit()
+    }
+
+    static func confirmFanControlBeforeQuit() -> NSApplication.TerminateReply {
+        let monitor = SystemMonitor.shared
+        guard !monitor.isUpdatingFanControl else {
+            let busy = NSAlert()
+            busy.messageText = L10n.t("正在调节风扇，请稍后再退出。", "Please wait for the fan adjustment to finish before quitting.")
+            busy.runModal()
+            return .terminateCancel
+        }
+        guard monitor.thermal.hasManualFanMode else {
             return .terminateNow
         }
 
@@ -94,18 +110,40 @@ final class TarsierAppDelegate: NSObject, NSApplicationDelegate {
         alert.addButton(withTitle: L10n.t("保持当前转速退出", "Quit Without Restoring"))
         alert.addButton(withTitle: L10n.t("取消", "Cancel"))
 
-        let response = alert.runModal()
-        switch response {
-        case .alertFirstButtonReturn:
+        return fanQuitReply(choice: alert.runModal(), restore: {
             let prompt = L10n.t(
                 "Tarsier 需要管理员权限，在退出前将风扇恢复为 macOS 系统自动温控。",
                 "Tarsier needs administrator privileges to restore automatic macOS fan control before quitting."
             )
-            let result = FanControlService.restoreAllAutoBlocking(prompt: prompt)
-            if result == .cancelled {
+            return FanControlService.restoreAllAutoBlocking(prompt: prompt)
+        }, reportFailure: { message in
+            let error = NSAlert()
+            error.alertStyle = .critical
+            error.messageText = L10n.t("未能恢复自动温控，已取消退出", "Could Not Restore Automatic Fan Control")
+            error.informativeText = L10n.t(
+                "请在「性能 → 散热与传感器」中重试恢复自动温控。\n\n\(message)",
+                "Tarsier will stay open. Retry in Performance → Thermal & Sensors.\n\n\(message)"
+            )
+            error.runModal()
+        })
+    }
+
+    static func fanQuitReply(
+        choice: NSApplication.ModalResponse,
+        restore: () -> FanControlResult,
+        reportFailure: (String) -> Void
+    ) -> NSApplication.TerminateReply {
+        switch choice {
+        case .alertFirstButtonReturn:
+            switch restore() {
+            case .success:
+                return .terminateNow
+            case .cancelled:
+                return .terminateCancel
+            case .failure(let message):
+                reportFailure(message)
                 return .terminateCancel
             }
-            return .terminateNow
         case .alertSecondButtonReturn:
             return .terminateNow
         default:

@@ -145,6 +145,7 @@ final class AppUpdateManager: ObservableObject {
     private var activeUpdateTask: Task<Void, Never>?
     private var activeDownloader: ReleaseAssetDownloader?
     private var restartWindowController: UpdateConfirmationWindowController?
+    private(set) var isRelaunching = false
 
     var currentVersion: String {
         (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?
@@ -479,6 +480,8 @@ final class AppUpdateManager: ObservableObject {
             return
         }
 
+        // 在替换应用或启动独立更新脚本前完成温控确认。取消时保留待安装的更新。
+        guard !isInstalling, TarsierAppDelegate.confirmFanControlBeforeQuit() == .terminateNow else { return }
         status = .installing(staged.release)
 
         let targetURL = staged.targetInstallURL
@@ -493,7 +496,7 @@ final class AppUpdateManager: ObservableObject {
                     targetAppURL: targetURL,
                     stagingDirectory: staged.stagingDirectory
                 )
-                NSApp.terminate(nil)
+                quitForRelaunch()
             } catch {
                 status = .installFailed(staged.release, error: .installFailed(error.localizedDescription))
             }
@@ -517,7 +520,7 @@ final class AppUpdateManager: ObservableObject {
                                 targetAppURL: targetURL,
                                 stagingDirectory: staged.stagingDirectory
                             )
-                            NSApp.terminate(nil)
+                            self.quitForRelaunch()
                         } catch {
                             self.status = .installFailed(staged.release, error: .installFailed(error.localizedDescription))
                         }
@@ -529,6 +532,12 @@ final class AppUpdateManager: ObservableObject {
                 }
             }
         }
+    }
+
+    private func quitForRelaunch() {
+        isRelaunching = true
+        defer { isRelaunching = false }
+        NSApp.terminate(nil)
     }
 
     func openDownload(for release: AppReleaseInfo) {
