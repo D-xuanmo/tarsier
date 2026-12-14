@@ -145,12 +145,12 @@
 Use the selector at the top of Performance to view the last **2, 5, 10 or 30 minutes, or 1, 6 or 24 hours**. All charts share the selection, which defaults to 5 minutes and is remembered across launches. Ranges up to 10 minutes show live readings from the current session. Longer ranges and earlier sessions use [local snapshots](#5-local-history-analysis). Hover for sample times and values. Gaps indicate missing readings.
 
 - **CPU**: Overall & per-logical-core line charts, independent P-Core and E-Core cluster curves, core temperatures, load averages, L1/L2 caches, and system uptime.
-- **Memory**: App / Wired / Compressed / Cached composition breakdown, memory pressure level, Swap usage, and page-in/page-out statistics.
+- **Memory**. Compare available memory with completely free memory. The memory breakdown, top five processes by memory usage and virtual memory and paging statistics adapt to the window width.
 - **Disk**: Live read/write throughput, IOPS, average latency, volume capacity, and NVMe / APFS SMART health and temperature info.
 - **Network**: Per-adapter live upload/download speeds, packet rates, cumulative traffic, IPv4/IPv6 addresses, MTU, and link speed.
 - **GPU**: Overall device utilization, Renderer & Tiler load, VRAM footprint, real-time GPU power & frequency, and multi-zone GPU thermal sensors.
 - **Battery**: Charge percentage, live power draw/charge (W), battery health, cycle count, design/full capacity, voltage/current, and power adapter wattage (automatically switches to AC mode on desktop Macs).
-- **Thermal & Sensors**: Real-time fan speeds (RPM) with preset/custom fan control (via Touch ID / admin auth within hardware-safe limits), CPU & GPU core temperature trends, total system power draw (W), and an interactive chassis thermal map & sensor list.
+- **Thermal & Sensors**: Real-time fan speeds (RPM) with preset/custom fan control (via Touch ID / admin auth within hardware-safe limits), CPU & GPU core temperature trends, total system power draw (W), and an interactive chassis thermal map.
 
 ### 4. System Diagnostics Toolbox
 - **Ports & Connections**. Browse TCP listeners, bound UDP ports and active connections. Search by local or remote address, PID or process name, or enter `:3000` for an exact port match. Refresh rescans running processes. When process access is limited, Tarsier adds read-only entries from macOS `nettop`, showing QUIC connections as UDP. For verified entries, **Release** asks the owning process to quit.

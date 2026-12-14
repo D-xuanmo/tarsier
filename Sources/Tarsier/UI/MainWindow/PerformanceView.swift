@@ -13,19 +13,6 @@ private enum CPUChartDisplayMode: String, CaseIterable {
     }
 }
 
-private enum ThermalSensorDisplayMode: String, CaseIterable {
-    case chassis = "机身图"
-    case list = "列表"
-
-    @MainActor
-    var localizedTitle: String {
-        switch self {
-        case .chassis: return L10n.t("机身图", "Chassis")
-        case .list: return L10n.t("列表", "List")
-        }
-    }
-}
-
 struct PerformanceView: View {
     @ObservedObject var monitor: SystemMonitor
     @AppStorage("performance_range_minutes") private var range: PerformanceRange = .fiveMinutes
@@ -62,7 +49,6 @@ private struct PerformanceContent: View {
     let charts: PerformanceChartData
     @State private var hoveredTab: PerformanceSubTab? = nil
     @State private var cpuChartMode: CPUChartDisplayMode = .combined
-    @State private var thermalSensorMode: ThermalSensorDisplayMode = .chassis
     @State private var customFanPercent: Double = 50
 
     var body: some View {
@@ -736,15 +722,20 @@ private struct PerformanceContent: View {
             .padding(14)
             .tarsierGlassCard(cornerRadius: 12)
 
-            // 下方左右分栏：详细统计 + 虚拟内存/Swap 规格
-            HStack(alignment: .top, spacing: 12) {
+            // 下方三张卡片动态自适应排布：宽屏 3 列等高并排（内存明细 | Top 5 进程 | 虚拟内存与分页），窄屏自动折行且尾行铺满
+            AdaptiveCardGridLayout(minCardWidth: 300, spacing: 12) {
                 VStack(alignment: .leading, spacing: 10) {
                     Text(L10n.t("内存明细", "Memory Breakdown"))
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(.secondary)
-                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+                    LazyVGrid(columns: [
+                        GridItem(.flexible(), spacing: 7),
+                        GridItem(.flexible(), spacing: 7),
+                        GridItem(.flexible(), spacing: 7)
+                    ], spacing: 8) {
                         statTile(L10n.t("使用中", "Used"), ByteFormat.memory(mem.usedBytes), TarsierPalette.memory, help: L10n.t("App 内存 + 联动内存 + 已压缩内存总和", "Sum of App, Wired, and Compressed memory"))
                         statTile(L10n.t("可用内存", "Available"), ByteFormat.memory(mem.availableBytes), TarsierPalette.battery, help: L10n.t("系统可立即分配或从缓存回收的物理内存", "Physical memory immediately available or reclaimable from file cache"))
+                        statTile(L10n.t("空闲内存", "Free"), ByteFormat.memory(mem.freeBytes), .secondary, help: L10n.t("当前完全未分配的空闲物理内存", "Completely unallocated physical memory pages"))
                         statTile(L10n.t("App 内存", "App Memory"), ByteFormat.memory(mem.appBytes), TarsierPalette.cpu, help: L10n.t("各应用程序及其框架直接占用的匿名物理内存", "Anonymous physical memory used by applications and frameworks"))
                         statTile(L10n.t("联动内存", "Wired"), ByteFormat.memory(mem.wiredBytes), TarsierPalette.memory, help: L10n.t("内核与驱动程序锁定在 RAM 中的内存，无法被压缩或换出到磁盘", "Memory locked in RAM by kernel/drivers; cannot be compressed or paged out"))
                         statTile(L10n.t("已压缩", "Compressed"), ByteFormat.memory(mem.compressedBytes), TarsierPalette.disk, help: L10n.t("macOS 内存压缩器在 RAM 内压缩暂不活跃页面所占用的空间", "RAM occupied by inactive pages compressed in memory by macOS"))
@@ -752,73 +743,100 @@ private struct PerformanceContent: View {
                         statTile(L10n.t("可清除", "Purgeable"), ByteFormat.memory(mem.purgeableBytes), .secondary, help: L10n.t("应用标记为可随时丢弃重建的缓存页", "Volatile memory pages apps allow macOS to discard under pressure"))
                         statTile(L10n.t("Swap 已用", "Swap Used"), ByteFormat.memory(mem.swapUsedBytes), mem.swapUsedBytes > 0 ? TarsierPalette.warning : .secondary, help: L10n.t("物理内存不足时换出到 SSD 交换空间的数据量", "Memory swapped out to SSD when physical RAM is under pressure"))
                     }
+                    Spacer(minLength: 0)
                 }
                 .padding(14)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .tarsierGlassCard(cornerRadius: 12)
+
+                if !topMemProcs.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(L10n.t("内存占用 Top 5 进程", "Top 5 Processes by Memory"))
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        ForEach(topMemProcs) { proc in
+                            HStack(spacing: 6) {
+                                Image(nsImage: monitor.icon(for: proc.bundlePath, executablePath: proc.executablePath))
+                                    .resizable()
+                                    .frame(width: 15, height: 15)
+                                Text(proc.name)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                Text(verbatim: "PID \(proc.pid)")
+                                    .font(.system(size: 10.5).monospacedDigit())
+                                    .foregroundStyle(.tertiary)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                Spacer(minLength: 4)
+                                Text(ByteFormat.memory(proc.memoryBytes))
+                                    .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                                    .foregroundStyle(TarsierPalette.memory)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(TarsierPalette.subtleSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .help("\(proc.name) · PID \(proc.pid)")
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                monitor.selectedPid = proc.pid
+                                monitor.selectNav(.processes)
+                            }
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(14)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .tarsierGlassCard(cornerRadius: 12)
+                }
 
                 VStack(alignment: .leading, spacing: 8) {
                     Text(L10n.t("虚拟内存与分页统计", "Virtual Memory & Paging"))
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(.secondary)
-                    specRow(L10n.t("总物理内存", "Total Physical"), ByteFormat.memory(mem.totalBytes))
-                    specRow(L10n.t("内核页大小", "Kernel Page Size"), formatCache(mem.pageSizeBytes))
-                    specRow(L10n.t("活跃内存", "Active"), ByteFormat.memory(mem.activeBytes))
-                    specRow(L10n.t("非活跃内存", "Inactive"), ByteFormat.memory(mem.inactiveBytes))
-                    specRow(L10n.t("Swap 总容量", "Swap Capacity"), ByteFormat.memory(mem.swapTotalBytes))
-                    specRow(L10n.t("开机读入页", "Page Ins (Boot)"), formatPagingStat(pages: mem.pageIns, pageSize: mem.pageSizeBytes))
-                        .help(L10n.t(
-                            "开机以来从磁盘按页读入内存的累计量（包含正常打开应用与文件读取），共 \(formatCount(mem.pageIns)) 页",
-                            "Cumulative pages read from disk into RAM since boot (includes normal app launches and file reads): \(formatCount(mem.pageIns)) pages"
-                        ))
-                    specRow(L10n.t("开机换出页", "Page Outs (Boot)"), formatPagingStat(pages: mem.pageOuts, pageSize: mem.pageSizeBytes))
-                        .help(L10n.t(
-                            "开机以来内存紧张时将页面写回磁盘的累计量（短时间持续上涨表示内存吃紧），共 \(formatCount(mem.pageOuts)) 页",
-                            "Cumulative pages written out to disk under memory pressure since boot (rapid growth indicates pressure): \(formatCount(mem.pageOuts)) pages"
-                        ))
-                    specRow(L10n.t("开机压缩 / 解压", "Compress / Decomp"), formatPagePair(mem.compressions, mem.decompressions))
-                        .help(L10n.t(
-                            "开机以来系统在内存中压缩与解压页面的累计次数（压缩 \(formatCount(mem.compressions)) 页 / 解压 \(formatCount(mem.decompressions)) 页）",
-                            "Cumulative in-RAM page compressions and decompressions since boot (\(formatCount(mem.compressions)) / \(formatCount(mem.decompressions)) pages)"
-                        ))
-                }
-                .padding(14)
-                .frame(width: 310, alignment: .leading)
-                .tarsierGlassCard(cornerRadius: 12)
-            }
-
-            if !topMemProcs.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(L10n.t("内存占用 Top 5 进程", "Top 5 Processes by Memory"))
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                    ForEach(topMemProcs) { proc in
-                        HStack(spacing: 8) {
-                            Image(nsImage: monitor.icon(for: proc.bundlePath, executablePath: proc.executablePath))
-                                .resizable()
-                                .frame(width: 15, height: 15)
-                            Text(proc.name)
-                                .font(.system(size: 12, weight: .medium))
-                                .lineLimit(1)
-                            Text(verbatim: "PID \(proc.pid)")
-                                .font(.system(size: 10.5).monospacedDigit())
-                                .foregroundStyle(.tertiary)
-                            Spacer()
-                            Text(ByteFormat.memory(proc.memoryBytes))
-                                .font(.system(size: 12, weight: .semibold).monospacedDigit())
-                                .foregroundStyle(TarsierPalette.memory)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(TarsierPalette.subtleSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            monitor.selectedPid = proc.pid
-                            monitor.selectNav(.processes)
-                        }
+                    LazyVGrid(
+                        columns: [GridItem(.adaptive(minimum: 260), spacing: 18)],
+                        spacing: 10
+                    ) {
+                        specRow(
+                            L10n.t("物理内存 / 页大小", "Physical / Page Size"),
+                            "\(ByteFormat.memory(mem.totalBytes)) · \(formatCache(mem.pageSizeBytes))",
+                            help: L10n.t(
+                                "总物理内存 \(ByteFormat.memory(mem.totalBytes))，内核内存页大小 \(formatCache(mem.pageSizeBytes))",
+                                "Total physical memory \(ByteFormat.memory(mem.totalBytes)), kernel page size \(formatCache(mem.pageSizeBytes))"
+                            )
+                        )
+                        specRow(
+                            L10n.t("活跃 / 非活跃", "Active / Inactive"),
+                            "\(ByteFormat.memory(mem.activeBytes)) / \(ByteFormat.memory(mem.inactiveBytes))",
+                            help: L10n.t(
+                                "活跃内存 \(ByteFormat.memory(mem.activeBytes)) / 非活跃内存 \(ByteFormat.memory(mem.inactiveBytes))",
+                                "Active \(ByteFormat.memory(mem.activeBytes)) / Inactive \(ByteFormat.memory(mem.inactiveBytes))"
+                            )
+                        )
+                        specRow(L10n.t("Swap 总容量", "Swap Capacity"), ByteFormat.memory(mem.swapTotalBytes))
+                        specRow(L10n.t("开机读入页", "Page Ins (Boot)"), formatPagingStat(pages: mem.pageIns, pageSize: mem.pageSizeBytes))
+                            .help(L10n.t(
+                                "开机以来从磁盘按页读入内存的累计量（包含正常打开应用与文件读取），共 \(formatCount(mem.pageIns)) 页",
+                                "Cumulative pages read from disk into RAM since boot (includes normal app launches and file reads): \(formatCount(mem.pageIns)) pages"
+                            ))
+                        specRow(L10n.t("开机换出页", "Page Outs (Boot)"), formatPagingStat(pages: mem.pageOuts, pageSize: mem.pageSizeBytes))
+                            .help(L10n.t(
+                                "开机以来内存紧张时将页面写回磁盘的累计量（短时间持续上涨表示内存吃紧），共 \(formatCount(mem.pageOuts)) 页",
+                                "Cumulative pages written out to disk under memory pressure since boot (rapid growth indicates pressure): \(formatCount(mem.pageOuts)) pages"
+                            ))
+                        specRow(L10n.t("开机压缩 / 解压", "Compress / Decomp"), formatPagePair(mem.compressions, mem.decompressions))
+                            .help(L10n.t(
+                                "开机以来系统在内存中压缩与解压页面的累计次数（压缩 \(formatCount(mem.compressions)) 页 / 解压 \(formatCount(mem.decompressions)) 页）",
+                                "Cumulative in-RAM page compressions and decompressions since boot (\(formatCount(mem.compressions)) / \(formatCount(mem.decompressions)) pages)"
+                            ))
                     }
+                    Spacer(minLength: 0)
                 }
                 .padding(14)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .tarsierGlassCard(cornerRadius: 12)
             }
         }
@@ -1677,7 +1695,7 @@ private struct PerformanceContent: View {
                     )
             }
 
-            // 首行左右自适应并排：左侧风扇温控（无风扇时为被动散热+核心温度），右侧机身热力分布/传感器列表，自动等高对齐
+            // 首行左右自适应并排：左侧风扇温控（无风扇时为被动散热+核心温度），右侧机身热力分布，自动等高对齐
             EqualHeightSplitRow(trailingWidth: 310, spacing: 12) {
                 if hasFans {
                     thermalFanControlCard(thermal: thermal, fans: fans, allFansIdle: allFansIdle)
@@ -2030,61 +2048,21 @@ private struct PerformanceContent: View {
 
     private func thermalChassisSensorsCard(thermal: ThermalMetrics) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Text(
-                    thermalSensorMode == .chassis
-                        ? L10n.t("机身温度分布", "Chassis Thermals")
-                        : L10n.t("温度传感器", "Temperature Sensors")
-                )
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                TarsierSegmentedControl(
-                    options: ThermalSensorDisplayMode.allCases,
-                    selection: $thermalSensorMode,
-                    title: \.localizedTitle,
-                    size: .compact
-                )
-            }
+            Text(L10n.t("机身温度分布", "Chassis Thermals"))
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
 
             if thermal.temperatureSensors.isEmpty {
                 Text(L10n.t("正在探测本机硬件温度传感器…", "Probing hardware temperature sensors…"))
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 8)
-            } else if thermalSensorMode == .chassis {
+            } else {
                 MacThermalChassisView(
                     thermal: thermal,
                     isLaptop: monitor.battery.isPresent
                 )
-            } else {
-                VStack(spacing: 2) {
-                    ForEach(thermal.temperatureSensors) { sensor in
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 6) {
-                                Text(sensor.localizedName)
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                                Spacer(minLength: 4)
-                                Text(verbatim: String(format: "%.1f°C", sensor.temperatureC))
-                                    .font(.system(size: 12, weight: .bold).monospacedDigit())
-                                    .foregroundStyle(tempTint(sensor.temperatureC))
-                            }
-                            segmentedCompositionBar(segments: [
-                                (min(100, max(0, sensor.temperatureC)), tempTint(sensor.temperatureC)),
-                                (max(0, 100 - min(100, max(0, sensor.temperatureC))), Color.primary.opacity(0.07))
-                            ])
-                            .frame(height: 4.5)
-                        }
-                        .padding(.vertical, 2.5)
-                        .help(L10n.t(
-                            "\(sensor.localizedName)：\(String(format: "%.1f°C", sensor.temperatureC))（数据源：\(sensor.source)）",
-                            "\(sensor.localizedName): \(String(format: "%.1f°C", sensor.temperatureC)) (Source: \(sensor.source))"
-                        ))
-                    }
-                }
             }
 
             Spacer(minLength: 0)
