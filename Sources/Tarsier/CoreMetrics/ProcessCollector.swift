@@ -31,7 +31,7 @@ final class ProcessCollector {
         }
     }
 
-    private struct RunningAppInfo {
+    struct RunningAppInfo: Sendable {
         let architecture: ProcessArchitecture
         let bundlePath: String?
         let name: String?
@@ -44,6 +44,15 @@ final class ProcessCollector {
             isDirectOuter = rawPath != nil && rawPath == bundlePath
             name = app.localizedName ?? bundlePath.map(ProcessCollector.appName(fromBundlePath:))
         }
+    }
+
+    @MainActor
+    static func snapshotRunningApps() -> [Int32: RunningAppInfo] {
+        var map: [Int32: RunningAppInfo] = [:]
+        for app in NSWorkspace.shared.runningApplications {
+            map[app.processIdentifier] = RunningAppInfo(app)
+        }
+        return map
     }
 
     private var prevSamples: [Int32: PrevSample] = [:]
@@ -59,7 +68,10 @@ final class ProcessCollector {
         ticks * UInt64(timebase.numer) / max(1, UInt64(timebase.denom))
     }
 
-    func collectProcesses(includeInspectorDetails: Bool = true) -> [ProcessItem] {
+    func collectProcesses(
+        includeInspectorDetails: Bool = true,
+        initialRunningApps: [Int32: RunningAppInfo]? = nil
+    ) -> [ProcessItem] {
         let now = Date().timeIntervalSinceReferenceDate
 
         // 使用 sysctl(KERN_PROC_ALL) 一次性获取全机全部进程（含系统/root 进程、启动时间、Rosetta 标志），
@@ -87,8 +99,12 @@ final class ProcessCollector {
         var runningAppByPid: [Int32: RunningAppInfo] = [:]
         var localizedNameByBundlePath: [String: String] = [:]
         if metaCache.isEmpty {
-            for app in NSWorkspace.shared.runningApplications {
-                runningAppByPid[app.processIdentifier] = RunningAppInfo(app)
+            if let precomputed = initialRunningApps {
+                runningAppByPid = precomputed
+            } else {
+                for app in NSWorkspace.shared.runningApplications {
+                    runningAppByPid[app.processIdentifier] = RunningAppInfo(app)
+                }
             }
         } else {
             for process in kprocs.prefix(procCount) {

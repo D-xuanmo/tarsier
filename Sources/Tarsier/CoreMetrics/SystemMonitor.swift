@@ -181,6 +181,7 @@ final class SystemMonitor: ObservableObject {
     var processes: [ProcessItem] = []
     var appGroups: [AppProcessGroup] = []
     var runningAppCount: Int = 0
+    private(set) var hasCompletedInitialSample: Bool = false
     private(set) var selectedProcessPorts = PortScanResult()
     var selectedPid: Int32? = nil {
         willSet {
@@ -279,6 +280,7 @@ final class SystemMonitor: ObservableObject {
 
     private var timer: Timer?
     private var isSampling: Bool = false
+    private var didCaptureInitialRunningApps: Bool = false
     private var pendingRefresh: (connections: Bool, forceAll: Bool)?
     private var appliedRuleKeys: Set<String> = []
     private var iconCache: [String: NSImage] = [:]
@@ -295,6 +297,7 @@ final class SystemMonitor: ObservableObject {
 
     var onMenuBarUpdate: (() -> Void)?
     var onMenuBarLayoutChange: (() -> Void)?
+    var onInitialSampleComplete: (() -> Void)?
 
     init(historyStore: HistoryStore) {
         self.historyStore = historyStore
@@ -374,13 +377,14 @@ final class SystemMonitor: ObservableObject {
         )
         guard timer?.timeInterval != interval else { return }
         timer?.invalidate()
-        let t = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+        let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.sampleNow()
             }
         }
-        // 允许系统合并定时器唤醒，降低功耗与 CPU 唤醒次数
+        // 允许系统合并定时器唤醒，降低功耗与 CPU 唤醒次数；加入 .common 模式避免滚动/交互期间停刷
         t.tolerance = min(0.35, interval * 0.25)
+        RunLoop.main.add(t, forMode: .common)
         timer = t
     }
 
@@ -424,8 +428,17 @@ final class SystemMonitor: ObservableObject {
         let currentSelectedPid = processPage ? selectedPid : nil
         let needsInitialProcesses = processes.isEmpty
         let existingEnergyEmpty = appEnergyState.isEmpty
+        let isFirstSample = !hasCompletedInitialSample
+        let initialRunningApps: [Int32: ProcessCollector.RunningAppInfo]?
+        if !didCaptureInitialRunningApps {
+            didCaptureInitialRunningApps = true
+            initialRunningApps = ProcessCollector.snapshotRunningApps()
+        } else {
+            initialRunningApps = nil
+        }
 
-        workerQueue.async { [weak self] in
+        let qos: DispatchQoS = (isFirstSample || anyVisible || forceAll) ? .userInitiated : .utility
+        workerQueue.async(qos: qos) { [weak self] in
             guard let self else { return }
             let now = Date().timeIntervalSinceReferenceDate
 
@@ -448,6 +461,40 @@ final class SystemMonitor: ObservableObject {
             // 1. 始终采集的轻量核心指标（CPU + 内存，< 0.1ms）
             var cpuSnap = self.cpuMemCollector.collectCPU()
             let memSnap = self.cpuMemCollector.collectMemory()
+
+            // 首次冷启动快速发布：先采集极速指标（网络 / 磁盘 / 电池，< 10ms），不等 SMC 探测与全机进程扫描即可先行点亮界面
+            var earlyNetSnap: NetworkMetrics? = nil
+            var earlyDiskSnap: DiskMetrics? = nil
+            var earlyBatSnap: BatteryMetrics? = nil
+            if isFirstSample {
+                if shouldScanNet { earlyNetSnap = self.netDiskCollector.collectNetwork() }
+                if shouldScanDisk {
+                    let d = self.netDiskCollector.collectDisk()
+                    self.lastDiskSnap = d
+                    earlyDiskSnap = d
+                }
+                if shouldScanBattery {
+                    let b = self.sensorCollector.collectBattery()
+                    self.lastBatterySnap = b
+                    self.lastBatterySampleTime = now
+                    earlyBatSnap = b
+                }
+                let quickCPU = cpuSnap
+                let quickMem = memSnap
+                let quickNet = earlyNetSnap
+                let quickDisk = earlyDiskSnap
+                let quickBat = earlyBatSnap
+                Task { @MainActor in
+                    guard !self.hasCompletedInitialSample else { return }
+                    if self.isMainWindowVisible || self.isPopoverVisible { self.objectWillChange.send() }
+                    self.cpu = quickCPU
+                    self.memory = quickMem
+                    if let quickNet { self.network = quickNet }
+                    if let quickDisk { self.disk = quickDisk }
+                    if let quickBat { self.battery = quickBat }
+                    self.onMenuBarUpdate?()
+                }
+            }
 
             // 2. 菜单栏只读取所需传感器。历史、窗口、手动风扇和强制刷新使用完整读数。
             var sampledThermal: ThermalMetrics?
@@ -472,13 +519,13 @@ final class SystemMonitor: ObservableObject {
             }
             cpuSnap.temperatureC = self.lastThermalSnap.cpuTemperatureC
 
-            // 3. 按需采集网络
-            let netSnap: NetworkMetrics? = shouldScanNet ? self.netDiskCollector.collectNetwork() : nil
+            // 3. 按需采集网络（首采已在快速阶段采集时直接复用）
+            let netSnap: NetworkMetrics? = earlyNetSnap ?? (shouldScanNet ? self.netDiskCollector.collectNetwork() : nil)
 
-            // 4. 按需采集磁盘（仅窗口可见或写历史时）
+            // 4. 按需采集磁盘（仅窗口可见或写历史时；首采复用快速阶段快照并补齐 SMC 温度）
             var diskSnap: DiskMetrics? = nil
             if shouldScanDisk {
-                var d = self.netDiskCollector.collectDisk()
+                var d = earlyDiskSnap ?? self.netDiskCollector.collectDisk()
                 if d.smartTemperatureC == nil {
                     d.smartTemperatureC = self.lastThermalSnap.nandTemperatureC
                 }
@@ -495,10 +542,10 @@ final class SystemMonitor: ObservableObject {
                 gpuSnap = g
             }
 
-            // 6. 按需采集电池（每 5 秒）
+            // 6. 按需采集电池（每 5 秒；首采复用快速阶段快照并补齐 SMC 温度）
             var batSnap: BatteryMetrics? = nil
             if shouldScanBattery {
-                var b = self.sensorCollector.collectBattery()
+                var b = earlyBatSnap ?? self.sensorCollector.collectBattery()
                 if b.temperatureC == nil {
                     b.temperatureC = self.lastThermalSnap.batteryTemperatureC
                 }
@@ -533,7 +580,10 @@ final class SystemMonitor: ObservableObject {
             var triggeredRuleIDs: [UUID] = []
 
             if shouldScanProcesses {
-                let collected = self.processCollector.collectProcesses(includeInspectorDetails: publishProcesses)
+                let collected = self.processCollector.collectProcesses(
+                    includeInspectorDetails: publishProcesses,
+                    initialRunningApps: initialRunningApps
+                )
                 procList = collected
                 if publishProcesses {
                     groups = Self.buildAppGroups(from: collected)
@@ -663,7 +713,16 @@ final class SystemMonitor: ObservableObject {
                 }
 
                 self.isSampling = false
+                let finishedFirstSample = !self.hasCompletedInitialSample
+                if finishedFirstSample {
+                    self.hasCompletedInitialSample = true
+                }
                 self.onMenuBarUpdate?()
+                if finishedFirstSample {
+                    let callback = self.onInitialSampleComplete
+                    self.onInitialSampleComplete = nil
+                    callback?()
+                }
                 if let pending = self.pendingRefresh {
                     self.pendingRefresh = nil
                     self.sampleNow(includeConnections: pending.connections, forceAll: pending.forceAll)

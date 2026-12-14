@@ -19,6 +19,10 @@ final class NetworkAndDiskCollector {
     private var cachedTotalSpace: UInt64 = 0
     private var cachedAvailSpace: UInt64 = 0
     private var lastVolumeCheckTime: TimeInterval = 0
+    private let importantSpaceLock = NSLock()
+    private var cachedImportantAvailSpace: UInt64? = nil
+    private var isFetchingImportantSpace: Bool = false
+    private var lastImportantSpaceFetchTime: TimeInterval = 0
 
     private var cachedSmart: (status: String, tempC: Double?, percentageUsed: Int?, powerOnHours: Int?) = ("", nil, nil, nil)
     private var lastSmartCheckTime: TimeInterval = 0
@@ -216,19 +220,21 @@ final class NetworkAndDiskCollector {
         prevDiskWriteTimeNs = totalWriteTimeNs
         prevDiskTimestamp = now
 
-        // 卷容量每 15 秒刷新一次，合并为单次 resourceValues 调用
+        // 卷容量每 15 秒刷新一次：同步仅读取 0ms statfs 容量，将可能阻塞的 APFS CacheDelete 异步化
         if lastVolumeCheckTime == 0 || (now - lastVolumeCheckTime) >= 15.0 {
             let rootURL = URL(fileURLWithPath: "/")
-            if let vals = try? rootURL.resourceValues(forKeys: [.volumeTotalCapacityKey, .volumeAvailableCapacityForImportantUsageKey, .volumeNameKey]) {
+            if let vals = try? rootURL.resourceValues(forKeys: [.volumeTotalCapacityKey, .volumeAvailableCapacityKey, .volumeNameKey]) {
                 cachedTotalSpace = UInt64(max(0, vals.volumeTotalCapacity ?? 0))
-                cachedAvailSpace = UInt64(max(0, vals.volumeAvailableCapacityForImportantUsage ?? 0))
+                cachedAvailSpace = UInt64(max(0, vals.volumeAvailableCapacity ?? 0))
                 if let name = vals.volumeName, !name.isEmpty {
                     cachedVolumeName = name
                 }
             }
             lastVolumeCheckTime = now
+            refreshImportantVolumeCapacityAsync(now: now)
         }
-        let usedSpace = cachedTotalSpace > cachedAvailSpace ? cachedTotalSpace - cachedAvailSpace : 0
+        let effectiveAvailSpace = readCachedImportantCapacity() ?? cachedAvailSpace
+        let usedSpace = cachedTotalSpace > effectiveAvailSpace ? cachedTotalSpace - effectiveAvailSpace : 0
 
         // NVMe SMART 每 120 秒刷新一次
         if lastSmartCheckTime == 0 || (now - lastSmartCheckTime) >= 120.0 {
@@ -248,13 +254,45 @@ final class NetworkAndDiskCollector {
             totalWriteOps: totalWriteOps,
             volumeName: cachedVolumeName,
             totalSpaceBytes: cachedTotalSpace,
-            availableSpaceBytes: cachedAvailSpace,
+            availableSpaceBytes: effectiveAvailSpace,
             usedSpaceBytes: usedSpace,
             smartStatus: cachedSmart.status,
             smartTemperatureC: cachedSmart.tempC,
             smartPercentageUsed: cachedSmart.percentageUsed,
             smartPowerOnHours: cachedSmart.powerOnHours
         )
+    }
+
+    private func readCachedImportantCapacity() -> UInt64? {
+        importantSpaceLock.lock()
+        defer { importantSpaceLock.unlock() }
+        return cachedImportantAvailSpace
+    }
+
+    private func refreshImportantVolumeCapacityAsync(now: TimeInterval) {
+        importantSpaceLock.lock()
+        let shouldFetch = !isFetchingImportantSpace
+            && (lastImportantSpaceFetchTime == 0 || (now - lastImportantSpaceFetchTime) >= 30.0)
+        if shouldFetch {
+            isFetchingImportantSpace = true
+        }
+        importantSpaceLock.unlock()
+        guard shouldFetch else { return }
+
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let rootURL = URL(fileURLWithPath: "/")
+            let important = (try? rootURL.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
+                .volumeAvailableCapacityForImportantUsage
+            let finishedAt = Date().timeIntervalSinceReferenceDate
+            guard let self else { return }
+            self.importantSpaceLock.lock()
+            if let important, important > 0 {
+                self.cachedImportantAvailSpace = UInt64(important)
+            }
+            self.lastImportantSpaceFetchTime = finishedAt
+            self.isFetchingImportantSpace = false
+            self.importantSpaceLock.unlock()
+        }
     }
 
     private func readNVMeSMART() -> (status: String, tempC: Double?, percentageUsed: Int?, powerOnHours: Int?) {

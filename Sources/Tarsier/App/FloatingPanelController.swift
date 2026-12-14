@@ -112,6 +112,8 @@ final class FloatingPanelController: NSObject, NSPopoverDelegate {
     }
 
     func popoverDidClose(_ notification: Notification) {
+        // 快速关闭又重开时，旧关闭动画的回调不应把新打开的浮窗标记为隐藏。
+        guard !popover.isShown else { return }
         cleanupAfterClose()
     }
 
@@ -167,7 +169,8 @@ final class FloatingPanelController: NSObject, NSPopoverDelegate {
             guard let self, !self.isPinned, self.popover.isShown, NSApp.modalWindow == nil, !SystemMonitor.shared.isUpdatingFanControl else { return event }
             let popoverWindow = self.popover.contentViewController?.view.window
             let statusWindow = self.anchorButton?.window
-            if event.window !== popoverWindow && event.window !== statusWindow {
+            let isStatusBarClick = event.window === statusWindow || event.window?.level == .statusBar
+            if event.window !== popoverWindow && !isStatusBarClick {
                 self.hide()
             }
             return event

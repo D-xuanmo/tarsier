@@ -83,6 +83,7 @@ struct MenuBarPopoverView: View {
         .background(TarsierPalette.popoverBackdropScrim.ignoresSafeArea())
         .environment(\.locale, settings.locale)
         .onAppear {
+            monitor.setPopoverVisible(true)
             monitor.setPopoverTab(selectedTab)
         }
         .onChangeCompat(of: selectedTab) { newTab in
@@ -599,7 +600,7 @@ struct MenuBarPopoverView: View {
             .padding(.vertical, 8)
 
             ScrollView {
-                LazyVStack(spacing: 4) {
+                VStack(spacing: 4) {
                     switch selectedTab {
                     case .procs:
                         if searchText.isEmpty {
@@ -607,7 +608,9 @@ struct MenuBarPopoverView: View {
                         }
                         popoverProcessList
                     case .ports:
-                        popoverPortsList
+                        LazyVStack(spacing: 4) {
+                            popoverPortsList
+                        }
                     case .locks:
                         popoverFileLocksPane
                     case .thermal:
@@ -628,25 +631,45 @@ struct MenuBarPopoverView: View {
             return p.name.lowercased().contains(q) || "\(p.pid)".contains(q) || p.appName.lowercased().contains(q)
         }
         let sorted = filtered.sorted { a, b in
-            procSort == .cpu ? a.cpuPercent > b.cpuPercent : a.memoryBytes > b.memoryBytes
+            if procSort == .cpu {
+                if a.cpuPercent != b.cpuPercent { return a.cpuPercent > b.cpuPercent }
+                if a.memoryBytes != b.memoryBytes { return a.memoryBytes > b.memoryBytes }
+            } else {
+                if a.memoryBytes != b.memoryBytes { return a.memoryBytes > b.memoryBytes }
+                if a.cpuPercent != b.cpuPercent { return a.cpuPercent > b.cpuPercent }
+            }
+            return a.pid < b.pid
         }
         let top = Array(sorted.prefix(12))
 
         return Group {
             if top.isEmpty {
-                Text(L10n.t("未找到匹配进程", "No matching processes"))
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
+                if !monitor.hasCompletedInitialSample && q.isEmpty {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text(L10n.t("正在采集系统数据…", "Collecting system metrics…"))
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
                     .padding(.vertical, 28)
+                } else {
+                    Text(L10n.t("未找到匹配进程", "No matching processes"))
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .padding(.vertical, 28)
+                }
             } else {
                 ForEach(top) { proc in
                     let ratio = procSort == .cpu
                         ? min(1.0, proc.cpuPercent / 100.0)
                         : min(1.0, Double(proc.memoryBytes) / max(1.0, Double(monitor.memory.totalBytes) * 0.25))
                     HStack(spacing: 8) {
-                        Image(nsImage: monitor.icon(for: proc.bundlePath, executablePath: proc.executablePath))
-                            .resizable()
-                            .frame(width: 16, height: 16)
+                        PopoverAsyncProcessIcon(
+                            monitor: monitor,
+                            bundlePath: proc.bundlePath,
+                            executablePath: proc.executablePath
+                        )
                         VStack(alignment: .leading, spacing: 1) {
                             Text(proc.name)
                                 .font(.system(size: 12, weight: .medium))
@@ -1097,5 +1120,43 @@ struct EfficiencyCards: View {
             .padding(10)
             .background(TarsierPalette.success.opacity(0.09), in: RoundedRectangle(cornerRadius: 9))
         }
+    }
+}
+
+private struct PopoverAsyncProcessIcon: View {
+    let monitor: SystemMonitor
+    let bundlePath: String?
+    let executablePath: String
+    var size: CGFloat = 16
+
+    @State private var loadedKey: String = ""
+    @State private var asyncImage: NSImage? = nil
+
+    private var cacheKey: String {
+        bundlePath ?? executablePath
+    }
+
+    var body: some View {
+        let key = cacheKey
+        let resolved = monitor.cachedIcon(for: bundlePath, executablePath: executablePath)
+            ?? (loadedKey == key ? asyncImage : nil)
+            ?? monitor.placeholderExecutableIcon
+
+        Image(nsImage: resolved)
+            .resizable()
+            .frame(width: size, height: size)
+            .task(id: key) {
+                if monitor.cachedIcon(for: bundlePath, executablePath: executablePath) != nil {
+                    asyncImage = nil
+                    loadedKey = key
+                    return
+                }
+                let expectedKey = key
+                monitor.loadIconAsync(for: bundlePath, executablePath: executablePath) { img in
+                    guard expectedKey == cacheKey else { return }
+                    loadedKey = expectedKey
+                    asyncImage = img
+                }
+            }
     }
 }

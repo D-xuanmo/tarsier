@@ -5,6 +5,7 @@ final class TarsierAppDelegate: NSObject, NSApplicationDelegate {
     private var menuBarController: MenuBarController?
     private let floatingPanel = FloatingPanelController()
     private let mainWindow = MainWindowController()
+    private var didAutoShowPopover = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -45,19 +46,30 @@ final class TarsierAppDelegate: NSObject, NSApplicationDelegate {
         }
         monitor.advisor.feedback = { [weak monitor] message in monitor?.showToast(message) }
         monitor.advisor.refresh = { [weak monitor] in monitor?.sampleNow(forceAll: true) }
+        // 首次启动时等待首帧完整采样就绪后再展开浮窗（并保留短超时兜底），避免弹出全 0 空白界面
+        monitor.onInitialSampleComplete = { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                self?.showInitialPopoverIfNeeded()
+            }
+        }
         monitor.advisor.start()
         monitor.start()
 
-        // 首次启动时自动展开一次菜单栏浮窗，方便用户立即看到效果
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-            guard let self else { return }
-            self.floatingPanel.show(relativeTo: self.menuBarController?.anchorButton)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in
+            self?.showInitialPopoverIfNeeded()
         }
 
         // 启动后静默检测版本更新（遵循 12 小时冷却与用户开关）
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
             AppUpdateManager.shared.checkForUpdatesOnLaunchIfNeeded()
         }
+    }
+
+    private func showInitialPopoverIfNeeded() {
+        guard !didAutoShowPopover else { return }
+        didAutoShowPopover = true
+        guard !floatingPanel.isVisible else { return }
+        floatingPanel.show(relativeTo: menuBarController?.anchorButton)
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {

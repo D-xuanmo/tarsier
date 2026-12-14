@@ -25,15 +25,25 @@ final class HistoryStore: @unchecked Sendable {
             ?? URL(fileURLWithPath: NSTemporaryDirectory())
         let dir = appSupport.appendingPathComponent("Tarsier", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        self.init(dbURL: dir.appendingPathComponent("history.sqlite"))
+        self.init(dbURL: dir.appendingPathComponent("history.sqlite"), openAsync: true)
     }
 
-    init(dbURL: URL) {
+    init(dbURL: URL, openAsync: Bool = false) {
         self.dbURL = dbURL
-        do {
-            try openDatabase()
-        } catch {
-            setupError = error
+        if openAsync {
+            queue.async { [self] in
+                do {
+                    try openDatabase()
+                } catch {
+                    setupError = error
+                }
+            }
+        } else {
+            do {
+                try openDatabase()
+            } catch {
+                setupError = error
+            }
         }
     }
 
@@ -134,10 +144,12 @@ final class HistoryStore: @unchecked Sendable {
 
     /// 等待已提交的写入，再从独立的只读连接分析，避免长时间范围阻塞实时采集。
     func fetchAnalysis(in window: ClosedRange<TimeInterval>) async throws -> HistoryAnalysis {
-        if let setupError { throw setupError }
-        await withCheckedContinuation { continuation in
-            queue.async { continuation.resume() }
+        let initError: Error? = await withCheckedContinuation { continuation in
+            queue.async { [self] in
+                continuation.resume(returning: setupError)
+            }
         }
+        if let initError { throw initError }
         try Task.checkCancellation()
         var reader: OpaquePointer?
         defer { if let reader { sqlite3_close(reader) } }
