@@ -57,7 +57,7 @@ struct FanHelperTests {
     }
 
     @Test func launchDaemonPlistIsValidOnDemandXML() throws {
-        let xml = FanHelperProtocol.launchDaemonPlistXML()
+        let xml = FanHelperProtocol.launchDaemonPlistXML(authorizedUID: 704)
         let data = try #require(xml.data(using: .utf8))
         let plist = try #require(
             PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any]
@@ -65,11 +65,62 @@ struct FanHelperTests {
         #expect(plist["Label"] as? String == FanHelperProtocol.label)
         #expect(plist["RunAtLoad"] == nil)
         let args = try #require(plist["ProgramArguments"] as? [String])
-        #expect(args == [FanHelperProtocol.installedHelperPath, "--daemon"])
+        #expect(args.first == FanHelperProtocol.installedHelperPath)
+        #expect(FanHelperProtocol.daemonUID(arguments: Array(args.dropFirst())) == 704)
         let sockets = try #require(plist["Sockets"] as? [String: Any])
         let listener = try #require(sockets[FanHelperProtocol.socketListenerKey] as? [String: Any])
         #expect(listener["SockPathName"] as? String == FanHelperProtocol.socketPath)
-        #expect(listener["SockPathMode"] as? Int == 0o666)
+        #expect(listener["SockPathOwner"] as? Int == 704)
+        #expect(listener["SockPathMode"] as? Int == 0o600)
+    }
+
+    @Test func daemonRequiresAnExplicitValidAccount() {
+        for args in [["--daemon"], ["--daemon", "-1"], ["--daemon", "0"],
+                     ["--daemon", "4294967295"], ["--daemon", "user"], ["--daemon", "501", "502"]] {
+            #expect(FanHelperProtocol.daemonUID(arguments: args) == nil)
+        }
+    }
+
+    @Test func unauthorizedPeerNeverReachesTheFanWriter() throws {
+        // 文件属于测试账户，可以建立连接。把服务授权给另一个 UID，独立验证服务端的凭据检查。
+        let path = "/tmp/tarsier-deny-\(UUID().uuidString).sock"
+        let server = try #require(FanHelperSocketServer.bind(
+            socketPath: path, authorizedUID: geteuid() == 501 ? 502 : 501, idleTimeoutMs: 500
+        ) { _ in
+            Issue.record("A command from an unauthorized peer reached the fan writer")
+            return .success(())
+        })
+        let attributes = try FileManager.default.attributesOfItem(atPath: path)
+        #expect(attributes[.posixPermissions] as? Int == 0o600)
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            server.runLoop()
+            done.signal()
+        }
+        let status = FanControlService.checkHelperStatusSync(helperPath: path, plistPath: path, socketPath: path)
+        #expect(status == .accessDenied)
+        let result = FanHelperSocketClient.send(.setAllPercent(50), socketPath: path)
+        #expect(result == .success(.error(FanHelperProtocol.unauthorizedClient)))
+        #expect(done.wait(timeout: .now() + 2) == .success)
+    }
+
+    @Test func legacyHelperNeedsUpdateBeforePasswordlessUse() throws {
+        let path = "/tmp/tarsier-old-\(UUID().uuidString).sock"
+        let server = try #require(FanHelperSocketServer.bind(
+            socketPath: path, idleTimeoutMs: 500, helperVersion: 1
+        ) { _ in
+            Issue.record("Checking an old helper must not write fan settings")
+            return .success(())
+        })
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            server.runLoop()
+            done.signal()
+        }
+        let status = FanControlService.checkHelperStatusSync(helperPath: path, plistPath: path, socketPath: path)
+        #expect(status == .needsUpdate(installedVersion: 1))
+        #expect(!status.isReady)
+        #expect(done.wait(timeout: .now() + 2) == .success)
     }
 
     @Test func unixSocketClientServerEndToEnd() throws {
@@ -83,7 +134,6 @@ struct FanHelperTests {
         let server = try #require(
             FanHelperSocketServer.bind(
                 socketPath: sockPath,
-                mode: 0o600,
                 idleTimeoutMs: 250,
                 helperVersion: FanHelperProtocol.helperVersion
             ) { command in
@@ -161,7 +211,6 @@ struct FanHelperTests {
         let liveServer = try #require(
             FanHelperSocketServer.bind(
                 socketPath: sockPath,
-                mode: 0o600,
                 idleTimeoutMs: 250,
                 helperVersion: FanHelperProtocol.helperVersion,
                 executor: { _ in .success(()) }
@@ -193,12 +242,11 @@ struct FanHelperTests {
     @Test func installAndUninstallShellCommandsQuotePathsSafely() {
         let installCmd = FanControlService.buildInstallShellCommand(
             bundledHelperPath: "/tmp/My App's Dir/TarsierFanHelper",
-            tempPlistPath: "/tmp/test.plist",
-            executeCommand: .setAllPercent(50)
+            tempPlistPath: "/tmp/test.plist"
         )
         #expect(installCmd.contains("'/tmp/My App'\\''s Dir/TarsierFanHelper'"))
         #expect(installCmd.contains("/bin/launchctl bootstrap system"))
-        #expect(installCmd.contains("'set-percent' '50'"))
+        #expect(!installCmd.contains("set-percent"))
 
         let uninstallCmd = FanControlService.buildUninstallShellCommand()
         #expect(uninstallCmd.contains("/bin/launchctl bootout system/\(FanHelperProtocol.label)"))

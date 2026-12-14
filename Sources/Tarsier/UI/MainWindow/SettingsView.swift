@@ -211,10 +211,10 @@ struct SettingsView: View {
                     }
                 }
 
-                // MARK: - 3. 风扇调速权限（一次授权、永久免密）
+                // MARK: - 3. 风扇调速权限
                 settingsSection(
                     title: L10n.t("风扇调速权限", "Fan Control Privileges"),
-                    subtitle: L10n.t("安装独立按需调速助手后，调节转速与退出恢复自动温控均无需再次输入密码", "Install the on-demand helper once so fan adjustments and restoring auto mode never prompt again"),
+                    subtitle: L10n.t("仅一个账户可免密调速。为当前账户授权会替换原有授权。", "Only one account can use passwordless control. Authorizing this account replaces the previous authorization."),
                     icon: "fanblades",
                     accent: TarsierPalette.thermal
                 ) {
@@ -225,7 +225,7 @@ struct SettingsView: View {
                                     .font(.system(size: 12.5, weight: .medium))
                                 fanHelperStatusBadge
                             }
-                            Text(fanHelperStatusSubtitle)
+                            Text(fanHelper.status.adjustmentHint)
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
                                 .lineLimit(2)
@@ -594,38 +594,15 @@ struct SettingsView: View {
                 .padding(.vertical, 1.5)
                 .background(TarsierPalette.warningPillFill, in: Capsule())
 
-        case .needsRepair:
-            Text(L10n.t("需重新授权", "Needs Repair"))
+        case .needsRepair, .accessDenied:
+            Text(fanHelper.status == .accessDenied
+                 ? L10n.t("无权限", "Access Denied")
+                 : L10n.t("需重新授权", "Needs Repair"))
                 .font(.system(size: 10.5, weight: .semibold))
                 .foregroundStyle(TarsierPalette.warning)
                 .padding(.horizontal, 7)
                 .padding(.vertical, 1.5)
                 .background(TarsierPalette.warningPillFill, in: Capsule())
-        }
-    }
-
-    private var fanHelperStatusSubtitle: String {
-        switch fanHelper.status {
-        case .installed:
-            return L10n.t(
-                "已就绪（按需唤醒，空闲自动退出，无后台常驻开销）；仅允许在硬件安全转速区间内写入 AppleSMC。",
-                "Active (on-demand launchd helper, exits when idle with zero background usage). Strictly limited to hardware-safe AppleSMC fan writes."
-            )
-        case .notInstalled:
-            return L10n.t(
-                "尚未安装，首次调节风扇时会自动提示授权一次，也可直接点击右侧预先授权。",
-                "Not installed yet. You will be prompted once on your first fan adjustment, or you can authorize now."
-            )
-        case .needsUpdate:
-            return L10n.t(
-                "检测到新版调速助手，建议更新以获得完整兼容支持。",
-                "A newer fan control helper is bundled. Update to stay compatible."
-            )
-        case .needsRepair:
-            return L10n.t(
-                "后台调速服务当前未响应（可能被系统登录项禁用或未加载），请重新授权修复或移除。",
-                "The background helper is not responding (it may be disabled in System Settings → Login Items). Repair or remove it."
-            )
         }
     }
 
@@ -661,11 +638,13 @@ struct SettingsView: View {
                     }
                 }
 
-            case .needsRepair:
+            case .needsRepair, .accessDenied:
                 HStack(spacing: 6) {
                     revokeFanHelperButton
                     TarsierActionButton(
-                        L10n.t("重新授权", "Repair"),
+                        fanHelper.status == .accessDenied
+                            ? L10n.t("授权当前账户", "Authorize This Account")
+                            : L10n.t("重新授权", "Repair"),
                         systemImage: "wrench.and.screwdriver",
                         variant: .primary(accent: TarsierPalette.accentSolid),
                         size: .compact

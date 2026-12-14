@@ -5,7 +5,7 @@ import Foundation
 public enum FanHelperProtocol {
     public static let label = "com.tarsier.fanhelper"
     /// 仅当 Helper 协议或 SMC 写入逻辑有不兼容变更时递增；主程序常规版本更新不会触发重新授权。
-    public static let helperVersion = 1
+    public static let helperVersion = 2
     public static let bundledHelperName = "TarsierFanHelper"
 
     public static let installedHelperDir = "/Library/PrivilegedHelperTools"
@@ -15,14 +15,24 @@ public enum FanHelperProtocol {
     public static let socketPath = "/var/run/com.tarsier.fanhelper.sock"
     public static let logPath = "/var/log/com.tarsier.fanhelper.log"
     public static let socketListenerKey = "Listeners"
+    public static let socketMode: mode_t = 0o600
+    public static let unauthorizedClient = "Unauthorized client UID"
 
     /// 单条协议命令最大字节数（防止恶意或异常超长输入）。
     public static let maxLineBytes = 256
     public static let maxFanCount = 8
 
+    /// 仅接受由系统服务配置指定的账户，旧版不带 UID 的启动参数必须重新授权。
+    public static func daemonUID(arguments: [String]) -> uid_t? {
+        guard arguments.count == 2, arguments[0] == "--daemon",
+              let uid = uid_t(arguments[1]), uid > 0, uid != uid_t.max else { return nil }
+        return uid
+    }
+
     /// 生成 `launchd` 按需 Socket 唤醒的 LaunchDaemon plist。
     /// - Note: 不设置 `RunAtLoad`，平时无常驻后台进程；连接 Socket 时由 `launchd` 瞬时拉起并在空闲后自动退出。
     public static func launchDaemonPlistXML(
+        authorizedUID: uid_t,
         label: String = Self.label,
         helperPath: String = Self.installedHelperPath,
         socketPath: String = Self.socketPath,
@@ -39,6 +49,7 @@ public enum FanHelperProtocol {
             <array>
                 <string>\(xmlEscape(helperPath))</string>
                 <string>--daemon</string>
+                <string>\(authorizedUID)</string>
             </array>
             <key>Sockets</key>
             <dict>
@@ -46,8 +57,10 @@ public enum FanHelperProtocol {
                 <dict>
                     <key>SockPathName</key>
                     <string>\(xmlEscape(socketPath))</string>
+                    <key>SockPathOwner</key>
+                    <integer>\(authorizedUID)</integer>
                     <key>SockPathMode</key>
-                    <integer>438</integer>
+                    <integer>\(socketMode)</integer>
                 </dict>
             </dict>
             <key>StandardErrorPath</key>

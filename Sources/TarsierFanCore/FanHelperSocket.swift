@@ -147,6 +147,7 @@ public final class FanHelperSocketServer {
     public typealias CommandExecutor = (FanHelperCommand) -> Result<Void, SMCWriteError>
 
     private let listeningFDs: [Int32]
+    private let authorizedUID: uid_t
     private let ownsFDs: Bool
     private let boundSocketPath: String?
     private let idleTimeoutMs: Int32
@@ -155,6 +156,7 @@ public final class FanHelperSocketServer {
 
     public init(
         listeningFDs: [Int32],
+        authorizedUID: uid_t,
         ownsFDs: Bool = false,
         boundSocketPath: String? = nil,
         idleTimeoutMs: Int32 = 15_000,
@@ -162,6 +164,7 @@ public final class FanHelperSocketServer {
         executor: @escaping CommandExecutor
     ) {
         self.listeningFDs = listeningFDs
+        self.authorizedUID = authorizedUID
         self.ownsFDs = ownsFDs
         self.boundSocketPath = boundSocketPath
         self.idleTimeoutMs = idleTimeoutMs
@@ -183,7 +186,7 @@ public final class FanHelperSocketServer {
     /// 创建绑定到指定路径的本地 Socket 服务端（主要用于单元测试与离线调试）。
     public static func bind(
         socketPath: String,
-        mode: mode_t = 0o600,
+        authorizedUID: uid_t = geteuid(),
         idleTimeoutMs: Int32 = 15_000,
         helperVersion: Int = FanHelperProtocol.helperVersion,
         executor: @escaping CommandExecutor
@@ -207,9 +210,8 @@ public final class FanHelperSocketServer {
             return nil
         }
 
-        _ = chmod(socketPath, mode)
-
-        guard Darwin.listen(fd, 16) == 0 else {
+        guard chmod(socketPath, FanHelperProtocol.socketMode) == 0,
+              Darwin.listen(fd, 16) == 0 else {
             close(fd)
             unlink(socketPath)
             return nil
@@ -217,6 +219,7 @@ public final class FanHelperSocketServer {
 
         return FanHelperSocketServer(
             listeningFDs: [fd],
+            authorizedUID: authorizedUID,
             ownsFDs: true,
             boundSocketPath: socketPath,
             idleTimeoutMs: idleTimeoutMs,
@@ -266,11 +269,11 @@ public final class FanHelperSocketServer {
         _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
         FanHelperSocketClient.applyTimeouts(fd: fd, seconds: 3.0)
 
-        // 校验本地对端身份：仅允许 root (0) 或常规本地登录用户 (uid >= 501)，拒绝系统服务账号（如 _www / nobody）
+        // 即使套接字权限被修改，也只接受系统返回的、与授权账户一致的对端身份。
         var euid: uid_t = 0
         var egid: gid_t = 0
-        guard getpeereid(fd, &euid, &egid) == 0, (euid == 0 || euid >= 501) else {
-            sendResponse(.error("Unauthorized client UID"), to: fd)
+        guard getpeereid(fd, &euid, &egid) == 0, euid == authorizedUID else {
+            sendResponse(.error(FanHelperProtocol.unauthorizedClient), to: fd)
             return
         }
 

@@ -25,7 +25,7 @@ private func installSignalHandlers() {
     signal(SIGPIPE, SIG_IGN)
 }
 
-private func runLaunchDaemon() -> Int32 {
+private func runLaunchDaemon(authorizedUID: uid_t) -> Int32 {
     installSignalHandlers()
 
     var fdsPtr: UnsafeMutablePointer<Int32>?
@@ -43,6 +43,7 @@ private func runLaunchDaemon() -> Int32 {
     let writer = SMCFanWriter()
     let server = FanHelperSocketServer(
         listeningFDs: fds,
+        authorizedUID: authorizedUID,
         ownsFDs: false,
         idleTimeoutMs: 15_000,
         helperVersion: FanHelperProtocol.helperVersion
@@ -59,7 +60,6 @@ private func runStandaloneSocketDaemon(socketPath: String) -> Int32 {
     let writer = SMCFanWriter()
     guard let server = FanHelperSocketServer.bind(
         socketPath: socketPath,
-        mode: 0o600,
         idleTimeoutMs: 15_000,
         helperVersion: FanHelperProtocol.helperVersion,
         executor: { command in
@@ -76,7 +76,7 @@ private func runStandaloneSocketDaemon(socketPath: String) -> Int32 {
 
 private func runCLI(arguments: [String]) -> Int32 {
     guard let first = arguments.first else {
-        fputs("Usage: TarsierFanHelper [--version | --daemon | auto [idx] | set-percent <pct> | set-rpm <idx> <rpm> | set-all-rpm <r0,r1>]\n", stderr)
+        fputs("Usage: TarsierFanHelper [--version | --daemon <uid> | auto [idx] | set-percent <pct> | set-rpm <idx> <rpm> | set-all-rpm <r0,r1>]\n", stderr)
         return 2
     }
 
@@ -85,7 +85,11 @@ private func runCLI(arguments: [String]) -> Int32 {
         print("\(FanHelperProtocol.helperVersion)")
         return 0
     case "--daemon":
-        return runLaunchDaemon()
+        guard let uid = FanHelperProtocol.daemonUID(arguments: arguments) else {
+            fputs("Missing or invalid authorized UID. Reinstall the fan helper.\n", stderr)
+            return 2
+        }
+        return runLaunchDaemon(authorizedUID: uid)
     case "--socket":
         guard arguments.count >= 2 else {
             fputs("Missing socket path after --socket\n", stderr)

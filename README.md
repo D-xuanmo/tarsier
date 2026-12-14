@@ -254,7 +254,8 @@ Tarsier uses macOS system frameworks directly and requires no third-party packag
 
 ## Permissions & Privacy
 
-- **Fan control helper**. With administrator approval, Tarsier installs a system-wide helper. `launchd` starts it on demand and it exits when idle. While the helper is available, adjusting fan speeds or choosing **Restore Auto & Quit** requires no further password prompts. Programs running under other regular local accounts can also send fan commands to the helper. Use **Settings → Fan Control Privileges** to update, repair or remove it. Choose **Revoke & Remove** before deleting the app.
+- **Fan control helper**. With administrator approval, Tarsier installs a system-wide helper. `launchd` starts it on demand and it exits when idle. Passwordless control is limited to the macOS account that requested authorization. Other programs running under that account can also use the helper. Other accounts need administrator approval for each adjustment. Authorizing a new account replaces the previous authorization.
+- **Update or remove the helper**. If you installed an older helper, go to **Settings → Fan Control Privileges** and choose **Update** or **Revoke & Remove**. Updating the app alone leaves the old helper's permissions in place. Remove the helper before deleting the app.
 - **System Protection**: Due to macOS SIP and standard user privileges, certain system processes only expose basic metadata, and system-level `LaunchDaemons` cannot be started or stopped directly without elevation.
 - **Local-First Privacy**: All telemetry and history records stay strictly on your Mac — no ads, no analytics, and no data upload. The only outbound network request is the optional update check against the public GitHub Releases API (which can be disabled in Settings).
 
