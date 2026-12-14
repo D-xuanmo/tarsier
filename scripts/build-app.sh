@@ -52,11 +52,26 @@ if [[ ! -f "${BIN_PATH}" ]]; then
     BIN_PATH="$(find "${ROOT_DIR}/.build" -type f -name "${APP_NAME}" -perm +111 | head -n 1)"
 fi
 
+HELPER_NAME="TarsierFanHelper"
+HELPER_BIN_PATH="${BIN_DIR}/${HELPER_NAME}"
+if [[ ! -f "${HELPER_BIN_PATH}" ]]; then
+    HELPER_BIN_PATH="${ROOT_DIR}/.build/${BUILD_CONFIG}/${HELPER_NAME}"
+fi
+if [[ ! -f "${HELPER_BIN_PATH}" ]]; then
+    HELPER_BIN_PATH="$(find "${ROOT_DIR}/.build" -type f -name "${HELPER_NAME}" -perm +111 | head -n 1 || true)"
+fi
+
 echo "==> Assembling ${APP_BUNDLE}..."
 rm -rf "${APP_BUNDLE}"
-mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources"
+mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Helpers" "${APP_BUNDLE}/Contents/Resources"
 
 cp "${BIN_PATH}" "${APP_BUNDLE}/Contents/MacOS/${APP_NAME}"
+if [[ -n "${HELPER_BIN_PATH}" && -f "${HELPER_BIN_PATH}" ]]; then
+    cp "${HELPER_BIN_PATH}" "${APP_BUNDLE}/Contents/Helpers/${HELPER_NAME}"
+    chmod 755 "${APP_BUNDLE}/Contents/Helpers/${HELPER_NAME}"
+else
+    echo "Warning: ${HELPER_NAME} binary not found; falling back to one-shot fan control." >&2
+fi
 cp "${ROOT_DIR}/Resources/Info.plist" "${APP_BUNDLE}/Contents/Info.plist"
 
 if [[ -n "${APP_VERSION}" ]]; then
@@ -75,6 +90,9 @@ fi
 
 if command -v codesign >/dev/null 2>&1; then
     SIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
+    if [[ -f "${APP_BUNDLE}/Contents/Helpers/${HELPER_NAME}" ]]; then
+        codesign --force --sign "${SIGN_IDENTITY}" "${APP_BUNDLE}/Contents/Helpers/${HELPER_NAME}" >/dev/null 2>&1 || true
+    fi
     codesign --force --deep --sign "${SIGN_IDENTITY}" "${APP_BUNDLE}" >/dev/null 2>&1 || true
 fi
 

@@ -1,5 +1,5 @@
 import Foundation
-import IOKit
+import TarsierFanCore
 
 enum FanControlPreset: String, CaseIterable, Identifiable {
     case auto = "auto"
@@ -38,64 +38,53 @@ enum FanControlResult: Sendable, Equatable {
     case failure(String)
 }
 
-/// 负责风扇转速写入：
-/// 1. 进程入口若带 `--smc-fan-control` 参数，直接以无界面 CLI 模式执行 AppleSMC 写入后退出；
-/// 2. 主应用界面通过 macOS 原生管理员授权弹窗按需调用自身 CLI 模式，无需常驻后台 root 守护进程。
+/// 持久化风扇调速助手的安装与运行状态。
+enum FanHelperStatus: Sendable, Equatable {
+    /// 尚未安装系统级调速助手
+    case notInstalled
+    /// 已安装且按需 Socket 正常响应（跨重启免密）
+    case installed(version: Int)
+    /// 已安装但协议版本较旧，建议更新
+    case needsUpdate(installedVersion: Int)
+    /// 文件存在但后台服务未加载或 Socket 不可达（如被用户在系统登录项中禁用）
+    case needsRepair
+
+    var isReady: Bool {
+        if case .installed = self { return true }
+        return false
+    }
+
+    var isInstalledOnDisk: Bool {
+        switch self {
+        case .notInstalled: return false
+        case .installed, .needsUpdate, .needsRepair: return true
+        }
+    }
+}
+
+/// 负责风扇转速写入与持久化免密助手管理：
+/// 1. 已安装 `com.tarsier.fanhelper` 按需 LaunchDaemon 时，直接通过本地 Unix Socket 毫秒级无感写入 AppleSMC（跨重启免密）；
+/// 2. 首次调节时通过一次原生管理员授权自动安装极简独立 Helper，后续调节与退出恢复自动不再弹窗；
+/// 3. 保留 `--smc-fan-control` 自身 CLI 模式作为兜底（如开发态缺失 Helper 二进制或退出时未安装助手的场景）。
 enum FanControlService {
     static let cliFlag = "--smc-fan-control"
 
-    // MARK: - CLI Entry Point (Runs as root via administrator privileges)
+    // MARK: - CLI Fallback Entry Point
 
     /// 若命令行包含 `--smc-fan-control`，执行完写入逻辑后返回退出码；否则返回 `nil` 走正常 GUI 启动流程。
     static func handleCLIIfNeeded(arguments: [String] = CommandLine.arguments) -> Int32? {
         guard let idx = arguments.firstIndex(of: cliFlag) else { return nil }
         let subArgs = Array(arguments[(idx + 1)...])
-        guard let action = subArgs.first else {
-            fputs("Missing fan control subcommand.\n", stderr)
+        guard let command = FanHelperCommand.decode(arguments: subArgs) else {
+            fputs("Invalid fan control arguments.\n", stderr)
             return 2
         }
-
+        if command == .ping {
+            print("OK \(FanHelperProtocol.helperVersion)")
+            return 0
+        }
         let writer = SMCFanWriter()
-        let result: Result<Void, SMCWriteError>
-        switch action {
-        case "auto":
-            if subArgs.count >= 2, let fanIndex = Int(subArgs[1]) {
-                result = writer.setAuto(fanIndex: fanIndex)
-            } else {
-                result = writer.setAllAuto()
-            }
-        case "set-percent":
-            guard subArgs.count >= 2, let pct = Double(subArgs[1]), pct.isFinite else {
-                fputs("Invalid percent argument.\n", stderr)
-                return 2
-            }
-            result = writer.setAllPercent(pct)
-        case "set-rpm":
-            guard subArgs.count >= 3,
-                  let fanIndex = Int(subArgs[1]),
-                  let rpm = Double(subArgs[2]),
-                  rpm.isFinite else {
-                fputs("Invalid set-rpm arguments.\n", stderr)
-                return 2
-            }
-            result = writer.setManualRPM(fanIndex: fanIndex, targetRPM: rpm)
-        case "set-all-rpm":
-            guard subArgs.count >= 2 else {
-                fputs("Missing rpm list argument.\n", stderr)
-                return 2
-            }
-            let rpms = subArgs[1].split(separator: ",").compactMap { Double($0) }
-            guard !rpms.isEmpty else {
-                fputs("Invalid rpm list.\n", stderr)
-                return 2
-            }
-            result = writer.setAllManualRPMs(rpms)
-        default:
-            fputs("Unknown subcommand: \(action)\n", stderr)
-            return 2
-        }
-
-        switch result {
+        switch writer.execute(command) {
         case .success:
             return 0
         case .failure(let err):
@@ -104,78 +93,305 @@ enum FanControlService {
         }
     }
 
-    // MARK: - GUI Privileged Invoker
+    // MARK: - Helper Status & Discovery
+
+    static func bundledHelperPath(
+        bundleURL: URL = Bundle.main.bundleURL,
+        executablePath: String? = Bundle.main.executablePath ?? CommandLine.arguments.first
+    ) -> String? {
+        let fm = FileManager.default
+        var candidates: [String] = [
+            bundleURL
+                .appendingPathComponent("Contents/Helpers/\(FanHelperProtocol.bundledHelperName)")
+                .path
+        ]
+        if let exe = executablePath, !exe.isEmpty {
+            let sibling = URL(fileURLWithPath: exe)
+                .deletingLastPathComponent()
+                .appendingPathComponent(FanHelperProtocol.bundledHelperName)
+                .path
+            candidates.append(sibling)
+        }
+        return candidates.first { fm.isExecutableFile(atPath: $0) }
+    }
+
+    static func checkHelperStatusSync(
+        helperPath: String = FanHelperProtocol.installedHelperPath,
+        plistPath: String = FanHelperProtocol.launchDaemonPlistPath,
+        socketPath: String = FanHelperProtocol.socketPath
+    ) -> FanHelperStatus {
+        let fm = FileManager.default
+        let hasBinary = fm.fileExists(atPath: helperPath)
+        let hasPlist = fm.fileExists(atPath: plistPath)
+        guard hasBinary || hasPlist else {
+            return .notInstalled
+        }
+        guard hasBinary, hasPlist else {
+            return .needsRepair
+        }
+        switch FanHelperSocketClient.send(.ping, socketPath: socketPath, timeoutSeconds: 1.5) {
+        case .success(.ok(let version)):
+            if version >= FanHelperProtocol.helperVersion {
+                return .installed(version: version)
+            }
+            return .needsUpdate(installedVersion: version)
+        case .success(.error), .failure:
+            return .needsRepair
+        }
+    }
+
+    static func queryHelperStatus() async -> FanHelperStatus {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: checkHelperStatusSync())
+            }
+        }
+    }
+
+    // MARK: - GUI Fan Control Actions
 
     @MainActor
     static func restoreAllAuto() async -> FanControlResult {
-        let prompt = L10n.t(
+        let fallbackPrompt = L10n.t(
             "Tarsier 需要管理员权限，将风扇恢复为 macOS 系统自动温控。",
             "Tarsier needs administrator privileges to restore automatic macOS fan control."
         )
-        return await runPrivileged(cliArgs: ["auto"], prompt: prompt)
+        let installPrompt = installPromptForFirstUse()
+        return await runCommand(.autoAll, installPrompt: installPrompt, fallbackPrompt: fallbackPrompt)
     }
 
     @MainActor
     static func restoreFanAuto(index: Int) async -> FanControlResult {
-        let prompt = L10n.t(
+        let fallbackPrompt = L10n.t(
             "Tarsier 需要管理员权限，将风扇 \(index + 1) 恢复为系统自动温控。",
             "Tarsier needs administrator privileges to restore Fan \(index + 1) to automatic control."
         )
-        return await runPrivileged(cliArgs: ["auto", "\(index)"], prompt: prompt)
+        let installPrompt = installPromptForFirstUse()
+        return await runCommand(.autoFan(index: index), installPrompt: installPrompt, fallbackPrompt: fallbackPrompt)
     }
 
     @MainActor
     static func setAllPercent(_ percent: Double) async -> FanControlResult {
         let clamped = min(100, max(0, Int(round(percent))))
-        let prompt = L10n.t(
+        let fallbackPrompt = L10n.t(
             "Tarsier 需要管理员权限，将风扇转速调整至 \(clamped)% 档位。",
             "Tarsier needs administrator privileges to set fan speed to \(clamped)%."
         )
-        return await runPrivileged(cliArgs: ["set-percent", "\(clamped)"], prompt: prompt)
+        let installPrompt = installPromptForFirstUse()
+        return await runCommand(.setAllPercent(Double(clamped)), installPrompt: installPrompt, fallbackPrompt: fallbackPrompt)
     }
 
     @MainActor
     static func setFanRPM(index: Int, rpm: Double) async -> FanControlResult {
         let rounded = Int(round(max(0, rpm)))
-        let prompt = L10n.t(
+        let fallbackPrompt = L10n.t(
             "Tarsier 需要管理员权限，将风扇 \(index + 1) 目标转速设为 \(rounded) RPM。",
             "Tarsier needs administrator privileges to set Fan \(index + 1) target speed to \(rounded) RPM."
         )
-        return await runPrivileged(cliArgs: ["set-rpm", "\(index)", "\(rounded)"], prompt: prompt)
+        let installPrompt = installPromptForFirstUse()
+        return await runCommand(.setFanRPM(index: index, rpm: Double(rounded)), installPrompt: installPrompt, fallbackPrompt: fallbackPrompt)
     }
 
     @MainActor
     static func setAllFanRPMs(_ rpms: [Double]) async -> FanControlResult {
-        let list = rpms.map { "\(Int(round(max(0, $0))))" }.joined(separator: ",")
-        let prompt = L10n.t(
+        let fallbackPrompt = L10n.t(
             "Tarsier 需要管理员权限以应用自定义风扇转速。",
             "Tarsier needs administrator privileges to apply custom fan speeds."
         )
-        return await runPrivileged(cliArgs: ["set-all-rpm", list], prompt: prompt)
+        let installPrompt = installPromptForFirstUse()
+        return await runCommand(.setAllFanRPMs(rpms), installPrompt: installPrompt, fallbackPrompt: fallbackPrompt)
     }
 
-    /// 退出应用时同步调用（供 `applicationShouldTerminate` 使用）
+    /// 退出应用时同步调用（供 `applicationShouldTerminate` 使用）：
+    /// 若已安装免密助手，则直接通过 Socket 静默恢复系统自动温控，不弹密码框；
+    /// 若尚未安装助手，则走单次提权恢复（不在退出流程中静默安装系统服务）。
     static func restoreAllAutoBlocking(prompt: String) -> FanControlResult {
-        runPrivilegedSync(cliArgs: ["auto"], prompt: prompt)
+        switch FanHelperSocketClient.send(.autoAll, timeoutSeconds: 4.0) {
+        case .success(.ok):
+            return .success
+        case .success(.error(let msg)):
+            return .failure(msg)
+        case .failure:
+            return runOneShotPrivilegedSync(command: .autoAll, prompt: prompt)
+        }
     }
 
-    private static func runPrivileged(cliArgs: [String], prompt: String) async -> FanControlResult {
-        await withCheckedContinuation { continuation in
+    // MARK: - Explicit Install / Uninstall (Settings)
+
+    @MainActor
+    static func installPersistentHelper() async -> FanControlResult {
+        let prompt = L10n.t(
+            "Tarsier 需要管理员权限，一次性安装免密风扇调速助手。授权后，调节风扇转速及退出恢复自动温控均无需再次输入密码。",
+            "Tarsier needs administrator privileges to install the fan control helper once. Future fan adjustments and restoring automatic control will no longer ask for your password."
+        )
+        return await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
-                let res = runPrivilegedSync(cliArgs: cliArgs, prompt: prompt)
+                let res = installHelperSync(andExecute: nil, prompt: prompt)
                 continuation.resume(returning: res)
             }
         }
     }
 
-    private static func runPrivilegedSync(cliArgs: [String], prompt: String) -> FanControlResult {
+    @MainActor
+    static func uninstallPersistentHelper() async -> FanControlResult {
+        let prompt = L10n.t(
+            "Tarsier 需要管理员权限，撤销并移除免密风扇调速助手。",
+            "Tarsier needs administrator privileges to revoke and remove the fan control helper."
+        )
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let res = uninstallHelperSync(prompt: prompt)
+                continuation.resume(returning: res)
+            }
+        }
+    }
+
+    // MARK: - Internal Execution Pipeline
+
+    @MainActor
+    private static func installPromptForFirstUse() -> String {
+        L10n.t(
+            "Tarsier 需要管理员权限，一次性安装免密风扇调速助手。授权后，后续调节转速及退出恢复自动均无需再输密码。",
+            "Tarsier needs administrator privileges to install the fan control helper once. Future fan adjustments and restoring auto mode will not prompt again."
+        )
+    }
+
+    private static func runCommand(
+        _ command: FanHelperCommand,
+        installPrompt: String,
+        fallbackPrompt: String
+    ) async -> FanControlResult {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let res = executeCommandSync(command, installPrompt: installPrompt, fallbackPrompt: fallbackPrompt)
+                continuation.resume(returning: res)
+            }
+        }
+    }
+
+    private static func executeCommandSync(
+        _ command: FanHelperCommand,
+        installPrompt: String,
+        fallbackPrompt: String
+    ) -> FanControlResult {
+        // 1. 优先尝试已安装的持久化免密助手（零弹窗、毫秒级响应）
+        switch FanHelperSocketClient.send(command, timeoutSeconds: 4.0) {
+        case .success(.ok):
+            return .success
+        case .success(.error(let msg)):
+            return .failure(msg)
+        case .failure:
+            break
+        }
+
+        // 2. 助手尚未安装或服务需修复：若存在打包的 Helper 二进制，则一次性授权安装并立即执行本次指令
+        if bundledHelperPath() != nil {
+            return installHelperSync(andExecute: command, prompt: installPrompt)
+        }
+
+        // 3. 极端兜底：走主程序 CLI 一次性提权
+        return runOneShotPrivilegedSync(command: command, prompt: fallbackPrompt)
+    }
+
+    static func buildInstallShellCommand(
+        bundledHelperPath: String,
+        tempPlistPath: String,
+        executeCommand: FanHelperCommand?
+    ) -> String {
+        let label = FanHelperProtocol.label
+        let helperDir = FanHelperProtocol.installedHelperDir
+        let helperDst = FanHelperProtocol.installedHelperPath
+        let daemonDir = FanHelperProtocol.launchDaemonsDir
+        let plistDst = FanHelperProtocol.launchDaemonPlistPath
+        let sockPath = FanHelperProtocol.socketPath
+
+        var statements: [String] = [
+            "set -e",
+            "/bin/mkdir -p \(shellQuote(helperDir)) \(shellQuote(daemonDir))",
+            "if /bin/launchctl print system/\(label) >/dev/null 2>&1; then /bin/launchctl bootout system/\(label) >/dev/null 2>&1 || true; i=0; while /bin/launchctl print system/\(label) >/dev/null 2>&1 && [ $i -lt 20 ]; do /bin/sleep 0.1; i=$((i+1)); done; fi",
+            "/bin/rm -f \(shellQuote(sockPath))",
+            "/usr/bin/install -o root -g wheel -m 755 \(shellQuote(bundledHelperPath)) \(shellQuote(helperDst))",
+            "(/usr/bin/xattr -d com.apple.quarantine \(shellQuote(helperDst)) >/dev/null 2>&1 || true)",
+            "/usr/bin/install -o root -g wheel -m 644 \(shellQuote(tempPlistPath)) \(shellQuote(plistDst))",
+            "(/bin/launchctl enable system/\(label) >/dev/null 2>&1 || true)",
+            "(/bin/launchctl bootstrap system \(shellQuote(plistDst)) || (/bin/sleep 0.3 && /bin/launchctl bootstrap system \(shellQuote(plistDst))))"
+        ]
+
+        if let cmd = executeCommand {
+            let cmdParts = ([helperDst] + cmd.cliArguments).map(shellQuote).joined(separator: " ")
+            statements.append(cmdParts)
+        }
+
+        return statements.joined(separator: "; ")
+    }
+
+    static func buildUninstallShellCommand() -> String {
+        let label = FanHelperProtocol.label
+        let statements: [String] = [
+            "(/bin/launchctl bootout system/\(label) >/dev/null 2>&1 || true)",
+            "/bin/rm -f \(shellQuote(FanHelperProtocol.launchDaemonPlistPath)) \(shellQuote(FanHelperProtocol.installedHelperPath)) \(shellQuote(FanHelperProtocol.socketPath)) \(shellQuote(FanHelperProtocol.logPath))"
+        ]
+        return statements.joined(separator: "; ")
+    }
+
+    private static func installHelperSync(andExecute command: FanHelperCommand?, prompt: String) -> FanControlResult {
+        guard let helperSrc = bundledHelperPath() else {
+            return .failure("Bundled \(FanHelperProtocol.bundledHelperName) binary not found")
+        }
+
+        let stagingDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tarsier-fanhelper-install-\(UUID().uuidString)", isDirectory: true)
+        let stagedHelperURL = stagingDir.appendingPathComponent(FanHelperProtocol.bundledHelperName)
+        let stagedPlistURL = stagingDir.appendingPathComponent("com.tarsier.fanhelper.plist")
+        defer { try? FileManager.default.removeItem(at: stagingDir) }
+
+        do {
+            try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+            // 先由主进程复制到非 TCC 受限的临时目录，避免应用位于桌面/下载目录时 root 提权脚本读取 bundle 触发权限拦截
+            try FileManager.default.copyItem(at: URL(fileURLWithPath: helperSrc), to: stagedHelperURL)
+            try FanHelperProtocol.launchDaemonPlistXML().write(to: stagedPlistURL, atomically: true, encoding: .utf8)
+        } catch {
+            return .failure("Failed to stage fan helper files: \(error.localizedDescription)")
+        }
+
+        let shellCmd = buildInstallShellCommand(
+            bundledHelperPath: stagedHelperURL.path,
+            tempPlistPath: stagedPlistURL.path,
+            executeCommand: command
+        )
+        let installResult = runPrivilegedShellSync(shellCmd, prompt: prompt)
+        guard installResult == .success else {
+            return installResult
+        }
+
+        // 若是设置页显式安装（未附带调速指令），等待 launchd 激活 Socket 并做一次 ping 校验
+        if command == nil {
+            for _ in 0..<12 {
+                if case .success(.ok) = FanHelperSocketClient.send(.ping, timeoutSeconds: 1.0) {
+                    return .success
+                }
+                Thread.sleep(forTimeInterval: 0.1)
+            }
+            return .failure("Helper installed, but background daemon socket did not respond. Please allow Tarsier in System Settings → Login Items.")
+        }
+        return .success
+    }
+
+    private static func uninstallHelperSync(prompt: String) -> FanControlResult {
+        runPrivilegedShellSync(buildUninstallShellCommand(), prompt: prompt)
+    }
+
+    private static func runOneShotPrivilegedSync(command: FanHelperCommand, prompt: String) -> FanControlResult {
         let exePath = Bundle.main.executablePath ?? CommandLine.arguments.first ?? ""
         guard !exePath.isEmpty, FileManager.default.isExecutableFile(atPath: exePath) else {
             return .failure("Executable path unavailable")
         }
-
-        let shellParts = ([exePath, cliFlag] + cliArgs).map(shellQuote)
+        let shellParts = ([exePath, cliFlag] + command.cliArguments).map(shellQuote)
         let shellCmd = shellParts.joined(separator: " ")
+        return runPrivilegedShellSync(shellCmd, prompt: prompt)
+    }
+
+    private static func runPrivilegedShellSync(_ shellCmd: String, prompt: String) -> FanControlResult {
         let appleScript = "do shell script \"\(escapeAppleScript(shellCmd))\" with prompt \"\(escapeAppleScript(prompt))\" with administrator privileges"
 
         let proc = Process()
@@ -203,7 +419,7 @@ enum FanControlService {
         if errText.contains("-128") || errText.localizedCaseInsensitiveContains("User canceled") || errText.contains("用户已取消") {
             return .cancelled
         }
-        return .failure(errText.isEmpty ? "SMC write failed (exit \(proc.terminationStatus))" : errText)
+        return .failure(errText.isEmpty ? "Privileged command failed (exit \(proc.terminationStatus))" : errText)
     }
 
     private static func shellQuote(_ arg: String) -> String {
@@ -217,320 +433,60 @@ enum FanControlService {
     }
 }
 
-// MARK: - Low-Level AppleSMC Fan Writer (Used Exclusively in Root CLI Mode)
+/// 独立可观察的风扇免密助手状态管理器（供设置页与风扇卡片订阅，避免触发高频采样重绘）。
+@MainActor
+final class FanHelperManager: ObservableObject {
+    static let shared = FanHelperManager()
 
-private struct SMCWriteError: Error {
-    let message: String
-}
+    @Published private(set) var status: FanHelperStatus = .notInstalled
+    @Published private(set) var isBusy: Bool = false
 
-private final class SMCFanWriter {
-    private struct SMCKeyData {
-        var key: UInt32 = 0
-        var versMajor: UInt8 = 0
-        var versMinor: UInt8 = 0
-        var versBuild: UInt8 = 0
-        var versReserved: UInt8 = 0
-        var versRelease: UInt16 = 0
-        var padVers: UInt16 = 0
-        var pLimitVersion: UInt16 = 0
-        var pLimitLength: UInt16 = 0
-        var cpuPLimit: UInt32 = 0
-        var gpuPLimit: UInt32 = 0
-        var memPLimit: UInt32 = 0
-        var dataSize: UInt32 = 0
-        var dataType: UInt32 = 0
-        var dataAttributes: UInt8 = 0
-        var padInfo1: UInt8 = 0
-        var padInfo2: UInt8 = 0
-        var padInfo3: UInt8 = 0
-        var result: UInt8 = 0
-        var status: UInt8 = 0
-        var data8: UInt8 = 0
-        var padData: UInt8 = 0
-        var data32: UInt32 = 0
-        var bytes: (
-            UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
-            UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
-            UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
-            UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8
-        ) = (
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
-        )
-    }
+    private init() {}
 
-    private struct KeySpec {
-        let key: UInt32
-        let size: UInt32
-        let typeCode: UInt32
-        let type: String
-    }
-
-    private var conn: io_connect_t = 0
-
-    deinit {
-        if conn != 0 {
-            IOServiceClose(conn)
-            conn = 0
-        }
-    }
-
-    private func openSMC() -> Result<Void, SMCWriteError> {
-        if conn != 0 { return .success(()) }
-        guard let matching = IOServiceMatching("AppleSMC") else {
-            return .failure(SMCWriteError(message: "Unable to create AppleSMC matching dictionary"))
-        }
-        let svc = IOServiceGetMatchingService(kIOMainPortDefault, matching)
-        guard svc != 0 else {
-            return .failure(SMCWriteError(message: "AppleSMC service not found"))
-        }
-        defer { IOObjectRelease(svc) }
-        var c: io_connect_t = 0
-        let kr = IOServiceOpen(svc, mach_task_self_, 0, &c)
-        guard kr == KERN_SUCCESS, c != 0 else {
-            return .failure(SMCWriteError(message: "IOServiceOpen(AppleSMC) failed: \(kr)"))
-        }
-        conn = c
-        return .success(())
-    }
-
-    private static func fourCC(_ s: String) -> UInt32 {
-        var r: UInt32 = 0
-        for b in s.utf8.prefix(4) { r = (r << 8) | UInt32(b) }
-        return r
-    }
-
-    private static func fourCCStr(_ v: UInt32) -> String {
-        let bytes: [UInt8] = [
-            UInt8((v >> 24) & 0xff),
-            UInt8((v >> 16) & 0xff),
-            UInt8((v >> 8) & 0xff),
-            UInt8(v & 0xff)
-        ]
-        return String(bytes: bytes, encoding: .ascii) ?? "????"
-    }
-
-    private func callSMC(_ input: SMCKeyData) -> (kern_return_t, SMCKeyData) {
-        var inp = input
-        var out = SMCKeyData()
-        let inSize = MemoryLayout<SMCKeyData>.stride
-        var outSize = MemoryLayout<SMCKeyData>.stride
-        let kr = IOConnectCallStructMethod(conn, 2, &inp, inSize, &out, &outSize)
-        return (kr, out)
-    }
-
-    private func getKeyInfo(_ keyStr: String) -> KeySpec? {
-        var inp = SMCKeyData()
-        inp.key = Self.fourCC(keyStr)
-        inp.data8 = 9 // kSMCGetKeyInfo
-        let (kr, out) = callSMC(inp)
-        guard kr == KERN_SUCCESS, out.result == 0, out.dataSize > 0, out.dataSize <= 32 else { return nil }
-        return KeySpec(key: inp.key, size: out.dataSize, typeCode: out.dataType, type: Self.fourCCStr(out.dataType))
-    }
-
-    private func readBytes(_ spec: KeySpec) -> [UInt8]? {
-        var inp = SMCKeyData()
-        inp.key = spec.key
-        inp.dataSize = spec.size
-        inp.data8 = 5 // kSMCReadKey
-        let (kr, out) = callSMC(inp)
-        guard kr == KERN_SUCCESS, out.result == 0 else { return nil }
-        return withUnsafeBytes(of: out.bytes) { Array($0.prefix(Int(spec.size))) }
-    }
-
-    private func writeBytes(_ spec: KeySpec, payload: [UInt8]) -> Result<Void, SMCWriteError> {
-        guard payload.count >= Int(spec.size) else {
-            return .failure(SMCWriteError(message: "Payload size mismatch for \(Self.fourCCStr(spec.key))"))
-        }
-        var inp = SMCKeyData()
-        inp.key = spec.key
-        inp.dataSize = spec.size
-        inp.dataType = spec.typeCode
-        inp.data8 = 6 // kSMCWriteKey
-        withUnsafeMutableBytes(of: &inp.bytes) { buf in
-            for i in 0..<Int(spec.size) {
-                buf[i] = payload[i]
+    func refreshStatus() {
+        Task { @MainActor in
+            let next = await FanControlService.queryHelperStatus()
+            if self.status != next {
+                self.status = next
             }
         }
-        let (kr, out) = callSMC(inp)
-        guard kr == KERN_SUCCESS, out.result == 0 else {
-            return .failure(SMCWriteError(message: "SMC write \(Self.fourCCStr(spec.key)) failed (kr=\(kr), result=\(out.result))"))
-        }
-        return .success(())
     }
 
-    private func decodeNumeric(_ spec: KeySpec) -> Double? {
-        guard let bytes = readBytes(spec) else { return nil }
-        switch spec.type {
-        case "flt ":
-            guard bytes.count >= 4 else { return nil }
-            let bits = UInt32(bytes[0]) | (UInt32(bytes[1]) << 8) | (UInt32(bytes[2]) << 16) | (UInt32(bytes[3]) << 24)
-            let v = Double(Float(bitPattern: bits))
-            return v.isFinite ? v : nil
-        case "fpe2":
-            guard bytes.count >= 2 else { return nil }
-            return Double((UInt16(bytes[0]) << 8) | UInt16(bytes[1])) / 4.0
-        case "ui8 ":
-            guard bytes.count >= 1 else { return nil }
-            return Double(bytes[0])
-        case "ui16":
-            guard bytes.count >= 2 else { return nil }
-            return Double((UInt16(bytes[0]) << 8) | UInt16(bytes[1]))
-        default:
-            return nil
-        }
-    }
-
-    private func encodeNumeric(_ value: Double, spec: KeySpec) -> [UInt8]? {
-        switch spec.type {
-        case "flt ":
-            guard spec.size == 4 else { return nil }
-            let bits = Float(value).bitPattern
-            return [
-                UInt8(bits & 0xff),
-                UInt8((bits >> 8) & 0xff),
-                UInt8((bits >> 16) & 0xff),
-                UInt8((bits >> 24) & 0xff)
-            ]
-        case "fpe2":
-            guard spec.size == 2 else { return nil }
-            let raw = UInt16(min(65535, max(0, Int(round(value * 4.0)))))
-            return [UInt8((raw >> 8) & 0xff), UInt8(raw & 0xff)]
-        case "ui8 ":
-            guard spec.size == 1 else { return nil }
-            let raw = UInt8(min(255, max(0, Int(round(value)))))
-            return [raw]
-        case "ui16":
-            guard spec.size == 2 else { return nil }
-            let raw = UInt16(min(65535, max(0, Int(round(value)))))
-            return [UInt8((raw >> 8) & 0xff), UInt8(raw & 0xff)]
-        default:
-            return nil
-        }
-    }
-
-    private func fanCount() -> Int {
-        guard let spec = getKeyInfo("FNum"), let v = decodeNumeric(spec) else { return 0 }
-        return min(8, max(0, Int(round(v))))
-    }
-
-    private func fanBounds(index: Int) -> (minRPM: Double, maxRPM: Double) {
-        let minVal = getKeyInfo("F\(index)Mn").flatMap(decodeNumeric) ?? 1000.0
-        let maxVal = getKeyInfo("F\(index)Mx").flatMap(decodeNumeric) ?? 6000.0
-        let safeMin = max(500.0, minVal)
-        let safeMax = max(safeMin, min(12000.0, maxVal))
-        return (safeMin, safeMax)
-    }
-
-    private func setThermalUnlockIfPresent(_ unlocked: Bool) {
-        guard let ftstSpec = getKeyInfo("Ftst"),
-              let payload = encodeNumeric(unlocked ? 1.0 : 0.0, spec: ftstSpec) else {
-            return
-        }
-        _ = writeBytes(ftstSpec, payload: payload)
-    }
-
-    private func setMode(fanIndex: Int, manual: Bool) -> Result<Void, SMCWriteError> {
-        if let mdSpec = getKeyInfo("F\(fanIndex)Md") {
-            guard let payload = encodeNumeric(manual ? 1.0 : 0.0, spec: mdSpec) else {
-                return .failure(SMCWriteError(message: "Unsupported F\(fanIndex)Md type: \(mdSpec.type)"))
+    func installOrRepair(feedback: (@MainActor (String) -> Void)? = nil) {
+        guard !isBusy else { return }
+        isBusy = true
+        Task { @MainActor in
+            let result = await FanControlService.installPersistentHelper()
+            let updatedStatus = await FanControlService.queryHelperStatus()
+            self.status = updatedStatus
+            self.isBusy = false
+            switch result {
+            case .success:
+                feedback?(L10n.t("已启用免密风扇调速，后续调节无需再输密码", "Passwordless fan control enabled"))
+            case .cancelled:
+                break
+            case .failure(let msg):
+                feedback?(L10n.t("授权安装失败：\(msg)", "Helper setup failed: \(msg)"))
             }
-            return writeBytes(mdSpec, payload: payload)
         }
-        if let fsSpec = getKeyInfo("FS! ") {
-            let currentMask = Int(round(decodeNumeric(fsSpec) ?? 0))
-            let bit = 1 << fanIndex
-            let nextMask = manual ? (currentMask | bit) : (currentMask & ~bit)
-            guard let payload = encodeNumeric(Double(nextMask), spec: fsSpec) else {
-                return .failure(SMCWriteError(message: "Unsupported FS! type: \(fsSpec.type)"))
+    }
+
+    func uninstall(feedback: (@MainActor (String) -> Void)? = nil) {
+        guard !isBusy else { return }
+        isBusy = true
+        Task { @MainActor in
+            let result = await FanControlService.uninstallPersistentHelper()
+            let updatedStatus = await FanControlService.queryHelperStatus()
+            self.status = updatedStatus
+            self.isBusy = false
+            switch result {
+            case .success:
+                feedback?(L10n.t("已撤销并移除风扇调速助手", "Fan control helper revoked and removed"))
+            case .cancelled:
+                break
+            case .failure(let msg):
+                feedback?(L10n.t("移除失败：\(msg)", "Helper removal failed: \(msg)"))
             }
-            return writeBytes(fsSpec, payload: payload)
         }
-        return .failure(SMCWriteError(message: "Fan mode SMC key not supported on this Mac"))
-    }
-
-    private func writeTargetRPM(fanIndex: Int, rpm: Double) -> Result<Void, SMCWriteError> {
-        guard let tgSpec = getKeyInfo("F\(fanIndex)Tg") else {
-            return .failure(SMCWriteError(message: "F\(fanIndex)Tg key not found"))
-        }
-        let (minRPM, maxRPM) = fanBounds(index: fanIndex)
-        let clamped = min(maxRPM, max(minRPM, rpm))
-        guard let payload = encodeNumeric(clamped, spec: tgSpec) else {
-            return .failure(SMCWriteError(message: "Unsupported F\(fanIndex)Tg type: \(tgSpec.type)"))
-        }
-        return writeBytes(tgSpec, payload: payload)
-    }
-
-    func setManualRPM(fanIndex: Int, targetRPM: Double) -> Result<Void, SMCWriteError> {
-        if case .failure(let e) = openSMC() { return .failure(e) }
-        let count = fanCount()
-        guard fanIndex >= 0, fanIndex < count else {
-            return .failure(SMCWriteError(message: "Fan index \(fanIndex) out of range (count=\(count))"))
-        }
-        setThermalUnlockIfPresent(true)
-        if case .failure(let e) = setMode(fanIndex: fanIndex, manual: true) { return .failure(e) }
-        return writeTargetRPM(fanIndex: fanIndex, rpm: targetRPM)
-    }
-
-    func setAllPercent(_ percent: Double) -> Result<Void, SMCWriteError> {
-        if case .failure(let e) = openSMC() { return .failure(e) }
-        let count = fanCount()
-        guard count > 0 else {
-            return .failure(SMCWriteError(message: "No physical fans detected"))
-        }
-        let ratio = min(1.0, max(0.0, percent / 100.0))
-        setThermalUnlockIfPresent(true)
-        for idx in 0..<count {
-            let (minRPM, maxRPM) = fanBounds(index: idx)
-            let target = minRPM + (maxRPM - minRPM) * ratio
-            if case .failure(let e) = setMode(fanIndex: idx, manual: true) { return .failure(e) }
-            if case .failure(let e) = writeTargetRPM(fanIndex: idx, rpm: target) { return .failure(e) }
-        }
-        return .success(())
-    }
-
-    func setAllManualRPMs(_ rpms: [Double]) -> Result<Void, SMCWriteError> {
-        if case .failure(let e) = openSMC() { return .failure(e) }
-        let count = fanCount()
-        guard count > 0 else {
-            return .failure(SMCWriteError(message: "No physical fans detected"))
-        }
-        setThermalUnlockIfPresent(true)
-        for idx in 0..<min(count, rpms.count) {
-            if case .failure(let e) = setMode(fanIndex: idx, manual: true) { return .failure(e) }
-            if case .failure(let e) = writeTargetRPM(fanIndex: idx, rpm: rpms[idx]) { return .failure(e) }
-        }
-        return .success(())
-    }
-
-    func setAuto(fanIndex: Int) -> Result<Void, SMCWriteError> {
-        if case .failure(let e) = openSMC() { return .failure(e) }
-        let count = fanCount()
-        guard fanIndex >= 0, fanIndex < count else {
-            return .failure(SMCWriteError(message: "Fan index \(fanIndex) out of range (count=\(count))"))
-        }
-        if case .failure(let e) = setMode(fanIndex: fanIndex, manual: false) { return .failure(e) }
-        // 若所有风扇均已恢复自动，则释放 Ftst 锁
-        let anyManual = (0..<count).contains { idx in
-            if let mdSpec = getKeyInfo("F\(idx)Md"), let v = decodeNumeric(mdSpec) {
-                return Int(round(v)) != 0
-            }
-            return false
-        }
-        if !anyManual {
-            setThermalUnlockIfPresent(false)
-        }
-        return .success(())
-    }
-
-    func setAllAuto() -> Result<Void, SMCWriteError> {
-        if case .failure(let e) = openSMC() { return .failure(e) }
-        let count = fanCount()
-        guard count > 0 else { return .success(()) }
-        for idx in 0..<count {
-            if case .failure(let e) = setMode(fanIndex: idx, manual: false) { return .failure(e) }
-        }
-        setThermalUnlockIfPresent(false)
-        return .success(())
     }
 }

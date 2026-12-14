@@ -7,11 +7,28 @@ let package = Package(
         .macOS(.v13)
     ],
     products: [
-        .executable(name: "Tarsier", targets: ["Tarsier"])
+        .executable(name: "Tarsier", targets: ["Tarsier"]),
+        .executable(name: "TarsierFanHelper", targets: ["TarsierFanHelper"])
     ],
     targets: [
+        .target(
+            name: "TarsierFanCore",
+            path: "Sources/TarsierFanCore",
+            linkerSettings: [
+                .linkedFramework("IOKit")
+            ]
+        ),
+        .executableTarget(
+            name: "TarsierFanHelper",
+            dependencies: ["TarsierFanCore"],
+            path: "Sources/TarsierFanHelper",
+            linkerSettings: [
+                .linkedFramework("IOKit")
+            ]
+        ),
         .executableTarget(
             name: "Tarsier",
+            dependencies: ["TarsierFanCore"],
             path: "Sources/Tarsier",
             linkerSettings: [
                 .linkedFramework("AppKit"),
@@ -23,7 +40,7 @@ let package = Package(
         ),
         .testTarget(
             name: "TarsierTests",
-            dependencies: ["Tarsier"]
+            dependencies: ["Tarsier", "TarsierFanCore"]
         )
     ],
     swiftLanguageModes: [.v5]

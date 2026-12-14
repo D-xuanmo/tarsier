@@ -6,6 +6,7 @@ struct SettingsView: View {
     let monitor: SystemMonitor
     @ObservedObject var settings: AppSettings
     @ObservedObject private var updateManager = AppUpdateManager.shared
+    @ObservedObject private var fanHelper = FanHelperManager.shared
 
     @State private var dbSizeBytes: UInt64 = 0
     @State private var isRepoLinkHovered: Bool = false
@@ -210,7 +211,33 @@ struct SettingsView: View {
                     }
                 }
 
-                // MARK: - 3. 刷新频率与历史数据
+                // MARK: - 3. 风扇调速权限（一次授权、永久免密）
+                settingsSection(
+                    title: L10n.t("风扇调速权限", "Fan Control Privileges"),
+                    subtitle: L10n.t("安装独立按需调速助手后，调节转速与退出恢复自动温控均无需再次输入密码", "Install the on-demand helper once so fan adjustments and restoring auto mode never prompt again"),
+                    icon: "fanblades",
+                    accent: TarsierPalette.thermal
+                ) {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 7) {
+                                Text(L10n.t("免密风扇调速助手", "Passwordless Fan Helper"))
+                                    .font(.system(size: 12.5, weight: .medium))
+                                fanHelperStatusBadge
+                            }
+                            Text(fanHelperStatusSubtitle)
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
+
+                        Spacer(minLength: 12)
+
+                        fanHelperActionControls
+                    }
+                }
+
+                // MARK: - 4. 刷新频率与历史数据
                 settingsSection(
                     title: L10n.t("刷新与历史数据", "Refresh & History"),
                     subtitle: L10n.t("调整数据刷新频率与本地历史记录的保留时长", "Configure sampling interval and local history retention"),
@@ -529,7 +556,143 @@ struct SettingsView: View {
         }
         .onAppear {
             dbSizeBytes = monitor.historyStore.databaseFileSizeBytes
+            fanHelper.refreshStatus()
         }
+    }
+
+    // MARK: - Fan Helper Status Views
+
+    @ViewBuilder
+    private var fanHelperStatusBadge: some View {
+        switch fanHelper.status {
+        case .installed:
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(TarsierPalette.battery)
+                    .frame(width: 6, height: 6)
+                Text(L10n.t("已授权免密", "Authorized"))
+                    .font(.system(size: 10.5, weight: .semibold))
+            }
+            .foregroundStyle(TarsierPalette.battery)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 1.5)
+            .background(TarsierPalette.battery.opacity(0.13), in: Capsule())
+
+        case .notInstalled:
+            Text(L10n.t("未授权", "Not Installed"))
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 1.5)
+                .background(TarsierPalette.subtleSurface, in: Capsule())
+
+        case .needsUpdate:
+            Text(L10n.t("可更新", "Update Needed"))
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(TarsierPalette.warning)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 1.5)
+                .background(TarsierPalette.warningPillFill, in: Capsule())
+
+        case .needsRepair:
+            Text(L10n.t("需重新授权", "Needs Repair"))
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(TarsierPalette.warning)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 1.5)
+                .background(TarsierPalette.warningPillFill, in: Capsule())
+        }
+    }
+
+    private var fanHelperStatusSubtitle: String {
+        switch fanHelper.status {
+        case .installed:
+            return L10n.t(
+                "已就绪（按需唤醒，空闲自动退出，无后台常驻开销）；仅允许在硬件安全转速区间内写入 AppleSMC。",
+                "Active (on-demand launchd helper, exits when idle with zero background usage). Strictly limited to hardware-safe AppleSMC fan writes."
+            )
+        case .notInstalled:
+            return L10n.t(
+                "尚未安装，首次调节风扇时会自动提示授权一次，也可直接点击右侧预先授权。",
+                "Not installed yet. You will be prompted once on your first fan adjustment, or you can authorize now."
+            )
+        case .needsUpdate:
+            return L10n.t(
+                "检测到新版调速助手，建议更新以获得完整兼容支持。",
+                "A newer fan control helper is bundled. Update to stay compatible."
+            )
+        case .needsRepair:
+            return L10n.t(
+                "后台调速服务当前未响应（可能被系统登录项禁用或未加载），请重新授权修复或移除。",
+                "The background helper is not responding (it may be disabled in System Settings → Login Items). Repair or remove it."
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var fanHelperActionControls: some View {
+        if fanHelper.isBusy {
+            statusProgressPill(L10n.t("处理中...", "Working..."))
+        } else {
+            switch fanHelper.status {
+            case .notInstalled:
+                TarsierActionButton(
+                    L10n.t("授权免密调速", "Enable Passwordless"),
+                    systemImage: "checkmark.shield",
+                    variant: .primary(accent: TarsierPalette.accentSolid),
+                    size: .compact
+                ) {
+                    fanHelper.installOrRepair { msg in monitor.showToast(msg) }
+                }
+
+            case .installed:
+                revokeFanHelperButton
+
+            case .needsUpdate:
+                HStack(spacing: 6) {
+                    revokeFanHelperButton
+                    TarsierActionButton(
+                        L10n.t("更新助手", "Update"),
+                        systemImage: "arrow.clockwise",
+                        variant: .primary(accent: TarsierPalette.accentSolid),
+                        size: .compact
+                    ) {
+                        fanHelper.installOrRepair { msg in monitor.showToast(msg) }
+                    }
+                }
+
+            case .needsRepair:
+                HStack(spacing: 6) {
+                    revokeFanHelperButton
+                    TarsierActionButton(
+                        L10n.t("重新授权", "Repair"),
+                        systemImage: "wrench.and.screwdriver",
+                        variant: .primary(accent: TarsierPalette.accentSolid),
+                        size: .compact
+                    ) {
+                        fanHelper.installOrRepair { msg in monitor.showToast(msg) }
+                    }
+                }
+            }
+        }
+    }
+
+    private var revokeFanHelperButton: some View {
+        Button {
+            fanHelper.uninstall { msg in monitor.showToast(msg) }
+        } label: {
+            Label(L10n.t("撤销并移除", "Revoke & Remove"), systemImage: "trash")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(TarsierPalette.danger)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(TarsierPalette.dangerPillFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(TarsierPalette.dangerPillBorder, lineWidth: 0.75)
+                )
+        }
+        .buttonStyle(.plain)
     }
 
     // MARK: - Update Status Views

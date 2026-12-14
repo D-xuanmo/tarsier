@@ -307,6 +307,7 @@ final class SystemMonitor: ObservableObject {
         stop()
         // 启动时做一次完整轻扫初始化各项基础读数，不扫描全机端口/启动项/历史（按需懒加载）
         sampleNow(includeConnections: false, forceAll: true)
+        FanHelperManager.shared.refreshStatus()
         scheduleTimer()
     }
 
@@ -1411,6 +1412,7 @@ final class SystemMonitor: ObservableObject {
     }
 
     private func handleFanControlResult(_ result: FanControlResult, successMessage: String) {
+        FanHelperManager.shared.refreshStatus()
         switch result {
         case .success:
             showToast(successMessage)

@@ -46,6 +46,7 @@ private struct PerformanceContent: View {
     let monitor: SystemMonitor
     @ObservedObject var navigation: SystemMonitor.NavigationState
     @ObservedObject private var settings = AppSettings.shared
+    @ObservedObject private var fanHelper = FanHelperManager.shared
     let charts: PerformanceChartData
     @State private var hoveredTab: PerformanceSubTab? = nil
     @State private var cpuChartMode: CPUChartDisplayMode = .combined
@@ -2178,32 +2179,54 @@ private struct PerformanceContent: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(monitor.isUpdatingFanControl)
-                .help(L10n.t("通过系统管理员授权将全部风扇设为目标百分比（严格限制在硬件安全转速区间内）", "Requires admin authorization; clamps all fans safely within hardware min/max RPM"))
+                .help(
+                    fanHelper.status.isReady
+                        ? L10n.t("已启用免密调速，直接将全部风扇设为目标百分比（严格限制在硬件安全转速区间内）", "Passwordless helper active; clamps all fans safely within hardware min/max RPM")
+                        : L10n.t("首次调节需管理员授权安装调速助手，后续免密（严格限制在硬件安全转速区间内）", "First adjustment prompts once to install the helper; clamps all fans safely within hardware min/max RPM")
+                )
             }
 
             HStack(spacing: 5) {
-                Image(systemName: hasManual ? "exclamationmark.circle" : "lock.shield")
+                Image(systemName: hasManual ? "exclamationmark.circle" : (fanHelper.status.isReady ? "checkmark.shield" : "lock.shield"))
                     .font(.system(size: 10))
-                    .foregroundStyle(hasManual ? TarsierPalette.warning : .secondary)
+                    .foregroundStyle(hasManual ? TarsierPalette.warning : (fanHelper.status.isReady ? TarsierPalette.battery : .secondary))
                 Text(
                     hasManual
-                        ? L10n.t(
-                            "当前为手动固定转速，退出应用前会提示恢复系统自动温控。",
-                            "Manual fan speed is active. Tarsier will prompt to restore automatic control before quitting."
-                        )
-                        : (allFansIdle
+                        ? (fanHelper.status.isReady
                             ? L10n.t(
-                                "当前处于零转速静音状态，高负载时系统会自动起转；手动调节需管理员授权（支持 Touch ID），仅在硬件安全转速区间内生效。",
-                                "Fans are currently stopped for silent operation and will spin up under load. Manual adjustment requires admin auth (Touch ID) within hardware safe limits."
+                                "当前为手动固定转速（已免密授权），退出应用前会提示一键恢复系统自动温控。",
+                                "Manual fan speed is active (passwordless authorized). Tarsier will prompt to restore automatic control before quitting."
                             )
                             : L10n.t(
-                                "当前由 macOS 自动温控；手动调节需管理员授权（支持 Touch ID），仅在硬件安全转速区间内生效。",
-                                "Managed automatically by macOS. Manual adjustment requires admin auth (Touch ID) within hardware safe RPM limits."
+                                "当前为手动固定转速，退出应用前会提示恢复系统自动温控。",
+                                "Manual fan speed is active. Tarsier will prompt to restore automatic control before quitting."
                             ))
+                        : (fanHelper.status.isReady
+                            ? (allFansIdle
+                                ? L10n.t(
+                                    "当前处于零转速静音状态；已开启免密调速，后续调节与退出恢复自动均无需再输密码。",
+                                    "Fans are currently stopped for silent operation. Passwordless control is active for instant adjustments."
+                                )
+                                : L10n.t(
+                                    "当前由 macOS 自动温控；已开启免密调速，切换档位与退出恢复自动均无需再输密码（仅在硬件安全转速区间内生效）。",
+                                    "Managed automatically by macOS. Passwordless control is active within hardware safe RPM limits."
+                                ))
+                            : (allFansIdle
+                                ? L10n.t(
+                                    "当前处于零转速静音状态，高负载时系统会自动起转；首次手动调节需管理员授权安装调速助手，之后无需再输密码。",
+                                    "Fans are currently stopped and will spin up under load. First manual adjustment prompts once to install the helper; future adjustments are passwordless."
+                                )
+                                : L10n.t(
+                                    "当前由 macOS 自动温控；首次手动调节需管理员授权安装调速助手，授权后后续调节均无需再输密码。",
+                                    "Managed automatically by macOS. First manual adjustment prompts once to install the helper; future adjustments are passwordless."
+                                )))
                 )
                     .font(.system(size: 10.5))
                     .foregroundStyle(hasManual ? TarsierPalette.warning : .secondary)
             }
+        }
+        .onAppear {
+            fanHelper.refreshStatus()
         }
     }
 

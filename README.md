@@ -150,7 +150,7 @@ Use the selector at the top of Performance to view the last **2, 5, 10 or 30 min
 - **Network**: Per-adapter live upload/download speeds, packet rates, cumulative traffic, IPv4/IPv6 addresses, MTU, and link speed.
 - **GPU**: Overall device utilization, Renderer & Tiler load, VRAM footprint, real-time GPU power & frequency, and multi-zone GPU thermal sensors.
 - **Battery**: Charge percentage, live power draw/charge (W), battery health, cycle count, design/full capacity, voltage/current, and power adapter wattage (automatically switches to AC mode on desktop Macs).
-- **Thermal & Sensors**: Real-time fan speeds (RPM) with preset/custom fan control (via Touch ID / admin auth within hardware-safe limits), CPU & GPU core temperature trends, total system power draw (W), and an interactive chassis thermal map.
+- **Thermal & Sensors**. View fan speeds (RPM), CPU and GPU core temperature trends, system power (W) and a chassis thermal map. Choose a preset or set custom fan speeds. The first adjustment prompts you to install the [fan control helper](#permissions--privacy).
 
 ### 4. System Diagnostics Toolbox
 - **Ports & Connections**. Browse TCP listeners, bound UDP ports and active connections. Search by local or remote address, PID or process name, or enter `:3000` for an exact port match. Refresh rescans running processes. When process access is limited, Tarsier adds read-only entries from macOS `nettop`, showing QUIC connections as UDP. For verified entries, **Release** asks the owning process to quit.
@@ -230,6 +230,8 @@ tarsier/
 │   └── build-app.sh                     # Script to compile and assemble Tarsier.app
 ├── .github/workflows/
 │   └── release.yml                      # Tag-triggered Universal DMG/ZIP GitHub Release workflow
+├── Sources/TarsierFanCore/              # Fan protocol, local communication and AppleSMC writes
+├── Sources/TarsierFanHelper/            # On-demand fan control helper
 └── Sources/Tarsier/
     ├── App/                             # App entry, menu bar, popover/main window, settings, localization & updates
     ├── CoreMetrics/                     # Native telemetry, process/port/file-lock scanners, startup & SQLite history
@@ -241,7 +243,7 @@ tarsier/
 
 ## Technical Implementation
 
-Tarsier talks directly to macOS system frameworks without external packages or persistent helper daemons:
+Tarsier uses macOS system frameworks directly and requires no third-party packages.
 
 - **UI Layer**: `SwiftUI` + `AppKit` (`NSStatusItem`, `NSPopover`, `NSVisualEffectView`)
 - **CPU / Memory**: `Darwin` / `Mach` / `sysctl`
@@ -252,6 +254,7 @@ Tarsier talks directly to macOS system frameworks without external packages or p
 
 ## Permissions & Privacy
 
+- **Fan control helper**. With administrator approval, Tarsier installs a system-wide helper. `launchd` starts it on demand and it exits when idle. While the helper is available, adjusting fan speeds or choosing **Restore Auto & Quit** requires no further password prompts. Programs running under other regular local accounts can also send fan commands to the helper. Use **Settings → Fan Control Privileges** to update, repair or remove it. Choose **Revoke & Remove** before deleting the app.
 - **System Protection**: Due to macOS SIP and standard user privileges, certain system processes only expose basic metadata, and system-level `LaunchDaemons` cannot be started or stopped directly without elevation.
 - **Local-First Privacy**: All telemetry and history records stay strictly on your Mac — no ads, no analytics, and no data upload. The only outbound network request is the optional update check against the public GitHub Releases API (which can be disabled in Settings).
 
