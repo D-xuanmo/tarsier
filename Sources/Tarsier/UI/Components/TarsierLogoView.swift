@@ -540,8 +540,9 @@ final class TarsierEyeAnimator: ObservableObject {
 }
 
 extension TarsierMenuBarIcon {
-    init(pose: TarsierEyeAnimator.Pose) {
+    init(pose: TarsierEyeAnimator.Pose, color: Color = .primary) {
         self.init(
+            color: color,
             blinkProgress: pose.blinkProgress,
             gazeX: pose.gazeX,
             gazeY: pose.gazeY,
@@ -555,7 +556,7 @@ extension TarsierMenuBarIcon {
 struct TarsierMenuBarIcon: View {
     var isAlert: Bool = false
     var color: Color = .primary
-    var size: CGSize = CGSize(width: 20, height: 16)
+    var size: CGSize = MenuBarLayout.iconSize
     var blinkProgress: CGFloat = 0
     var gazeX: CGFloat = 0
     var gazeY: CGFloat = 0

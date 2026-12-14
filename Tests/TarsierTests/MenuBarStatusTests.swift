@@ -48,7 +48,8 @@ struct MenuBarStatusTests {
         for scheme in [ColorScheme.light, .dark] {
             for celsius in [46.0, 68.0, 82.0, 100.0] {
                 let reference = Text(String(format: "%.0f°C", celsius))
-                    .font(.system(size: 11, weight: .medium).monospacedDigit())
+                    .font(.system(size: MenuBarLayout.metricFontSize, weight: MenuBarLayout.metricFontWeight).monospacedDigit())
+                    .tracking(MenuBarLayout.textTracking)
                     .foregroundStyle(.primary)
                 let reading = MenuBarTemperatureView(celsius: celsius)
                 // 只比较文字区域，下方的告警标记不占用读数的布局空间。
@@ -86,65 +87,199 @@ struct MenuBarStatusTests {
     }
 
     @MainActor
-    @Test func menuBarLabelWidthStaysFixedAcrossValueRanges() throws {
-        let snapshots: [MenuBarReadings] = [
-            MenuBarReadings(
-                showIcon: true,
-                sparkline: [5, 10, 15],
-                cpu: MenuBarMetricFormat.cpu(2),
-                temperature: MenuBarTemperatureView(celsius: 32),
-                memory: MenuBarMetricFormat.memory(512 * 1_048_576),
-                network: MenuBarMetricFormat.network(0),
-                battery: MenuBarMetricFormat.battery(5),
-                power: MenuBarMetricFormat.power(0.0),
-                fans: [FanSensorMetrics(index: 0, currentRPM: 0), FanSensorMetrics(index: 1, currentRPM: 0)]
-            ),
-            MenuBarReadings(
-                showIcon: true,
-                sparkline: [20, 40, 60],
-                cpu: MenuBarMetricFormat.cpu(48),
-                temperature: MenuBarTemperatureView(celsius: 72),
-                memory: MenuBarMetricFormat.memory(999 * 1_048_576),
-                network: MenuBarMetricFormat.network(999 * 1024),
-                battery: MenuBarMetricFormat.battery(84),
-                power: MenuBarMetricFormat.power(24.8),
-                fans: [FanSensorMetrics(index: 0, currentRPM: 1850), FanSensorMetrics(index: 1, currentRPM: 1920)]
-            ),
-            MenuBarReadings(
-                showIcon: true,
-                sparkline: [80, 95, 100],
-                cpu: MenuBarMetricFormat.cpu(100),
-                temperature: MenuBarTemperatureView(celsius: 100),
-                memory: MenuBarMetricFormat.memory(UInt64(99.9 * 1_073_741_824)),
-                network: MenuBarMetricFormat.network(99.9 * 1_048_576),
-                battery: MenuBarMetricFormat.battery(100),
-                power: MenuBarMetricFormat.power(99.9),
-                fans: [FanSensorMetrics(index: 0, currentRPM: 5400, isManualMode: true), FanSensorMetrics(index: 1, currentRPM: 5600)]
-            ),
-            MenuBarReadings(
-                showIcon: true,
-                sparkline: [50, 75, 90],
-                cpu: MenuBarMetricFormat.cpu(99),
-                temperature: MenuBarTemperatureView(celsius: 85),
-                memory: MenuBarMetricFormat.memory(128 * 1_073_741_824),
-                network: MenuBarMetricFormat.network(150 * 1_048_576),
-                battery: MenuBarMetricFormat.battery(99),
-                power: MenuBarMetricFormat.power(140.2),
-                fans: [FanSensorMetrics(index: 0, currentRPM: 7200), FanSensorMetrics(index: 1, currentRPM: 800)]
-            )
-        ]
+    @Test func compactReadingsStayTightAndKeepSameDigitWidthsStable() throws {
+        let typicalA = MenuBarReadings(
+            showIcon: true,
+            sparkline: [5, 10, 15],
+            cpu: MenuBarMetricFormat.cpu(16),
+            temperature: MenuBarTemperatureView(celsius: 61),
+            memory: MenuBarMetricFormat.memory(UInt64(24.0 * 1_073_741_824)),
+            network: MenuBarMetricFormat.network(20 * 1024),
+            battery: MenuBarMetricFormat.battery(80),
+            power: MenuBarMetricFormat.power(19.5),
+            fans: [FanSensorMetrics(index: 0, currentRPM: 2304), FanSensorMetrics(index: 1, currentRPM: 2496)]
+        )
+        let typicalB = MenuBarReadings(
+            showIcon: true,
+            sparkline: [20, 40, 60],
+            cpu: MenuBarMetricFormat.cpu(48),
+            temperature: MenuBarTemperatureView(celsius: 72),
+            memory: MenuBarMetricFormat.memory(UInt64(18.6 * 1_073_741_824)),
+            network: MenuBarMetricFormat.network(85 * 1024),
+            battery: MenuBarMetricFormat.battery(64),
+            power: MenuBarMetricFormat.power(24.8),
+            fans: [FanSensorMetrics(index: 0, currentRPM: 1850), FanSensorMetrics(index: 1, currentRPM: 1920)]
+        )
+        let maximum = MenuBarReadings(
+            showIcon: true,
+            sparkline: [80, 95, 100],
+            cpu: MenuBarMetricFormat.cpu(100),
+            temperature: MenuBarTemperatureView(celsius: 100),
+            memory: MenuBarMetricFormat.memory(UInt64(99.9 * 1_073_741_824)),
+            network: MenuBarMetricFormat.network(99.9 * 1_048_576),
+            battery: MenuBarMetricFormat.battery(100),
+            power: MenuBarMetricFormat.power(99.9),
+            fans: [FanSensorMetrics(index: 0, currentRPM: 5400, isManualMode: true), FanSensorMetrics(index: 1, currentRPM: 5600)]
+        )
 
-        var baselineWidth: Int?
-        for readings in snapshots {
+        func renderedWidth(_ readings: MenuBarReadings) throws -> Int {
             let renderer = ImageRenderer(content: MenuBarStatusLabelView(readings: readings).padding(.vertical, 2))
             renderer.scale = 2
-            let image = try #require(renderer.cgImage)
-            if let expected = baselineWidth {
-                #expect(image.width == expected)
-            } else {
-                baselineWidth = image.width
-            }
-            #expect(readings.layoutSignature == snapshots[0].layoutSignature)
+            return try #require(renderer.cgImage).width
         }
+
+        let widthA = try renderedWidth(typicalA)
+        let widthB = try renderedWidth(typicalB)
+        let widthMax = try renderedWidth(maximum)
+
+        // 同位数读数依赖等宽数字，宽度完全一致
+        #expect(widthA == widthB)
+        // 日常读数不再按极限百位/小数位预留空洞，明显更紧凑
+        #expect(widthA < widthMax)
+        #expect(typicalA.layoutSignature == maximum.layoutSignature)
+    }
+
+    @Test func widthStabilizerExpandsImmediatelyAndDebouncesShrink() {
+        var stabilizer = MenuBarWidthStabilizer()
+        let sigA = MenuBarReadings(showIcon: true, cpu: "16%").layoutSignature
+        let sigB = MenuBarReadings(showIcon: true, cpu: "16%", memory: "24.0G").layoutSignature
+
+        #expect(stabilizer.resolveLength(desired: 180, layoutSignature: sigA, force: false) == 180)
+        // 变宽立即生效
+        #expect(stabilizer.resolveLength(desired: 192, layoutSignature: sigA, force: false) == 192)
+        // 小于阈值的回缩不触发重排
+        #expect(stabilizer.resolveLength(desired: 190, layoutSignature: sigA, force: false) == nil)
+        // 超过阈值的回缩需连续稳定确认
+        for _ in 1..<MenuBarWidthStabilizer.shrinkConfirmationCount {
+            #expect(stabilizer.resolveLength(desired: 180, layoutSignature: sigA, force: false) == nil)
+        }
+        #expect(stabilizer.resolveLength(desired: 180, layoutSignature: sigA, force: false) == 180)
+        // 切换显示项时立即重算
+        #expect(stabilizer.resolveLength(desired: 160, layoutSignature: sigB, force: false) == 160)
+    }
+
+    @MainActor
+    @Test func monochromeMenuBarUsesTemplateImageAndColorAccentsOptOut() throws {
+        let renderer = MenuBarImageRenderer()
+        renderer.readings = MenuBarReadings(
+            showIcon: true,
+            cpu: "24%",
+            temperature: MenuBarTemperatureView(celsius: 58),
+            battery: "80%",
+            power: "18.4W",
+            fans: [FanSensorMetrics(index: 0, currentRPM: 1800, isManualMode: false)]
+        )
+        let width = ceil(max(MenuBarLayout.minimumItemLength, renderer.contentWidth + MenuBarLayout.horizontalPadding * 2))
+        let templateImage = renderer.makeImage(canvasWidth: width)
+        #expect(!renderer.usesColorAccents)
+        #expect(templateImage.isTemplate)
+        #expect(templateImage.size.width == width)
+        #expect(templateImage.size.height >= MenuBarLayout.canvasHeight)
+
+        // 模板图前景应保留满不透明度，避免系统着色时整体发灰
+        let rep = try #require(NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: Int(width * 2),
+            pixelsHigh: Int(templateImage.size.height * 2),
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ))
+        rep.size = templateImage.size
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        templateImage.draw(in: NSRect(origin: .zero, size: templateImage.size))
+        NSGraphicsContext.restoreGraphicsState()
+
+        let data = try #require(rep.bitmapData)
+        var maxAlpha: UInt8 = 0
+        for idx in stride(from: 3, to: rep.bytesPerRow * rep.pixelsHigh, by: 4) {
+            if data[idx] > maxAlpha { maxAlpha = data[idx] }
+        }
+        #expect(maxAlpha == 255)
+
+        // 高温告警下划线 -> 彩色动态图
+        renderer.readings = MenuBarReadings(
+            showIcon: true,
+            temperature: MenuBarTemperatureView(celsius: 75)
+        )
+        #expect(renderer.usesColorAccents)
+        #expect(!renderer.makeImage(canvasWidth: width).isTemplate)
+
+        // 手动风扇 -> 彩色动态图
+        renderer.readings = MenuBarReadings(
+            showIcon: true,
+            fans: [FanSensorMetrics(index: 0, currentRPM: 3200, isManualMode: true)]
+        )
+        #expect(renderer.usesColorAccents)
+        #expect(!renderer.makeImage(canvasWidth: width).isTemplate)
+
+        // 能效建议绿点 -> 彩色动态图
+        renderer.readings = MenuBarReadings(showIcon: true, cpu: "12%")
+        renderer.hasSuggestion = true
+        #expect(renderer.usesColorAccents)
+        #expect(!renderer.makeImage(canvasWidth: width).isTemplate)
+    }
+
+    @MainActor
+    @Test func coloredMenuBarImageAdaptsToDrawingAppearance() throws {
+        let renderer = MenuBarImageRenderer()
+        renderer.readings = MenuBarReadings(
+            showIcon: true,
+            temperature: MenuBarTemperatureView(celsius: 75),
+            battery: "80%"
+        )
+        let width = ceil(max(MenuBarLayout.minimumItemLength, renderer.contentWidth + MenuBarLayout.horizontalPadding * 2))
+        let image = renderer.makeImage(canvasWidth: width)
+        #expect(!image.isTemplate)
+
+        func averageOpaqueLuminance(appearanceName: NSAppearance.Name) throws -> Double {
+            let appearance = try #require(NSAppearance(named: appearanceName))
+            let rep = try #require(NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: Int(width * 2),
+                pixelsHigh: Int(image.size.height * 2),
+                bitsPerSample: 8,
+                samplesPerPixel: 4,
+                hasAlpha: true,
+                isPlanar: false,
+                colorSpaceName: .deviceRGB,
+                bytesPerRow: 0,
+                bitsPerPixel: 0
+            ))
+            rep.size = image.size
+            appearance.performAsCurrentDrawingAppearance {
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+                image.draw(in: NSRect(origin: .zero, size: image.size))
+                NSGraphicsContext.restoreGraphicsState()
+            }
+            let data = try #require(rep.bitmapData)
+            var sum = 0.0
+            var count = 0
+            for y in 0..<rep.pixelsHigh {
+                for x in 0..<rep.pixelsWide {
+                    let offset = y * rep.bytesPerRow + x * 4
+                    let a = data[offset + 3]
+                    if a >= 128 {
+                        let r = Double(data[offset])
+                        let g = Double(data[offset + 1])
+                        let b = Double(data[offset + 2])
+                        sum += (0.299 * r + 0.587 * g + 0.114 * b)
+                        count += 1
+                    }
+                }
+            }
+            #expect(count > 0)
+            return sum / Double(max(1, count))
+        }
+
+        let lightLuma = try averageOpaqueLuminance(appearanceName: .aqua)
+        let darkLuma = try averageOpaqueLuminance(appearanceName: .darkAqua)
+        #expect(darkLuma > lightLuma + 80)
     }
 }

@@ -5,13 +5,13 @@ import SwiftUI
 @MainActor
 final class MenuBarController: NSObject {
     private let statusItem: NSStatusItem
-    private let content = MenuBarContentView()
+    private let renderer = MenuBarImageRenderer()
+    private let trackingView = MenuBarPointerTrackingView()
     private let eyeAnimator = TarsierEyeAnimator(isInteractivePreview: false)
     private var eyeSubscription: AnyCancellable?
     private var suggestionSubscription: AnyCancellable?
     private var lastSuggestionBlink = Date.distantPast
-    private var lastAppliedLength: CGFloat = 0
-    private var lastLayoutSignature: MenuBarReadings.LayoutSignature?
+    private var widthStabilizer = MenuBarWidthStabilizer()
 
     var onLeftClick: ((NSStatusBarButton?) -> Void)?
     var onOpenMainWindow: (() -> Void)?
@@ -22,21 +22,23 @@ final class MenuBarController: NSObject {
 
         if let button = statusItem.button {
             button.title = ""
+            button.imagePosition = .imageOnly
+            button.imageScaling = .scaleNone
             button.target = self
             button.action = #selector(handleClick(_:))
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
 
-            content.frame = button.bounds
-            content.autoresizingMask = [.width, .height]
-            content.onPointerMove = { [weak self] point, bounds in
+            trackingView.frame = button.bounds
+            trackingView.autoresizingMask = [.width, .height]
+            trackingView.onPointerMove = { [weak self] point, bounds in
                 self?.handlePointerMove(point: point, bounds: bounds)
             }
-            content.onPointerExit = { [weak self] in
+            trackingView.onPointerExit = { [weak self] in
                 self?.eyeAnimator.endHover()
             }
-            button.addSubview(content)
-            eyeSubscription = eyeAnimator.$pose.sink { [weak content] pose in
-                content?.pose = pose
+            button.addSubview(trackingView)
+            eyeSubscription = eyeAnimator.$pose.sink { [weak self] pose in
+                self?.handlePoseUpdate(pose)
             }
         }
         suggestionSubscription = SystemMonitor.shared.advisor.$suggestions
@@ -44,8 +46,7 @@ final class MenuBarController: NSObject {
             .removeDuplicates()
             .sink { [weak self] visible in
                 guard let self else { return }
-                self.content.hasSuggestion = visible
-                self.content.needsDisplay = true
+                self.renderer.hasSuggestion = visible
                 self.updateSize(force: true)
                 if visible && Date().timeIntervalSince(self.lastSuggestionBlink) >= 1800 {
                     self.eyeAnimator.triggerBlink(double: true)
@@ -65,32 +66,45 @@ final class MenuBarController: NSObject {
         eyeAnimator.setActive(visible: readings.showIcon, animationsEnabled: settings.animateMenuBarIcon)
         eyeAnimator.updateMetrics(cpuUsage: monitor.cpu.totalUsage, isAlert: MenuBarStatus.isAlert(monitor.cpu))
 
-        guard force || readings != content.readings else { return }
-        content.readings = readings
-        let hint = content.hasSuggestion ? L10n.t("，有能效建议", ", efficiency suggestion available") : ""
+        guard force || readings != renderer.readings || statusItem.button?.image == nil else { return }
+        renderer.readings = readings
+        let hint = renderer.hasSuggestion ? L10n.t("，有能效建议", ", efficiency suggestion available") : ""
         statusItem.button?.setAccessibilityLabel(readings.accessibilityLabel + hint)
         let layoutSignature = readings.layoutSignature
-        let desired = ceil(max(28, content.contentWidth + 8))
-        let layoutChanged = layoutSignature != lastLayoutSignature
-        // 各指标已按固定槽位渲染，仅在显示项/传感器结构变化或显式刷新时调整状态栏宽度，避免数值刷新导致状态栏重排
-        if force || lastAppliedLength == 0 || layoutChanged || desired > lastAppliedLength {
-            lastLayoutSignature = layoutSignature
-            lastAppliedLength = desired
-            statusItem.length = desired
+        let desired = ceil(max(MenuBarLayout.minimumItemLength, renderer.contentWidth + MenuBarLayout.horizontalPadding * 2))
+        if let updatedLength = widthStabilizer.resolveLength(
+            desired: desired,
+            layoutSignature: layoutSignature,
+            force: force
+        ) {
+            statusItem.length = updatedLength
         }
+        refreshButtonImage(desiredWidth: desired)
     }
 
     var anchorButton: NSStatusBarButton? {
         statusItem.button
     }
 
+    private func handlePoseUpdate(_ pose: TarsierEyeAnimator.Pose) {
+        renderer.pose = pose
+        guard renderer.readings.showIcon else { return }
+        let desired = ceil(max(MenuBarLayout.minimumItemLength, renderer.contentWidth + MenuBarLayout.horizontalPadding * 2))
+        refreshButtonImage(desiredWidth: desired)
+    }
+
+    private func refreshButtonImage(desiredWidth: CGFloat) {
+        guard let button = statusItem.button else { return }
+        let canvasWidth = max(widthStabilizer.appliedLength, desiredWidth)
+        button.image = renderer.makeImage(canvasWidth: canvasWidth)
+    }
+
     private func handlePointerMove(point: NSPoint, bounds: NSRect) {
         let settings = AppSettings.shared
         guard settings.animateMenuBarIcon else { return }
-        guard content.readings.showIcon else { return }
+        guard renderer.readings.showIcon else { return }
 
-        // 眼睛图标位于 button 左侧 4pt 内边距起宽 20pt，中心 X ≈ 14pt
-        let eyeCenterX: CGFloat = 14.0
+        let eyeCenterX = renderer.eyeCenterX(in: bounds.width)
         let eyeCenterY = bounds.midY
         let nx = (point.x - eyeCenterX) / 26.0
         let ny = (point.y - eyeCenterY) / max(8.0, bounds.height * 0.48)
@@ -128,27 +142,102 @@ final class MenuBarController: NSObject {
     @objc private func menuQuit() { NSApp.terminate(nil) }
 }
 
-/// AppKit 为状态栏生成多种外观的快照。按外观复用读数图片，眼睛每帧只更新自身。
-private final class MenuBarContentView: NSView {
+enum MenuBarLayout {
+    static let horizontalPadding: CGFloat = 2
+    static let minimumItemLength: CGFloat = 20
+    static let canvasHeight: CGFloat = 22
+    static let iconSize = CGSize(width: 17, height: 14)
+    static let iconToLabelSpacing: CGFloat = 3.5
+    static let itemSpacing: CGFloat = 4.5
+    static let metricIconSpacing: CGFloat = 1.5
+    static let metricIconSize: CGFloat = 9
+    static let batteryIconSize: CGFloat = 8.5
+    static let metricIconWeight: Font.Weight = .regular
+    static let metricIconOpacity: Double = 0.76
+    static let sparklineSize = CGSize(width: 16, height: 10)
+    static let metricFontSize: CGFloat = 10.5
+    static let networkFontSize: CGFloat = 10
+    static let metricFontWeight: Font.Weight = .regular
+    static let textTracking: CGFloat = -0.25
+    static let fanIconSize: CGFloat = 9.5
+    static let fanIconWidth: CGFloat = 9.5
+    static let fanSpacing: CGFloat = 1.5
+    static let fanLineSpacing: CGFloat = -1.0
+    static let fanRPMFontSize: CGFloat = 8
+    static let fanRPMFontWeight: Font.Weight = .medium
+    static let fanUnitFontSize: CGFloat = 7
+    static let fanTextTracking: CGFloat = -0.2
+    static let suggestionDotSize: CGFloat = 4.5
+}
+
+/// 保持紧凑内容宽度的同时对收缩做滞后防抖，避免位数临界跳变导致状态栏反复重排。
+struct MenuBarWidthStabilizer {
+    private(set) var appliedLength: CGFloat = 0
+    private var lastLayoutSignature: MenuBarReadings.LayoutSignature?
+    private var shrinkStreak: Int = 0
+
+    static let shrinkThreshold: CGFloat = 4
+    static let shrinkConfirmationCount: Int = 6
+
+    mutating func resolveLength(
+        desired: CGFloat,
+        layoutSignature: MenuBarReadings.LayoutSignature,
+        force: Bool
+    ) -> CGFloat? {
+        let layoutChanged = layoutSignature != lastLayoutSignature
+        if force || appliedLength == 0 || layoutChanged {
+            lastLayoutSignature = layoutSignature
+            appliedLength = desired
+            shrinkStreak = 0
+            return desired
+        }
+        if desired > appliedLength {
+            appliedLength = desired
+            shrinkStreak = 0
+            return desired
+        }
+        if appliedLength - desired >= Self.shrinkThreshold {
+            shrinkStreak += 1
+            if shrinkStreak >= Self.shrinkConfirmationCount {
+                appliedLength = desired
+                shrinkStreak = 0
+                return desired
+            }
+        } else {
+            shrinkStreak = 0
+        }
+        return nil
+    }
+}
+
+/// 通过 `NSStatusBarButton.image` 原生链路渲染状态栏内容：
+/// - 纯单色态输出 `isTemplate = true` 模板图，交由系统接管深浅色与多屏非活跃变暗；
+/// - 带彩色点缀（高温下划线 / 手动风扇 / 建议绿点）时输出按当前绘制外观自适应的动态图。
+/// 读数图片与眼睛动画分别缓存，眼睛每帧只重绘自身。
+@MainActor
+final class MenuBarImageRenderer {
     var readings = MenuBarReadings() {
         didSet {
-            labels.removeAll(keepingCapacity: true)
-            needsDisplay = true
+            templateLabel = nil
+            coloredLabels.removeAll(keepingCapacity: true)
         }
     }
     var pose = TarsierEyeAnimator.Pose() {
         didSet {
-            eyes.removeAll(keepingCapacity: true)
-            if readings.showIcon { needsDisplay = true }
+            templateEye = nil
+            coloredEyes.removeAll(keepingCapacity: true)
         }
     }
     var hasSuggestion = false
-    private var labels: [ColorScheme: NSImage] = [:]
-    private var eyes: [ColorScheme: NSImage] = [:]
-    private let eyeWidth: CGFloat = 20
 
-    private var scheme: ColorScheme {
-        effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? .dark : .light
+    private var templateLabel: NSImage?
+    private var templateEye: NSImage?
+    private var coloredLabels: [ColorScheme: NSImage] = [:]
+    private var coloredEyes: [ColorScheme: NSImage] = [:]
+    private var eyeWidth: CGFloat { MenuBarLayout.iconSize.width }
+
+    var usesColorAccents: Bool {
+        readings.hasColorAccent || hasSuggestion
     }
 
     private func render(_ view: some View, scheme: ColorScheme) -> NSImage? {
@@ -157,48 +246,164 @@ private final class MenuBarContentView: NSView {
         return renderer.nsImage
     }
 
-    private func label(for scheme: ColorScheme) -> NSImage? {
+    private func templateLabelImage() -> NSImage? {
         guard readings.hasMetrics else { return nil }
-        if let image = labels[scheme] { return image }
+        if let image = templateLabel { return image }
+        let image = render(MenuBarStatusLabelView(readings: readings, isTemplate: true).padding(.vertical, 2), scheme: .light)
+        templateLabel = image
+        return image
+    }
+
+    private func templateEyeImage() -> NSImage? {
+        guard readings.showIcon else { return nil }
+        if let image = templateEye { return image }
+        let image = render(TarsierMenuBarIcon(pose: pose, color: .black), scheme: .light)
+        templateEye = image
+        return image
+    }
+
+    private func coloredLabelImage(for scheme: ColorScheme) -> NSImage? {
+        guard readings.hasMetrics else { return nil }
+        if let image = coloredLabels[scheme] { return image }
         let image = render(MenuBarStatusLabelView(readings: readings).padding(.vertical, 2), scheme: scheme)
-        labels[scheme] = image
+        coloredLabels[scheme] = image
+        return image
+    }
+
+    private func coloredEyeImage(for scheme: ColorScheme) -> NSImage? {
+        guard readings.showIcon else { return nil }
+        if let image = coloredEyes[scheme] { return image }
+        let image = render(TarsierMenuBarIcon(pose: pose), scheme: scheme)
+        coloredEyes[scheme] = image
         return image
     }
 
     var contentWidth: CGFloat {
-        let labelWidth = label(for: scheme)?.size.width ?? 0
-        return labelWidth + (readings.showIcon ? eyeWidth : 0) + (readings.showIcon && labelWidth > 0 ? 6 : 0)
+        let labelWidth: CGFloat
+        if usesColorAccents {
+            labelWidth = coloredLabelImage(for: .light)?.size.width ?? 0
+        } else {
+            labelWidth = templateLabelImage()?.size.width ?? 0
+        }
+        return labelWidth
+            + (readings.showIcon ? eyeWidth : 0)
+            + (readings.showIcon && labelWidth > 0 ? MenuBarLayout.iconToLabelSpacing : 0)
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        let scheme = scheme
-        var x: CGFloat = 4
-        func drawImage(_ image: NSImage) {
-            let rect = NSRect(x: x, y: bounds.midY - image.size.height / 2,
-                              width: image.size.width, height: image.size.height)
-            image.draw(in: backingAlignedRect(rect, options: .alignAllEdgesNearest),
-                       from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+    private func contentOriginX(for totalWidth: CGFloat, canvasWidth: CGFloat) -> CGFloat {
+        let paddedWidth = totalWidth + MenuBarLayout.horizontalPadding * 2
+        if canvasWidth > paddedWidth {
+            return canvasWidth - MenuBarLayout.horizontalPadding - totalWidth
         }
-        if readings.showIcon {
-            if eyes[scheme] == nil {
-                eyes[scheme] = render(TarsierMenuBarIcon(pose: pose), scheme: scheme)
+        return MenuBarLayout.horizontalPadding
+    }
+
+    func eyeCenterX(in canvasWidth: CGFloat) -> CGFloat {
+        contentOriginX(for: contentWidth, canvasWidth: canvasWidth) + eyeWidth * 0.5
+    }
+
+    func makeImage(canvasWidth: CGFloat) -> NSImage {
+        let totalWidth = contentWidth
+        let width = max(1, canvasWidth)
+        let startX = contentOriginX(for: totalWidth, canvasWidth: width)
+        let showIcon = readings.showIcon
+        let eyeWidth = eyeWidth
+
+        if !usesColorAccents {
+            let eye = templateEyeImage()
+            let label = templateLabelImage()
+            let height = max(MenuBarLayout.canvasHeight, ceil(max(eye?.size.height ?? 0, label?.size.height ?? 0)))
+            let image = NSImage(size: NSSize(width: width, height: height), flipped: true) { dstRect in
+                Self.drawComponents(
+                    in: dstRect,
+                    startX: startX,
+                    showIcon: showIcon,
+                    eyeWidth: eyeWidth,
+                    eye: eye,
+                    label: label,
+                    hasSuggestion: false
+                )
+                return true
             }
-            if let eye = eyes[scheme] { drawImage(eye) }
-            x += eyeWidth + 6
+            image.isTemplate = true
+            return image
         }
-        if let label = label(for: scheme) { drawImage(label) }
+
+        let lightEye = coloredEyeImage(for: .light)
+        let darkEye = coloredEyeImage(for: .dark)
+        let lightLabel = coloredLabelImage(for: .light)
+        let darkLabel = coloredLabelImage(for: .dark)
+        let hasSuggestion = hasSuggestion
+        let height = max(MenuBarLayout.canvasHeight, ceil(max(lightEye?.size.height ?? 0, lightLabel?.size.height ?? 0)))
+
+        let image = NSImage(size: NSSize(width: width, height: height), flipped: true) { dstRect in
+            let isDark = NSAppearance.currentDrawing().bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            Self.drawComponents(
+                in: dstRect,
+                startX: startX,
+                showIcon: showIcon,
+                eyeWidth: eyeWidth,
+                eye: isDark ? darkEye : lightEye,
+                label: isDark ? darkLabel : lightLabel,
+                hasSuggestion: hasSuggestion
+            )
+            return true
+        }
+        image.isTemplate = false
+        return image
+    }
+
+    private nonisolated static func drawComponents(
+        in dstRect: NSRect,
+        startX: CGFloat,
+        showIcon: Bool,
+        eyeWidth: CGFloat,
+        eye: NSImage?,
+        label: NSImage?,
+        hasSuggestion: Bool
+    ) {
+        var x = startX
+        func drawImage(_ image: NSImage) {
+            let rect = NSRect(
+                x: x,
+                y: dstRect.midY - image.size.height / 2,
+                width: image.size.width,
+                height: image.size.height
+            )
+            image.draw(
+                in: alignToBackingGrid(rect),
+                from: .zero,
+                operation: .sourceOver,
+                fraction: 1,
+                respectFlipped: true,
+                hints: nil
+            )
+        }
+        if showIcon {
+            if let eye { drawImage(eye) }
+            x += eyeWidth + MenuBarLayout.iconToLabelSpacing
+        }
+        if let label { drawImage(label) }
         if hasSuggestion {
-            let dot = NSRect(x: readings.showIcon ? eyeWidth + 1 : 0, y: 2, width: 5, height: 5)
+            let dotSize = MenuBarLayout.suggestionDotSize
+            let dotX = showIcon ? startX + eyeWidth - 3 : max(0, startX - 2)
+            let dot = NSRect(x: dotX, y: 2, width: dotSize, height: dotSize)
             NSColor.systemGreen.setFill()
             NSBezierPath(ovalIn: dot).fill()
         }
     }
 
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        needsDisplay = true
+    private nonisolated static func alignToBackingGrid(_ rect: NSRect, scale: CGFloat = 2) -> NSRect {
+        let minX = (rect.minX * scale).rounded() / scale
+        let minY = (rect.minY * scale).rounded() / scale
+        let maxX = (rect.maxX * scale).rounded() / scale
+        let maxY = (rect.maxY * scale).rounded() / scale
+        return NSRect(x: minX, y: minY, width: max(0, maxX - minX), height: max(0, maxY - minY))
     }
+}
 
+/// 透明悬停追踪层，不参与像素绘制，仅负责驱动眼睛跟随鼠标移动。
+private final class MenuBarPointerTrackingView: NSView {
     var onPointerMove: ((NSPoint, NSRect) -> Void)?
     var onPointerExit: (() -> Void)?
 
@@ -292,34 +497,6 @@ enum MenuBarMetricFormat {
     }
 }
 
-enum MenuBarMetricSlotTemplate {
-    static let cpu = "100%"
-    static let temperature = "100°C"
-    static let memory = "99.9G"
-    static let network = "↓99.9M"
-    static let battery = "100%"
-    static let power = "99.9W"
-    static let fanRPM = "9999"
-}
-
-struct MenuBarFixedWidthSlot<Content: View>: View {
-    let template: String
-    let font: Font
-    @ViewBuilder let content: () -> Content
-
-    var body: some View {
-        ZStack(alignment: .trailing) {
-            Text(verbatim: template)
-                .font(font)
-                .lineLimit(1)
-                .hidden()
-                .accessibilityHidden(true)
-            content()
-        }
-        .fixedSize()
-    }
-}
-
 /// 只比较菜单栏实际显示的内容，进程、端口和隐藏指标变化无需更新状态栏。
 struct MenuBarReadings: Equatable {
     struct LayoutSignature: Equatable {
@@ -341,11 +518,16 @@ struct MenuBarReadings: Equatable {
     var memory: String?
     var network: String?
     var battery: String?
+    var batterySymbol: String?
     var power: String?
     var fans: [FanSensorMetrics] = []
 
     var hasMetrics: Bool {
         sparkline != nil || cpu != nil || temperature != nil || memory != nil || network != nil || battery != nil || power != nil || !fans.isEmpty
+    }
+
+    var hasColorAccent: Bool {
+        temperature?.hasIndicator == true || fans.contains(where: \.isManualMode)
     }
 
     var layoutSignature: LayoutSignature {
@@ -378,6 +560,7 @@ struct MenuBarReadings: Equatable {
         memory: String? = nil,
         network: String? = nil,
         battery: String? = nil,
+        batterySymbol: String? = nil,
         power: String? = nil,
         fans: [FanSensorMetrics] = []
     ) {
@@ -388,6 +571,7 @@ struct MenuBarReadings: Equatable {
         self.memory = memory
         self.network = network
         self.battery = battery
+        self.batterySymbol = batterySymbol
         self.power = power
         self.fans = fans
     }
@@ -410,6 +594,10 @@ struct MenuBarReadings: Equatable {
         if settings.showMenuBarNetwork { network = MenuBarMetricFormat.network(monitor.network.downBytesPerSec) }
         if settings.showMenuBarBattery && monitor.battery.isPresent {
             battery = MenuBarMetricFormat.battery(monitor.battery.percentage)
+            batterySymbol = TarsierSymbols.batterySymbol(
+                percentage: monitor.battery.percentage,
+                isCharging: monitor.battery.isCharging
+            )
         }
         if settings.showMenuBarPower, let watts = systemPower {
             power = MenuBarMetricFormat.power(watts)
@@ -420,73 +608,98 @@ struct MenuBarReadings: Equatable {
 
 struct MenuBarStatusLabelView: View {
     let readings: MenuBarReadings
+    var isTemplate: Bool = false
+
+    private var primaryColor: Color {
+        isTemplate ? .black : .primary
+    }
 
     var body: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: MenuBarLayout.itemSpacing) {
             if let values = readings.sparkline {
-                MiniMenuBarSparkline(values: values)
-                    .frame(width: 24, height: 12)
+                MiniMenuBarSparkline(values: values, foreground: primaryColor)
+                    .frame(width: MenuBarLayout.sparklineSize.width, height: MenuBarLayout.sparklineSize.height)
             }
 
             if let cpu = readings.cpu {
-                let font = Font.system(size: 11, weight: .semibold).monospacedDigit()
-                MenuBarFixedWidthSlot(template: MenuBarMetricSlotTemplate.cpu, font: font) {
+                metricItem(symbol: "cpu") {
                     Text(cpu)
-                        .font(font)
+                        .font(.system(size: MenuBarLayout.metricFontSize, weight: MenuBarLayout.metricFontWeight).monospacedDigit())
+                        .tracking(MenuBarLayout.textTracking)
                         .lineLimit(1)
                 }
             }
 
             if let temperature = readings.temperature {
-                MenuBarFixedWidthSlot(
-                    template: MenuBarMetricSlotTemplate.temperature,
-                    font: .system(size: 11, weight: .medium).monospacedDigit()
-                ) {
-                    temperature
+                metricItem(symbol: "thermometer.medium", spacing: MenuBarLayout.metricIconSpacing + 0.5) {
+                    if isTemplate {
+                        temperature.content(foreground: .black)
+                    } else {
+                        temperature
+                    }
                 }
             }
 
             if let memory = readings.memory {
-                let font = Font.system(size: 11, weight: .medium).monospacedDigit()
-                MenuBarFixedWidthSlot(template: MenuBarMetricSlotTemplate.memory, font: font) {
+                metricItem(symbol: "memorychip") {
                     Text(memory)
-                        .font(font)
+                        .font(.system(size: MenuBarLayout.metricFontSize, weight: MenuBarLayout.metricFontWeight).monospacedDigit())
+                        .tracking(MenuBarLayout.textTracking)
                         .lineLimit(1)
                 }
             }
 
             if let network = readings.network {
-                let font = Font.system(size: 10, weight: .medium).monospacedDigit()
-                MenuBarFixedWidthSlot(template: MenuBarMetricSlotTemplate.network, font: font) {
-                    Text(network)
-                        .font(font)
+                let displayText = network.hasPrefix("↓") ? String(network.dropFirst()) : network
+                metricItem(symbol: "arrow.down.circle", iconSize: MenuBarLayout.metricIconSize) {
+                    Text(displayText)
+                        .font(.system(size: MenuBarLayout.networkFontSize, weight: MenuBarLayout.metricFontWeight).monospacedDigit())
+                        .tracking(MenuBarLayout.textTracking)
                         .lineLimit(1)
                 }
             }
 
             if let battery = readings.battery {
-                let font = Font.system(size: 11, weight: .medium).monospacedDigit()
-                MenuBarFixedWidthSlot(template: MenuBarMetricSlotTemplate.battery, font: font) {
+                metricItem(
+                    symbol: readings.batterySymbol ?? TarsierSymbols.batteryLevel,
+                    iconSize: MenuBarLayout.batteryIconSize
+                ) {
                     Text(battery)
-                        .font(font)
+                        .font(.system(size: MenuBarLayout.metricFontSize, weight: MenuBarLayout.metricFontWeight).monospacedDigit())
+                        .tracking(MenuBarLayout.textTracking)
                         .lineLimit(1)
                 }
             }
 
             if let power = readings.power {
-                let font = Font.system(size: 11, weight: .medium).monospacedDigit()
-                MenuBarFixedWidthSlot(template: MenuBarMetricSlotTemplate.power, font: font) {
+                metricItem(symbol: "bolt.fill") {
                     Text(power)
-                        .font(font)
+                        .font(.system(size: MenuBarLayout.metricFontSize, weight: MenuBarLayout.metricFontWeight).monospacedDigit())
+                        .tracking(MenuBarLayout.textTracking)
                         .lineLimit(1)
                 }
             }
 
             if !readings.fans.isEmpty {
-                MenuBarFanSpeedView(fans: readings.fans)
+                MenuBarFanSpeedView(fans: readings.fans, isTemplate: isTemplate)
             }
         }
+        .foregroundStyle(primaryColor)
         .fixedSize()
+    }
+
+    private func metricItem<Content: View>(
+        symbol: String,
+        iconSize: CGFloat = MenuBarLayout.metricIconSize,
+        spacing: CGFloat = MenuBarLayout.metricIconSpacing,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        HStack(spacing: spacing) {
+            Image(systemName: symbol)
+                .font(.system(size: iconSize, weight: MenuBarLayout.metricIconWeight))
+                .foregroundStyle(primaryColor.opacity(MenuBarLayout.metricIconOpacity))
+            content()
+        }
     }
 }
 
@@ -508,23 +721,39 @@ struct MenuBarTemperatureView: View, Equatable {
     let text: String
     private let indicator: Color?
     private let fontSize: CGFloat
+    private let tracking: CGFloat
 
-    init(celsius: Double, fontSize: CGFloat = 11) {
+    var hasIndicator: Bool {
+        indicator != nil
+    }
+
+    init(
+        celsius: Double,
+        fontSize: CGFloat = MenuBarLayout.metricFontSize,
+        tracking: CGFloat = MenuBarLayout.textTracking
+    ) {
         text = String(format: "%.0f°C", celsius)
         indicator = MenuBarStatus.temperatureIndicator(for: celsius)
         self.fontSize = fontSize
+        self.tracking = tracking
     }
 
     var body: some View {
+        content(foreground: .primary)
+    }
+
+    @ViewBuilder
+    func content(foreground: Color) -> some View {
         Text(text)
-            .font(.system(size: fontSize, weight: .medium).monospacedDigit())
-            .foregroundStyle(.primary)
+            .font(.system(size: fontSize, weight: MenuBarLayout.metricFontWeight).monospacedDigit())
+            .tracking(tracking)
+            .foregroundStyle(foreground)
             .overlay(alignment: .bottom) {
                 if let color = indicator {
                     Capsule()
                         .fill(color)
-                        .frame(height: 2)
-                        .offset(y: 2)
+                        .frame(height: 1.75)
+                        .offset(y: 1.75)
                 }
             }
     }
@@ -532,26 +761,39 @@ struct MenuBarTemperatureView: View, Equatable {
 
 struct MenuBarFanSpeedView: View {
     let fans: [FanSensorMetrics]
+    var isTemplate: Bool = false
+
+    private var primaryColor: Color {
+        isTemplate ? .black : .primary
+    }
+
+    private var secondaryColor: Color {
+        isTemplate ? .black.opacity(0.5) : .secondary
+    }
 
     var body: some View {
         let hasManual = fans.contains(where: \.isManualMode)
         let anyRunning = fans.contains { $0.currentRPM >= 50 }
-        let iconTint: Color = hasManual ? TarsierPalette.warning : (anyRunning ? .primary : .secondary)
+        let iconTint: Color = hasManual && !isTemplate
+            ? TarsierPalette.warning
+            : (anyRunning ? primaryColor.opacity(MenuBarLayout.metricIconOpacity) : secondaryColor)
 
-        HStack(spacing: 3) {
+        HStack(spacing: MenuBarLayout.fanSpacing) {
             Image(systemName: anyRunning ? "fanblades.fill" : "fanblades")
-                .font(.system(size: 10, weight: .medium))
+                .font(.system(size: MenuBarLayout.fanIconSize, weight: MenuBarLayout.metricIconWeight))
                 .foregroundStyle(iconTint)
-                .frame(width: 11, alignment: .center)
+                .frame(width: MenuBarLayout.fanIconWidth, alignment: .center)
 
-            VStack(alignment: .trailing, spacing: -0.5) {
+            VStack(alignment: .trailing, spacing: MenuBarLayout.fanLineSpacing) {
                 if fans.count >= 2 {
                     fanLine(rpm: fans[0].currentRPM, isManual: fans[0].isManualMode)
                     fanLine(rpm: fans[1].currentRPM, isManual: fans[1].isManualMode)
                 } else if let first = fans.first {
                     fanLine(rpm: first.currentRPM, isManual: first.isManualMode)
                     Text("RPM")
-                        .font(.system(size: 7.5, weight: .medium))
+                        .font(.system(size: MenuBarLayout.fanUnitFontSize, weight: .regular))
+                        .tracking(MenuBarLayout.fanTextTracking)
+                        .foregroundStyle(primaryColor)
                         .lineLimit(1)
                 }
             }
@@ -560,19 +802,18 @@ struct MenuBarFanSpeedView: View {
 
     private func fanLine(rpm: Double, isManual: Bool) -> some View {
         let rounded = Int(round(max(0, rpm)))
-        let font = Font.system(size: 8.5, weight: .semibold).monospacedDigit()
-        return MenuBarFixedWidthSlot(template: MenuBarMetricSlotTemplate.fanRPM, font: font) {
-            Text(verbatim: String(rounded))
-                .font(font)
-                .foregroundStyle(.primary)
-                .underline(isManual, color: TarsierPalette.warning)
-                .lineLimit(1)
-        }
+        return Text(verbatim: String(rounded))
+            .font(.system(size: MenuBarLayout.fanRPMFontSize, weight: MenuBarLayout.fanRPMFontWeight).monospacedDigit())
+            .tracking(MenuBarLayout.fanTextTracking)
+            .foregroundStyle(primaryColor)
+            .underline(isManual && !isTemplate, color: TarsierPalette.warning)
+            .lineLimit(1)
     }
 }
 
 private struct MiniMenuBarSparkline: View {
     let values: [Double]
+    var foreground: Color = .primary
 
     var body: some View {
         Canvas { ctx, size in
@@ -585,7 +826,7 @@ private struct MiniMenuBarSparkline: View {
                 if i == 0 { path.move(to: CGPoint(x: x, y: y)) }
                 else { path.addLine(to: CGPoint(x: x, y: y)) }
             }
-            ctx.stroke(path, with: .color(.primary), style: StrokeStyle(lineWidth: 1.25, lineCap: .round, lineJoin: .round))
+            ctx.stroke(path, with: .color(foreground), style: StrokeStyle(lineWidth: 1.25, lineCap: .round, lineJoin: .round))
         }
     }
 }

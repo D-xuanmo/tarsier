@@ -24,6 +24,28 @@ enum TarsierSymbols {
         return "battery.100.bolt"
     }
 
+    static func batterySymbol(percentage: Int, isCharging: Bool) -> String {
+        if isCharging {
+            return batteryCharging
+        }
+        if #available(macOS 14.0, *) {
+            switch percentage {
+            case 85...: return "battery.100percent"
+            case 60...: return "battery.75percent"
+            case 35...: return "battery.50percent"
+            case 15...: return "battery.25percent"
+            default: return "battery.0percent"
+            }
+        }
+        switch percentage {
+        case 85...: return "battery.100"
+        case 60...: return "battery.75"
+        case 35...: return "battery.50"
+        case 15...: return "battery.25"
+        default: return "battery.0"
+        }
+    }
+
     static var performanceGauge: String {
         if #available(macOS 14.0, *) {
             return "gauge.with.dots.needle.67percent"

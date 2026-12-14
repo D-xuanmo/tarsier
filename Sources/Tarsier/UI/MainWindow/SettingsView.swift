@@ -994,6 +994,32 @@ private struct SettingsMenuBarLivePreview: View {
         MenuBarStatus.isAlert(monitor.cpu)
     }
 
+    private var previewReadings: MenuBarReadings {
+        let previewFans: [FanSensorMetrics] = monitor.thermal.hasFans
+            ? monitor.thermal.fans
+            : [
+                FanSensorMetrics(index: 0, currentRPM: 1850),
+                FanSensorMetrics(index: 1, currentRPM: 1920)
+            ]
+        return MenuBarReadings(
+            showIcon: shouldShowPreviewIcon,
+            sparkline: settings.showMenuBarSparkline ? Array(monitor.cpuHistory.suffix(18)) : nil,
+            cpu: settings.showMenuBarCPU ? MenuBarMetricFormat.cpu(monitor.cpu.totalUsage) : nil,
+            temperature: settings.showMenuBarTemp ? MenuBarTemperatureView(celsius: monitor.cpu.temperatureC ?? 46) : nil,
+            memory: settings.showMenuBarMemory ? MenuBarMetricFormat.memory(monitor.memory.usedBytes) : nil,
+            network: settings.showMenuBarNetwork ? MenuBarMetricFormat.network(monitor.network.downBytesPerSec) : nil,
+            battery: settings.showMenuBarBattery ? MenuBarMetricFormat.battery(monitor.battery.isPresent ? monitor.battery.percentage : 100) : nil,
+            batterySymbol: settings.showMenuBarBattery
+                ? TarsierSymbols.batterySymbol(
+                    percentage: monitor.battery.isPresent ? monitor.battery.percentage : 100,
+                    isCharging: monitor.battery.isPresent ? monitor.battery.isCharging : false
+                )
+                : nil,
+            power: settings.showMenuBarPower ? MenuBarMetricFormat.power(monitor.thermal.effectiveSystemPowerWatts ?? 12.4) : nil,
+            fans: settings.showMenuBarFan ? previewFans : []
+        )
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
@@ -1012,92 +1038,17 @@ private struct SettingsMenuBarLivePreview: View {
 
             HStack {
                 Spacer()
-                HStack(spacing: 7) {
+                HStack(spacing: MenuBarLayout.iconToLabelSpacing) {
                     if shouldShowPreviewIcon {
                         TarsierMenuBarIcon(pose: eyeAnimator.pose)
                     }
 
-                    if settings.showMenuBarSparkline {
-                        SmoothWaveChart(
-                            primary: Array(monitor.cpuHistory.suffix(18)),
-                            primaryColor: .primary,
-                            maxValue: 100,
-                            lineWidth: 1.25
-                        )
-                        .frame(width: 24, height: 12)
-                    }
-
-                    if settings.showMenuBarCPU {
-                        MenuBarFixedWidthSlot(
-                            template: MenuBarMetricSlotTemplate.cpu,
-                            font: .system(size: 11.5, weight: .semibold).monospacedDigit()
-                        ) {
-                            Text(MenuBarMetricFormat.cpu(monitor.cpu.totalUsage))
-                                .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
-                        }
-                    }
-
-                    if settings.showMenuBarTemp {
-                        MenuBarFixedWidthSlot(
-                            template: MenuBarMetricSlotTemplate.temperature,
-                            font: .system(size: 11.5, weight: .medium).monospacedDigit()
-                        ) {
-                            MenuBarTemperatureView(celsius: monitor.cpu.temperatureC ?? 46, fontSize: 11.5)
-                        }
-                    }
-
-                    if settings.showMenuBarMemory {
-                        MenuBarFixedWidthSlot(
-                            template: MenuBarMetricSlotTemplate.memory,
-                            font: .system(size: 11.5, weight: .medium).monospacedDigit()
-                        ) {
-                            Text(MenuBarMetricFormat.memory(monitor.memory.usedBytes))
-                                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
-                        }
-                    }
-
-                    if settings.showMenuBarNetwork {
-                        MenuBarFixedWidthSlot(
-                            template: MenuBarMetricSlotTemplate.network,
-                            font: .system(size: 11, weight: .medium).monospacedDigit()
-                        ) {
-                            Text(MenuBarMetricFormat.network(monitor.network.downBytesPerSec))
-                                .font(.system(size: 11, weight: .medium).monospacedDigit())
-                        }
-                    }
-
-                    if settings.showMenuBarBattery {
-                        MenuBarFixedWidthSlot(
-                            template: MenuBarMetricSlotTemplate.battery,
-                            font: .system(size: 11.5, weight: .medium).monospacedDigit()
-                        ) {
-                            Text(MenuBarMetricFormat.battery(monitor.battery.isPresent ? monitor.battery.percentage : 100))
-                                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
-                        }
-                    }
-
-                    if settings.showMenuBarPower {
-                        MenuBarFixedWidthSlot(
-                            template: MenuBarMetricSlotTemplate.power,
-                            font: .system(size: 11.5, weight: .medium).monospacedDigit()
-                        ) {
-                            Text(MenuBarMetricFormat.power(monitor.thermal.effectiveSystemPowerWatts ?? 12.4))
-                                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
-                        }
-                    }
-
-                    if settings.showMenuBarFan {
-                        let previewFans: [FanSensorMetrics] = monitor.thermal.hasFans
-                            ? monitor.thermal.fans
-                            : [
-                                FanSensorMetrics(index: 0, currentRPM: 1850),
-                                FanSensorMetrics(index: 1, currentRPM: 1920)
-                            ]
-                        MenuBarFanSpeedView(fans: previewFans)
+                    if previewReadings.hasMetrics {
+                        MenuBarStatusLabelView(readings: previewReadings)
                     }
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
                 .background(
                     TarsierPalette.cardBackground,
                     in: Capsule()
@@ -1110,9 +1061,10 @@ private struct SettingsMenuBarLivePreview: View {
                     guard shouldShowPreviewIcon, settings.animateMenuBarIcon else { return }
                     switch phase {
                     case .active(let location):
-                        // 眼睛位于胶囊左侧内边距 12pt 起宽 20pt，中心 (22, 14)
-                        let nx = (location.x - 22.0) / 30.0
-                        let ny = (location.y - 14.0) / 14.0
+                        // 眼睛位于胶囊左侧内边距 10pt 起，中心 X = 10 + iconWidth / 2
+                        let eyeCenterX = 10.0 + MenuBarLayout.iconSize.width * 0.5
+                        let nx = (location.x - eyeCenterX) / 28.0
+                        let ny = (location.y - 12.5) / 13.0
                         eyeAnimator.updateHover(normalizedX: nx, normalizedY: ny)
                     case .ended:
                         eyeAnimator.endHover()
