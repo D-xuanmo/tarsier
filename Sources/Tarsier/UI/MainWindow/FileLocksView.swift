@@ -76,12 +76,8 @@ struct FileLocksView: View {
                                     variant: .destructiveProminent,
                                     size: .compact
                                 ) {
-                                    let pids = Set(fileLocksState.fileLocks.map(\.pid))
-                                    for pid in pids {
-                                        if let item = fileLocksState.fileLocks.first(where: { $0.pid == pid }) {
-                                            monitor.terminateProcess(pid: pid, name: item.processName, force: false)
-                                        }
-                                    }
+                                    let targets = fileLocksState.fileLocks.map { (pid: $0.pid, name: $0.processName) }
+                                    monitor.terminateProcesses(targets, force: false)
                                 }
                             }
                         }

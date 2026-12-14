@@ -162,6 +162,7 @@ final class SystemMonitor: ObservableObject {
     var battery = BatteryMetrics()
     var thermal = ThermalMetrics()
     var isUpdatingFanControl: Bool = false
+    private var isPrivilegedTerminationInFlight: Bool = false
 
     private(set) var performanceHistory = PerformanceHistory()
     private var didLoadPerformanceHistory = false
@@ -777,33 +778,286 @@ final class SystemMonitor: ObservableObject {
         }
     }
 
+    private func schedulePostTerminationRefresh(includeFileLocks: Bool) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            guard let self else { return }
+            self.sampleNow(includeConnections: true)
+            if includeFileLocks && !self.fileLockTargetPath.isEmpty {
+                self.scanFileLocks(for: self.fileLockTargetPath)
+            }
+        }
+    }
+
     func terminateProcess(pid: Int32, name: String, force: Bool) {
-        let ok = ProcessCollector.terminateProcess(pid: pid, force: force)
-        if ok {
+        switch ProcessCollector.sendSignal(pid: pid, force: force) {
+        case .succeeded:
             showToast(force
                 ? L10n.t("已强制结束 \(name)", "Force quit \(name)")
                 : L10n.t("已请求退出 \(name)", "Requested quit for \(name)"))
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                self.sampleNow(includeConnections: true)
-                if !self.fileLockTargetPath.isEmpty {
-                    self.scanFileLocks(for: self.fileLockTargetPath)
+            schedulePostTerminationRefresh(includeFileLocks: true)
+        case .notFound:
+            showToast(L10n.t(
+                "\(name) (PID \(pid)) 已退出或不存在",
+                "\(name) (PID \(pid)) has already exited"
+            ))
+            schedulePostTerminationRefresh(includeFileLocks: true)
+        case .failed:
+            if pid <= 1 {
+                showToast(L10n.t(
+                    "无法结束受系统保护的关键进程 \(name) (PID \(pid))",
+                    "Cannot terminate critical system process \(name) (PID \(pid))"
+                ))
+            } else {
+                showToast(L10n.t(
+                    "无法结束 \(name) (PID \(pid))",
+                    "Failed to terminate \(name) (PID \(pid))"
+                ))
+            }
+        case .permissionDenied:
+            guard !isPrivilegedTerminationInFlight else {
+                showToast(L10n.t(
+                    "正在等待管理员授权，请先完成当前授权窗口",
+                    "Waiting for administrator authorization"
+                ))
+                return
+            }
+            let prompt = force
+                ? L10n.t(
+                    "Tarsier 需要管理员权限，以强制结束进程 \(name) (PID \(pid))。",
+                    "Tarsier needs administrator privileges to force quit \(name) (PID \(pid))."
+                )
+                : L10n.t(
+                    "Tarsier 需要管理员权限，以结束进程 \(name) (PID \(pid))。",
+                    "Tarsier needs administrator privileges to quit \(name) (PID \(pid))."
+                )
+            isPrivilegedTerminationInFlight = true
+            Task { @MainActor [weak self] in
+                defer { self?.isPrivilegedTerminationInFlight = false }
+                let result = await ProcessCollector.terminateProcessesPrivileged(
+                    pids: [pid],
+                    force: force,
+                    prompt: prompt
+                )
+                guard let self else { return }
+                switch result {
+                case .completed(let stats):
+                    if stats.killedCount > 0 {
+                        self.showToast(force
+                            ? L10n.t("已通过管理员权限强制结束 \(name)", "Force quit \(name) with administrator privileges")
+                            : L10n.t("已通过管理员权限请求退出 \(name)", "Requested quit for \(name) with administrator privileges"))
+                        self.schedulePostTerminationRefresh(includeFileLocks: true)
+                    } else if stats.missingCount > 0 && stats.deniedCount == 0 {
+                        self.showToast(L10n.t(
+                            "\(name) (PID \(pid)) 已退出或不存在",
+                            "\(name) (PID \(pid)) has already exited"
+                        ))
+                        self.schedulePostTerminationRefresh(includeFileLocks: true)
+                    } else {
+                        self.showToast(L10n.t(
+                            "无法结束 \(name) (PID \(pid))，进程可能受 macOS 系统保护",
+                            "Failed to terminate \(name) (PID \(pid)); process may be protected by macOS"
+                        ))
+                    }
+                case .cancelled:
+                    break
+                case .failure(let msg):
+                    self.showToast(L10n.t(
+                        "提权结束 \(name) 失败：\(msg)",
+                        "Privileged termination failed for \(name): \(msg)"
+                    ))
                 }
             }
-        } else {
+        }
+    }
+
+    func terminateProcesses(_ targets: [(pid: Int32, name: String)], force: Bool) {
+        var uniqueTargets: [(pid: Int32, name: String)] = []
+        var seen: Set<Int32> = []
+        for target in targets where seen.insert(target.pid).inserted {
+            uniqueTargets.append(target)
+        }
+        guard !uniqueTargets.isEmpty else { return }
+        if uniqueTargets.count == 1, let single = uniqueTargets.first {
+            terminateProcess(pid: single.pid, name: single.name, force: force)
+            return
+        }
+
+        let direct = ProcessCollector.terminateProcessesDirectly(
+            pids: uniqueTargets.map(\.pid),
+            force: force
+        )
+        if direct.permissionDeniedPids.isEmpty {
+            if direct.killedCount > 0 {
+                showToast(force
+                    ? L10n.t("已强制结束 \(direct.killedCount) 个进程", "Force quit \(direct.killedCount) \(direct.killedCount == 1 ? "process" : "processes")")
+                    : L10n.t("已请求退出 \(direct.killedCount) 个进程", "Requested quit for \(direct.killedCount) \(direct.killedCount == 1 ? "process" : "processes")"))
+                schedulePostTerminationRefresh(includeFileLocks: true)
+            } else if direct.notFoundCount > 0 && direct.failedCount == 0 {
+                showToast(L10n.t("目标进程均已退出或不存在", "All target processes have already exited"))
+                schedulePostTerminationRefresh(includeFileLocks: true)
+            } else {
+                showToast(L10n.t("无法结束选中的进程", "Failed to terminate selected processes"))
+            }
+            return
+        }
+
+        guard !isPrivilegedTerminationInFlight else {
             showToast(L10n.t(
-                "无法结束 \(name) (PID \(pid))，可能需要更高权限",
-                "Failed to terminate \(name) (PID \(pid)); elevated privileges may be required"
+                "正在等待管理员授权，请先完成当前授权窗口",
+                "Waiting for administrator authorization"
             ))
+            return
+        }
+        let deniedCount = direct.permissionDeniedPids.count
+        let prompt = force
+            ? L10n.t(
+                "Tarsier 需要管理员权限，以强制结束 \(deniedCount) 个受限进程。",
+                "Tarsier needs administrator privileges to force quit \(deniedCount) restricted \(deniedCount == 1 ? "process" : "processes")."
+            )
+            : L10n.t(
+                "Tarsier 需要管理员权限，以结束 \(deniedCount) 个受限进程。",
+                "Tarsier needs administrator privileges to quit \(deniedCount) restricted \(deniedCount == 1 ? "process" : "processes")."
+            )
+        isPrivilegedTerminationInFlight = true
+        Task { @MainActor [weak self] in
+            defer { self?.isPrivilegedTerminationInFlight = false }
+            let result = await ProcessCollector.terminateProcessesPrivileged(
+                pids: direct.permissionDeniedPids,
+                force: force,
+                prompt: prompt
+            )
+            guard let self else { return }
+            switch result {
+            case .completed(let stats):
+                let totalKilled = direct.killedCount + stats.killedCount
+                if totalKilled > 0 && stats.deniedCount == 0 {
+                    self.showToast(L10n.t(
+                        "已通过管理员权限结束 \(totalKilled) 个进程",
+                        "Terminated \(totalKilled) \(totalKilled == 1 ? "process" : "processes") with administrator privileges"
+                    ))
+                    self.schedulePostTerminationRefresh(includeFileLocks: true)
+                } else if totalKilled > 0 && stats.deniedCount > 0 {
+                    self.showToast(L10n.t(
+                        "已结束 \(totalKilled) 个进程，另有 \(stats.deniedCount) 个受系统保护无法结束",
+                        "Terminated \(totalKilled) \(totalKilled == 1 ? "process" : "processes"); \(stats.deniedCount) protected by macOS"
+                    ))
+                    self.schedulePostTerminationRefresh(includeFileLocks: true)
+                } else if stats.missingCount > 0 && stats.deniedCount == 0 {
+                    self.showToast(L10n.t("目标进程均已退出或不存在", "All target processes have already exited"))
+                    self.schedulePostTerminationRefresh(includeFileLocks: true)
+                } else {
+                    self.showToast(L10n.t(
+                        "无法结束受限进程，进程可能受 macOS 系统保护",
+                        "Failed to terminate restricted processes; they may be protected by macOS"
+                    ))
+                }
+            case .cancelled:
+                if direct.killedCount > 0 {
+                    self.showToast(L10n.t(
+                        "已结束 \(direct.killedCount) 个进程，其余进程已取消管理员授权",
+                        "Terminated \(direct.killedCount) \(direct.killedCount == 1 ? "process" : "processes"); authorization cancelled for remaining"
+                    ))
+                    self.schedulePostTerminationRefresh(includeFileLocks: true)
+                }
+            case .failure(let msg):
+                self.showToast(L10n.t(
+                    "提权结束进程失败：\(msg)",
+                    "Privileged termination failed: \(msg)"
+                ))
+            }
         }
     }
 
     func terminateProcessTree(pid: Int32, name: String, force: Bool) {
-        let count = ProcessCollector.terminateProcessTree(rootPid: pid, allProcesses: processes, force: force)
-        showToast(count > 0
-            ? L10n.t("已结束 \(name) 进程树（共 \(count) 个进程）", "Terminated \(name) process tree (\(count) \(count == 1 ? "process" : "processes"))")
-            : L10n.t("无法结束进程树，可能需要更高权限", "Failed to terminate process tree; elevated privileges may be required"))
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-            self.sampleNow(includeConnections: true)
+        let direct = ProcessCollector.terminateProcessTreeDetailed(
+            rootPid: pid,
+            allProcesses: processes,
+            force: force
+        )
+        if direct.permissionDeniedPids.isEmpty {
+            if direct.killedCount > 0 {
+                showToast(L10n.t(
+                    "已结束 \(name) 进程树（共 \(direct.killedCount) 个进程）",
+                    "Terminated \(name) process tree (\(direct.killedCount) \(direct.killedCount == 1 ? "process" : "processes"))"
+                ))
+                schedulePostTerminationRefresh(includeFileLocks: false)
+            } else if direct.notFoundCount > 0 && direct.failedCount == 0 {
+                showToast(L10n.t(
+                    "\(name) 进程树已退出或不存在",
+                    "\(name) process tree has already exited"
+                ))
+                schedulePostTerminationRefresh(includeFileLocks: false)
+            } else {
+                showToast(L10n.t(
+                    "无法结束 \(name) 进程树",
+                    "Failed to terminate \(name) process tree"
+                ))
+            }
+            return
+        }
+
+        guard !isPrivilegedTerminationInFlight else {
+            showToast(L10n.t(
+                "正在等待管理员授权，请先完成当前授权窗口",
+                "Waiting for administrator authorization"
+            ))
+            return
+        }
+        let deniedCount = direct.permissionDeniedPids.count
+        let prompt = L10n.t(
+            "Tarsier 需要管理员权限，以结束 \(name) 进程树中的 \(deniedCount) 个受限进程。",
+            "Tarsier needs administrator privileges to terminate \(deniedCount) restricted \(deniedCount == 1 ? "process" : "processes") in \(name)'s process tree."
+        )
+        isPrivilegedTerminationInFlight = true
+        Task { @MainActor [weak self] in
+            defer { self?.isPrivilegedTerminationInFlight = false }
+            let result = await ProcessCollector.terminateProcessesPrivileged(
+                pids: direct.permissionDeniedPids,
+                force: force,
+                prompt: prompt
+            )
+            guard let self else { return }
+            switch result {
+            case .completed(let stats):
+                let totalKilled = direct.killedCount + stats.killedCount
+                if totalKilled > 0 && stats.deniedCount == 0 {
+                    self.showToast(L10n.t(
+                        "已通过管理员权限结束 \(name) 进程树（共 \(totalKilled) 个进程）",
+                        "Terminated \(name) process tree with administrator privileges (\(totalKilled) \(totalKilled == 1 ? "process" : "processes"))"
+                    ))
+                    self.schedulePostTerminationRefresh(includeFileLocks: false)
+                } else if totalKilled > 0 && stats.deniedCount > 0 {
+                    self.showToast(L10n.t(
+                        "已结束 \(name) 进程树中的 \(totalKilled) 个进程，另有 \(stats.deniedCount) 个受系统保护无法结束",
+                        "Terminated \(totalKilled) \(totalKilled == 1 ? "process" : "processes") in \(name)'s tree; \(stats.deniedCount) protected by macOS"
+                    ))
+                    self.schedulePostTerminationRefresh(includeFileLocks: false)
+                } else if stats.missingCount > 0 && stats.deniedCount == 0 {
+                    self.showToast(L10n.t(
+                        "\(name) 进程树已退出或不存在",
+                        "\(name) process tree has already exited"
+                    ))
+                    self.schedulePostTerminationRefresh(includeFileLocks: false)
+                } else {
+                    self.showToast(L10n.t(
+                        "无法结束 \(name) 进程树，进程可能受 macOS 系统保护",
+                        "Failed to terminate \(name) process tree; processes may be protected by macOS"
+                    ))
+                }
+            case .cancelled:
+                if direct.killedCount > 0 {
+                    self.showToast(L10n.t(
+                        "已结束 \(direct.killedCount) 个进程，其余进程已取消管理员授权",
+                        "Terminated \(direct.killedCount) \(direct.killedCount == 1 ? "process" : "processes"); authorization cancelled for remaining"
+                    ))
+                    self.schedulePostTerminationRefresh(includeFileLocks: false)
+                }
+            case .failure(let msg):
+                self.showToast(L10n.t(
+                    "提权结束进程树失败：\(msg)",
+                    "Privileged process tree termination failed: \(msg)"
+                ))
+            }
         }
     }
 

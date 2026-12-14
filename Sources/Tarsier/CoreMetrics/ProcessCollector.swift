@@ -340,12 +340,56 @@ final class ProcessCollector {
 
     // MARK: - Process Controls
 
-    static func terminateProcess(pid: Int32, force: Bool) -> Bool {
-        let sig = force ? SIGKILL : SIGTERM
-        return kill(pid, sig) == 0
+    enum DirectTerminationOutcome: Sendable, Equatable {
+        case succeeded
+        case permissionDenied
+        case notFound
+        case failed(Int32)
     }
 
-    static func terminateProcessTree(rootPid: Int32, allProcesses: [ProcessItem], force: Bool) -> Int {
+    struct BatchDirectTerminationResult: Sendable, Equatable {
+        let killedCount: Int
+        let permissionDeniedPids: [Int32]
+        let notFoundCount: Int
+        let failedCount: Int
+    }
+
+    struct PrivilegedTerminationStats: Sendable, Equatable {
+        let killedCount: Int
+        let deniedCount: Int
+        let missingCount: Int
+    }
+
+    enum PrivilegedTerminationResult: Sendable, Equatable {
+        case completed(PrivilegedTerminationStats)
+        case cancelled
+        case failure(String)
+    }
+
+    static func sendSignal(pid: Int32, force: Bool) -> DirectTerminationOutcome {
+        // 严格拒绝 pid <= 1（0 会波及整个进程组，-1 会波及全部进程，1 为 launchd）
+        guard pid > 1 else { return .failed(EINVAL) }
+        let sig = force ? SIGKILL : SIGTERM
+        if kill(pid, sig) == 0 {
+            return .succeeded
+        }
+        let err = errno
+        switch err {
+        case EPERM:
+            return .permissionDenied
+        case ESRCH:
+            return .notFound
+        default:
+            return .failed(err)
+        }
+    }
+
+    static func terminateProcess(pid: Int32, force: Bool) -> Bool {
+        sendSignal(pid: pid, force: force) == .succeeded
+    }
+
+    static func collectProcessTreePids(rootPid: Int32, allProcesses: [ProcessItem]) -> [Int32] {
+        guard rootPid > 1 else { return [] }
         var childrenMap: [Int32: [Int32]] = [:]
         for p in allProcesses {
             childrenMap[p.ppid, default: []].append(p.pid)
@@ -356,19 +400,173 @@ final class ProcessCollector {
         while let cur = stack.popLast() {
             if visited.contains(cur) { continue }
             visited.insert(cur)
-            toKill.append(cur)
+            if cur > 1 {
+                toKill.append(cur)
+            }
             for child in childrenMap[cur] ?? [] {
                 stack.append(child)
             }
         }
         // 先杀子进程再杀父进程
+        return Array(toKill.reversed())
+    }
+
+    static func terminateProcessesDirectly(pids: [Int32], force: Bool) -> BatchDirectTerminationResult {
         var killed = 0
-        for pid in toKill.reversed() {
-            if terminateProcess(pid: pid, force: force) {
+        var denied: [Int32] = []
+        var notFound = 0
+        var failed = 0
+        var seen: Set<Int32> = []
+
+        for pid in pids {
+            guard seen.insert(pid).inserted else { continue }
+            switch sendSignal(pid: pid, force: force) {
+            case .succeeded:
                 killed += 1
+            case .permissionDenied:
+                denied.append(pid)
+            case .notFound:
+                notFound += 1
+            case .failed:
+                failed += 1
             }
         }
-        return killed
+
+        return BatchDirectTerminationResult(
+            killedCount: killed,
+            permissionDeniedPids: denied,
+            notFoundCount: notFound,
+            failedCount: failed
+        )
+    }
+
+    static func terminateProcessTreeDetailed(
+        rootPid: Int32,
+        allProcesses: [ProcessItem],
+        force: Bool
+    ) -> BatchDirectTerminationResult {
+        let pids = collectProcessTreePids(rootPid: rootPid, allProcesses: allProcesses)
+        guard !pids.isEmpty else {
+            return BatchDirectTerminationResult(killedCount: 0, permissionDeniedPids: [], notFoundCount: 0, failedCount: 1)
+        }
+        return terminateProcessesDirectly(pids: pids, force: force)
+    }
+
+    static func terminateProcessTree(rootPid: Int32, allProcesses: [ProcessItem], force: Bool) -> Int {
+        terminateProcessTreeDetailed(rootPid: rootPid, allProcesses: allProcesses, force: force).killedCount
+    }
+
+    static func sanitizedPrivilegedPids(_ pids: [Int32]) -> [Int32] {
+        var seen: Set<Int32> = []
+        var result: [Int32] = []
+        result.reserveCapacity(pids.count)
+        for pid in pids where pid > 1 {
+            if seen.insert(pid).inserted {
+                result.append(pid)
+            }
+        }
+        return result
+    }
+
+    static func buildPrivilegedKillShellCommand(pids: [Int32], force: Bool) -> String? {
+        let validPids = sanitizedPrivilegedPids(pids)
+        guard !validPids.isEmpty else { return nil }
+        let signalFlag = force ? "-KILL" : "-TERM"
+        let pidList = validPids.map(String.init).joined(separator: " ")
+        return "killed=0; denied=0; missing=0; for p in \(pidList); do err=$(LC_ALL=C /bin/kill \(signalFlag) \"$p\" 2>&1); rc=$?; if [ \"$rc\" -eq 0 ]; then killed=$((killed + 1)); else case \"$err\" in *\"No such process\"*|*\"no such process\"*) missing=$((missing + 1)) ;; *) denied=$((denied + 1)) ;; esac; fi; done; echo \"KILLED=$killed DENIED=$denied MISSING=$missing\""
+    }
+
+    static func escapeAppleScript(_ str: String) -> String {
+        str
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+    }
+
+    static func buildPrivilegedKillAppleScript(shellCommand: String, prompt: String) -> String {
+        "do shell script \"\(escapeAppleScript(shellCommand))\" with prompt \"\(escapeAppleScript(prompt))\" with administrator privileges"
+    }
+
+    static func parsePrivilegedKillOutput(_ output: String) -> PrivilegedTerminationStats? {
+        var killed: Int?
+        var denied: Int?
+        var missing: Int?
+        for token in output.split(whereSeparator: { $0.isWhitespace || $0.isNewline }) {
+            if token.hasPrefix("KILLED="), let value = Int(token.dropFirst("KILLED=".count)), value >= 0 {
+                killed = value
+            } else if token.hasPrefix("DENIED="), let value = Int(token.dropFirst("DENIED=".count)), value >= 0 {
+                denied = value
+            } else if token.hasPrefix("MISSING="), let value = Int(token.dropFirst("MISSING=".count)), value >= 0 {
+                missing = value
+            }
+        }
+        guard let killed, let denied, let missing else { return nil }
+        return PrivilegedTerminationStats(killedCount: killed, deniedCount: denied, missingCount: missing)
+    }
+
+    static func terminateProcessesPrivileged(
+        pids: [Int32],
+        force: Bool,
+        prompt: String
+    ) async -> PrivilegedTerminationResult {
+        guard let shellCmd = buildPrivilegedKillShellCommand(pids: pids, force: force) else {
+            return .failure("No valid target PIDs")
+        }
+        let appleScript = buildPrivilegedKillAppleScript(shellCommand: shellCmd, prompt: prompt)
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let result = runPrivilegedKillAppleScriptSync(appleScript)
+                continuation.resume(returning: result)
+            }
+        }
+    }
+
+    private static func runPrivilegedKillAppleScriptSync(_ appleScript: String) -> PrivilegedTerminationResult {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        proc.arguments = ["-e", appleScript]
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+
+        do {
+            try proc.run()
+        } catch {
+            return .failure(error.localizedDescription)
+        }
+
+        let group = DispatchGroup()
+        var outData = Data()
+        var errData = Data()
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
+
+        proc.waitUntilExit()
+        group.wait()
+
+        if proc.terminationStatus == 0 {
+            let outText = String(data: outData, encoding: .utf8) ?? ""
+            if let stats = parsePrivilegedKillOutput(outText) {
+                return .completed(stats)
+            }
+            return .failure("Unexpected privileged termination output")
+        }
+
+        let errText = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if errText.contains("-128") || errText.localizedCaseInsensitiveContains("User canceled") || errText.contains("用户已取消") {
+            return .cancelled
+        }
+        return .failure(errText.isEmpty ? "Privileged command failed (exit \(proc.terminationStatus))" : errText)
     }
 
     static func readUsage(pid: Int32, into usage: inout rusage_info_v6) -> Int32 {
