@@ -5,7 +5,7 @@ import Foundation
 public enum FanHelperProtocol {
     public static let label = "com.tarsier.fanhelper"
     /// 仅当 Helper 协议或 SMC 写入逻辑有不兼容变更时递增；主程序常规版本更新不会触发重新授权。
-    public static let helperVersion = 2
+    public static let helperVersion = 3
     public static let bundledHelperName = "TarsierFanHelper"
 
     public static let installedHelperDir = "/Library/PrivilegedHelperTools"

@@ -342,22 +342,71 @@ public final class SMCFanWriter {
     }
 
     private func finishRestore(count: Int, restoring index: Int?) -> Result<Void, SMCWriteError> {
-        let mask = getKeyInfo("FS! ").flatMap(decodeNumeric)
-        var otherFanIsManual = false
-        for i in 0..<count {
-            let mode = getKeyInfo("F\(i)Md").flatMap(decodeNumeric)
-            guard let manual = Self.manualMode(index: i, mode: mode, mask: mask) else {
-                return .failure(SMCWriteError(message: "Cannot verify fan \(i + 1) mode"))
+        let verification = Self.verifyRestore(
+            count: count,
+            restoring: index,
+            readState: {
+                let mask = self.getKeyInfo("FS! ").flatMap(self.decodeNumeric)
+                let modes = (0..<count).map { self.getKeyInfo("F\($0)Md").flatMap(self.decodeNumeric) }
+                return (modes, mask)
+            },
+            sleep: { Thread.sleep(forTimeInterval: $0) }
+        )
+        switch verification {
+        case .failure(let error):
+            return .failure(error)
+        case .success(let otherFanIsManual):
+            if index != nil && !otherFanIsManual {
+                return setThermalUnlockIfPresent(false)
             }
-            if manual {
-                if index == nil || index == i {
-                    return .failure(SMCWriteError(message: "Fan \(i + 1) is still in manual mode"))
+            return .success(())
+        }
+    }
+
+    /// Apple Silicon 的 AppleSMC 固件对 `F%dMd` 的状态切换是异步的（实测需约 100–250ms 才会从 1 回落到 0），
+    /// 写入自动模式后需短暂轮询回读，避免误判为仍处于手动模式。
+    public static func verifyRestore(
+        count: Int,
+        restoring index: Int?,
+        maxAttempts: Int = 30,
+        pollInterval: TimeInterval = 0.05,
+        readState: () -> (modes: [Double?], mask: Double?),
+        sleep: (TimeInterval) -> Void
+    ) -> Result<Bool, SMCWriteError> {
+        let attempts = max(1, maxAttempts)
+        var lastError = SMCWriteError(message: "Cannot verify fan mode")
+
+        for attempt in 0..<attempts {
+            let (modes, mask) = readState()
+            var otherFanIsManual = false
+            var attemptError: SMCWriteError?
+
+            for i in 0..<count {
+                let mode = i < modes.count ? modes[i] : nil
+                guard let manual = Self.manualMode(index: i, mode: mode, mask: mask) else {
+                    attemptError = SMCWriteError(message: "Cannot verify fan \(i + 1) mode")
+                    break
                 }
-                otherFanIsManual = true
+                if manual {
+                    if index == nil || index == i {
+                        attemptError = SMCWriteError(message: "Fan \(i + 1) is still in manual mode")
+                        break
+                    }
+                    otherFanIsManual = true
+                }
+            }
+
+            if let attemptError {
+                lastError = attemptError
+                if attempt + 1 < attempts {
+                    sleep(pollInterval)
+                }
+            } else {
+                return .success(otherFanIsManual)
             }
         }
-        if index != nil && !otherFanIsManual { return setThermalUnlockIfPresent(false) }
-        return .success(())
+
+        return .failure(lastError)
     }
 
     public static func manualMode(index: Int, mode: Double?, mask: Double?) -> Bool? {

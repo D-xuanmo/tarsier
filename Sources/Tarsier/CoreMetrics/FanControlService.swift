@@ -63,8 +63,11 @@ enum FanHelperStatus: Sendable, Equatable {
             return L10n.t("当前账户已启用免密调速。", "Passwordless fan control is enabled for this account.")
         case .accessDenied:
             return L10n.t("当前账户每次调速都需要管理员授权。", "This account requires administrator approval for each adjustment.")
-        case .needsUpdate:
-            return L10n.t("旧版助手未限制账户，请更新助手或将其移除。", "The old helper allows other accounts to adjust fans. Update or remove it.")
+        case .needsUpdate(let installedVersion):
+            if installedVersion < 2 {
+                return L10n.t("旧版助手未限制账户，请更新助手或将其移除。", "The old helper allows other accounts to adjust fans. Update or remove it.")
+            }
+            return L10n.t("有新版调速助手可用，请更新以应用最新修复。", "A newer fan helper is available. Update it to apply the latest fixes.")
         case .needsRepair:
             return L10n.t("调速助手未响应，请重新授权或移除助手。", "The fan helper is not responding. Repair or remove it.")
         case .notInstalled:
@@ -129,7 +132,8 @@ enum FanControlService {
     static func checkHelperStatusSync(
         helperPath: String = FanHelperProtocol.installedHelperPath,
         plistPath: String = FanHelperProtocol.launchDaemonPlistPath,
-        socketPath: String = FanHelperProtocol.socketPath
+        socketPath: String = FanHelperProtocol.socketPath,
+        timeoutSeconds: Double = 2.5
     ) -> FanHelperStatus {
         let fm = FileManager.default
         let hasBinary = fm.fileExists(atPath: helperPath)
@@ -140,7 +144,7 @@ enum FanControlService {
         guard hasBinary, hasPlist else {
             return .needsRepair
         }
-        switch FanHelperSocketClient.send(.ping, socketPath: socketPath, timeoutSeconds: 1.5) {
+        switch FanHelperSocketClient.send(.ping, socketPath: socketPath, timeoutSeconds: timeoutSeconds) {
         case .success(.ok(let version)):
             if version >= FanHelperProtocol.helperVersion {
                 return .installed(version: version)
@@ -367,17 +371,27 @@ enum FanControlService {
         }
 
         // 首次调速与设置页安装都需确认当前账户能连接新版助手。
-        for _ in 0..<12 {
-            switch checkHelperStatusSync() {
+        // 新安装的 ad-hoc 签名二进制首次被 launchd 拉起时，syspolicyd 扫描可能耗时 1~2 秒，需留足超时与重试窗口。
+        var lastStatus: FanHelperStatus = .needsRepair
+        for attempt in 0..<20 {
+            let status = checkHelperStatusSync(timeoutSeconds: 3.0)
+            lastStatus = status
+            switch status {
             case .installed:
                 return .success
             case .accessDenied:
                 return .failure("The current account cannot access the installed fan helper.")
             case .needsUpdate:
-                return .failure("The previous fan helper is still active. Please update it in Settings.")
+                if attempt >= 10 {
+                    return .failure("The previous fan helper is still active. Please update it in Settings.")
+                }
+                Thread.sleep(forTimeInterval: 0.1)
             case .notInstalled, .needsRepair:
                 Thread.sleep(forTimeInterval: 0.1)
             }
+        }
+        if case .needsUpdate = lastStatus {
+            return .failure("The previous fan helper is still active. Please update it in Settings.")
         }
         return .failure("Helper installed, but background daemon socket did not respond. Please allow Tarsier in System Settings → Login Items.")
     }
