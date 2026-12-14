@@ -29,7 +29,7 @@ enum SystemConnectionTable {
         task.standardInput = FileHandle.nullDevice
         let pipe = Pipe()
         task.standardOutput = pipe
-        task.standardError = pipe
+        task.standardError = FileHandle.nullDevice
         try task.run()
         // 采样队列还负责其余系统指标，系统工具异常时避免一直阻塞。
         let timeout = DispatchWorkItem { [weak task] in
@@ -65,8 +65,10 @@ enum SystemConnectionTable {
             }
             // 进程名可以包含空格、点或逗号，从行尾解析最后一个 .PID。
             let kind = line.prefix(while: { !$0.isWhitespace })
-            let ipv6 = kind == "tcp6" || kind == "udp6"
-            guard (ipv6 || kind == "tcp4" || kind == "udp4") && line.contains("<->") else {
+            let unknownFamilySocket = kind == "tcp?" || kind == "udp?" || kind == "quic?"
+            let ipv6 = kind == "tcp6" || kind == "udp6" || kind == "quic6"
+            let ipv4 = kind == "tcp4" || kind == "udp4" || kind == "quic4"
+            guard (ipv4 || ipv6 || unknownFamilySocket) && line.contains("<->") else {
                 owner = nil
                 var row = line
                 var counters: Traffic?
@@ -99,7 +101,8 @@ enum SystemConnectionTable {
                 if let name = processNames[pid] {
                     owner = (pid, name)
                 } else if processNames.isEmpty {
-                    owner = (pid, String(label[..<dot]))
+                    let parsedName = String(label[..<dot])
+                    owner = (pid, parsedName.isEmpty ? "PID \(pid)" : parsedName)
                 }
                 continue
             }
@@ -107,6 +110,7 @@ enum SystemConnectionTable {
                 if !sawProcess { snapshot.incomplete = true }
                 continue
             }
+            if unknownFamilySocket { continue }
             let fields = line.dropFirst(kind.count).split(separator: ",", omittingEmptySubsequences: false)
             guard fields.count >= 2 else {
                 snapshot.incomplete = true

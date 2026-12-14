@@ -27,6 +27,34 @@ struct PortScanTests {
         #expect(table.connections.allSatisfy { $0.pid == 22 && $0.processName == "Helper" && !$0.canRelease })
     }
 
+    @Test func systemTableHandlesQuicAndUnknownFamilySocketsWithoutDroppingOwner() {
+        let output = """
+        ,state,
+        browser.10,,
+        quic4 192.168.1.5:55000<->142.250.1.1:443,,
+        helper.22,,
+        tcp?  ?<->?,Closed,
+        quic4 192.168.1.5:51234<->17.253.69.3:443,,
+        udp? ?<->?,,
+        quic6 fe80::1%en0.51235<->fe80::2%en0.443,,
+        tcp4 *:8443<->*:*,Listen,
+        """
+        let table = SystemConnectionTable.parse(output, processNames: [22: "Helper"])
+        #expect(!table.incomplete)
+        #expect(table.connections.map(\.proto) == ["UDP", "UDP", "TCP"])
+        #expect(table.connections.map(\.localPort) == [51234, 51235, 8443])
+        #expect(table.connections.map(\.state) == ["ACTIVE", "ACTIVE", "LISTEN"])
+        #expect(table.connections.allSatisfy { $0.pid == 22 && $0.processName == "Helper" })
+
+        let orphanUnknown = SystemConnectionTable.parse(",state,\ntcp?  ?<->?,Closed,", processNames: [22: "Helper"])
+        #expect(orphanUnknown.incomplete)
+        #expect(orphanUnknown.connections.isEmpty)
+
+        let nameless = SystemConnectionTable.parse(",state,\n.99,,\ntcp4 *:9090<->*:*,Listen,", processNames: [:])
+        #expect(!nameless.incomplete)
+        #expect(nameless.connections.map(\.processName) == ["PID 99"])
+    }
+
     @Test func incompleteSystemOutputCannotReassignConnectionsToPreviousProcess() {
         let output = """
         ,state,
