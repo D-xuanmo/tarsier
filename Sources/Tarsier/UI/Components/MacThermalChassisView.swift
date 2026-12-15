@@ -379,8 +379,8 @@ struct MacThermalChassisView: View {
         }
         .frame(width: compact ? 44 : 50, height: compact ? 44 : 50)
         .help(L10n.t(
-            "\(fan.localizedName)：\(rpmInt) RPM（\(fan.isManualMode ? "手动" : "自动")）",
-            "\(fan.localizedName): \(rpmInt) RPM (\(fan.isManualMode ? "Manual" : "Auto"))"
+            "\(fan.localizedName)：\(rpmInt) RPM（\(fan.controlMode.label)）",
+            "\(fan.localizedName): \(rpmInt) RPM (\(fan.controlMode.label))"
         ))
     }
 

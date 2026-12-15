@@ -94,14 +94,16 @@ final class TarsierAppDelegate: NSObject, NSApplicationDelegate {
             busy.runModal()
             return .terminateCancel
         }
-        guard monitor.thermal.hasManualFanMode else {
+        guard monitor.thermal.needsFanControlCheck else {
             return .terminateNow
         }
 
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = L10n.t("风扇当前处于手动调速模式", "Fans Are in Manual Speed Mode")
+        alert.messageText = monitor.thermal.hasManualFanMode
+            ? L10n.t("风扇当前处于手动调速模式", "Fans Are in Manual Speed Mode")
+            : L10n.t("无法确认风扇控制模式", "Unable to Verify Fan Control Mode")
         alert.informativeText = L10n.t(
             "退出 Tarsier 前建议恢复为 macOS 系统自动温控，避免风扇停留在固定转速导致过热或持续高噪音。",
             "Before quitting Tarsier, restoring macOS automatic fan control is recommended to prevent overheating or sustained fan noise."

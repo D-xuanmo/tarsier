@@ -1428,6 +1428,7 @@ final class SystemMonitor: ObservableObject {
             break
         case .failure(let msg):
             showToast(L10n.t("风扇调速失败：\(msg)", "Fan control failed: \(msg)"))
+            refreshThermalNow()
         }
     }
 

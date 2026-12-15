@@ -508,7 +508,7 @@ final class HardwareSensorsCollector {
         activeWirelessKeys = wirelessCandidates.compactMap { probeSMCTemperatureKey($0) }
 
         // 2. 风扇探测（FNum + F%dAc / F%dMn / F%dMx / F%dTg / F%dMd / FS!  / F%dID）
-        activeFanForceMaskKey = probeSMCNumericKey("FS! ", validRange: 0.0...65535.0)
+        activeFanForceMaskKey = getSMCKeyInfo("FS! ")
         if let fnumSpec = getSMCKeyInfo("FNum"),
            let fnumVal = readSMCNumeric(fnumSpec, validRange: 0.0...8.0) {
             let count = min(8, max(0, Int(round(fnumVal))))
@@ -520,7 +520,7 @@ final class HardwareSensorsCollector {
                 let minSpec = probeSMCNumericKey("F\(idx)Mn", validRange: 0.0...15000.0)
                 let maxSpec = probeSMCNumericKey("F\(idx)Mx", validRange: 100.0...15000.0)
                 let targetSpec = probeSMCNumericKey("F\(idx)Tg", validRange: 0.0...15000.0)
-                let modeSpec = probeSMCNumericKey("F\(idx)Md", validRange: 0.0...10.0)
+                let modeSpec = getSMCKeyInfo("F\(idx)Md")
                 let label = readSMCFanLabel(index: idx)
                 fans.append(SMCFanCache(
                     index: idx,
@@ -652,8 +652,13 @@ final class HardwareSensorsCollector {
         }
         return activeFans.compactMap { fan in
             guard let current = readSMCNumeric(fan.actualKey, validRange: 0.0...15000.0) else { return nil }
-            let mode = fan.modeKey.flatMap { readSMCNumeric($0, validRange: 0.0...10.0) }
-            let isManual = SMCFanWriter.manualMode(index: fan.index, mode: mode, mask: forceMask) ?? false
+            let mode = fan.modeKey.flatMap { readSMCNumeric($0, validRange: 0.0...255.0) }
+            let controlMode: FanSensorMetrics.ControlMode
+            switch SMCFanWriter.manualMode(index: fan.index, mode: mode, mask: forceMask) {
+            case true: controlMode = .manual
+            case false: controlMode = .automatic
+            case nil: controlMode = fan.modeKey == nil && activeFanForceMaskKey == nil ? .unavailable : .unknown
+            }
             return FanSensorMetrics(
                 index: fan.index,
                 rawName: fan.rawName,
@@ -661,7 +666,7 @@ final class HardwareSensorsCollector {
                 minRPM: fan.minKey.flatMap { readSMCNumeric($0, validRange: 0.0...15000.0) },
                 maxRPM: fan.maxKey.flatMap { readSMCNumeric($0, validRange: 100.0...15000.0) },
                 targetRPM: fan.targetKey.flatMap { readSMCNumeric($0, validRange: 0.0...15000.0) },
-                isManualMode: isManual
+                controlMode: controlMode
             )
         }
     }

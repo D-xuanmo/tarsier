@@ -1733,17 +1733,15 @@ private struct PerformanceContent: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
 
-                Text(
-                    thermal.hasManualFanMode
-                        ? L10n.t("手动调速", "Manual")
-                        : L10n.t("系统自动", "Auto")
-                )
+                let modeTint = thermal.allFansAutomatic ? TarsierPalette.battery : TarsierPalette.warning
+                Text(thermal.hasManualFanMode ? L10n.t("手动调速", "Manual")
+                     : thermal.allFansAutomatic ? L10n.t("系统自动", "Auto") : L10n.t("模式未知", "Unknown"))
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(thermal.hasManualFanMode ? TarsierPalette.warning : TarsierPalette.battery)
+                    .foregroundStyle(modeTint)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 1.5)
                     .background(
-                        (thermal.hasManualFanMode ? TarsierPalette.warning : TarsierPalette.battery).opacity(0.13),
+                        modeTint.opacity(0.13),
                         in: Capsule()
                     )
 
@@ -1839,7 +1837,7 @@ private struct PerformanceContent: View {
 
             Divider().opacity(0.45)
 
-            fanControlBar(fans: fans, hasManual: thermal.hasManualFanMode, allFansIdle: allFansIdle)
+            fanControlBar(thermal: thermal, allFansIdle: allFansIdle)
         }
         .padding(14)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -2073,7 +2071,9 @@ private struct PerformanceContent: View {
         .tarsierGlassCard(cornerRadius: 12)
     }
 
-    private func fanControlBar(fans: [FanSensorMetrics], hasManual: Bool, allFansIdle: Bool) -> some View {
+    private func fanControlBar(thermal: ThermalMetrics, allFansIdle: Bool) -> some View {
+        let fans = thermal.fans
+        let automatic = thermal.allFansAutomatic
         let previewRPMText: String = {
             let ratio = min(1.0, max(0.0, customFanPercent / 100.0))
             let estimated = fans.map { fan -> Int in
@@ -2091,7 +2091,7 @@ private struct PerformanceContent: View {
         }()
 
         let activePreset: FanControlPreset? = {
-            if !hasManual { return .auto }
+            if automatic { return .auto }
             // 根据当前第一个手动风扇的目标转速估算最接近的档位高亮
             guard let manualFan = fans.first(where: \.isManualMode),
                   let target = manualFan.targetRPM else {
@@ -2119,7 +2119,7 @@ private struct PerformanceContent: View {
                         let isSelected = activePreset == preset
                         let accent: Color = (preset == .auto) ? TarsierPalette.battery : TarsierPalette.thermal
                         Button {
-                            if preset == .auto && !hasManual { return }
+                            if preset == .auto && automatic { return }
                             if let pct = preset.speedPercent {
                                 customFanPercent = pct
                             }
@@ -2183,17 +2183,21 @@ private struct PerformanceContent: View {
             }
 
             HStack(spacing: 5) {
-                Image(systemName: hasManual ? "exclamationmark.circle" : (fanHelper.status.isReady ? "checkmark.shield" : "lock.shield"))
+                Image(systemName: !automatic ? "exclamationmark.circle" : (fanHelper.status.isReady ? "checkmark.shield" : "lock.shield"))
                     .font(.system(size: 10))
-                    .foregroundStyle(hasManual ? TarsierPalette.warning : (fanHelper.status.isReady ? TarsierPalette.battery : .secondary))
-                let mode = hasManual
-                    ? L10n.t("手动调速中，退出时可恢复系统自动温控。", "Manual fan speed is active. You can restore automatic control when quitting.")
-                    : (allFansIdle
+                    .foregroundStyle(!automatic ? TarsierPalette.warning : (fanHelper.status.isReady ? TarsierPalette.battery : .secondary))
+                let mode: String = {
+                    if thermal.hasManualFanMode {
+                        return L10n.t("手动调速中，退出时可恢复系统自动温控。", "Manual fan speed is active. You can restore automatic control when quitting.")
+                    }
+                    guard automatic else { return L10n.t("无法确认风扇控制模式。", "Unable to verify fan control mode.") }
+                    return allFansIdle
                         ? L10n.t("风扇当前停转，系统会按需启动。", "Fans are stopped and will start as needed.")
-                        : L10n.t("当前由 macOS 自动温控。", "macOS controls the fans automatically."))
+                        : L10n.t("当前由 macOS 自动温控。", "macOS controls the fans automatically.")
+                }()
                 Text(mode + " " + fanHelper.status.adjustmentHint)
                     .font(.system(size: 10.5))
-                    .foregroundStyle(hasManual ? TarsierPalette.warning : .secondary)
+                    .foregroundStyle(!automatic ? TarsierPalette.warning : .secondary)
             }
         }
         .onAppear {
@@ -2210,10 +2214,10 @@ private struct PerformanceContent: View {
             return TarsierPalette.thermal
         }()
         let statusLabel: String = {
-            if fan.isManualMode { return L10n.t("手动", "Manual") }
+            if fan.controlMode != .automatic { return fan.controlMode.label }
             if !isRunning { return L10n.t("静音停转", "Idle") }
             if fan.speedRatio >= 0.75 { return L10n.t("高速散热", "High") }
-            return L10n.t("自动", "Auto")
+            return fan.controlMode.label
         }()
 
         return VStack(alignment: .leading, spacing: 6) {
@@ -2264,6 +2268,7 @@ private struct PerformanceContent: View {
         .padding(10)
         .background(TarsierPalette.subtleSurface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
         .help(
+            fan.controlMode == .unknown || fan.controlMode == .unavailable ? fan.controlMode.label :
             fan.isManualMode
                 ? L10n.t(
                     "\(fan.localizedName)当前处于手动模式，目标 \(formatRPM(fan.targetRPM ?? fan.currentRPM))",

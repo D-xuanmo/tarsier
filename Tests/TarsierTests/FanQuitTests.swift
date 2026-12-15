@@ -40,11 +40,54 @@ struct FanQuitTests {
     @Test func fanModeReadbackDistinguishesAutomaticManualAndUnknown() {
         #expect(SMCFanWriter.manualMode(index: 0, mode: 0, mask: 1) == false)
         #expect(SMCFanWriter.manualMode(index: 0, mode: 1, mask: 0) == true)
+        #expect(SMCFanWriter.manualMode(index: 0, mode: 2, mask: nil) == true)
+        #expect(SMCFanWriter.manualMode(index: 0, mode: 3, mask: 1) == false)
+        #expect(SMCFanWriter.manualMode(index: 0, mode: 4, mask: 0) == nil)
+        #expect(SMCFanWriter.manualMode(index: 0, mode: 0.4, mask: nil) == nil)
         #expect(SMCFanWriter.manualMode(index: 0, mode: nil, mask: 2) == false)
         #expect(SMCFanWriter.manualMode(index: 1, mode: nil, mask: 2) == true)
         #expect(SMCFanWriter.manualMode(index: 1, mode: nil, mask: nil) == nil)
         #expect(SMCFanWriter.manualMode(index: 1, mode: .nan, mask: 65536) == nil)
         #expect(SMCFanWriter.manualMode(index: -1, mode: 0, mask: 0) == nil)
+    }
+
+    @Test func unknownReadingsAreNotAutomaticAndUnsupportedFansDoNotBlockQuit() {
+        var thermal = ThermalMetrics(fans: [FanSensorMetrics(index: 0, controlMode: .automatic)])
+        #expect(thermal.allFansAutomatic)
+        #expect(!thermal.needsFanControlCheck)
+        thermal.fans.append(FanSensorMetrics(index: 1, controlMode: .unknown))
+        #expect(!thermal.allFansAutomatic)
+        #expect(!thermal.hasManualFanMode)
+        #expect(thermal.needsFanControlCheck)
+        thermal.fans[1].controlMode = .unavailable
+        #expect(!thermal.allFansAutomatic)
+        #expect(!thermal.needsFanControlCheck)
+        thermal.fans[0].controlMode = .manual
+        #expect(thermal.hasManualFanMode)
+        #expect(thermal.needsFanControlCheck)
+    }
+
+    @Test func systemTakeoverCompletesRestoreEvenWithoutAnIntermediateZero() {
+        var reads = 0
+        let result = SMCFanWriter.verifyRestore(
+            count: 2, restoring: nil, maxAttempts: 3,
+            readState: {
+                reads += 1
+                return reads == 1 ? ([1, 1], nil) : ([3, 0], nil)
+            },
+            sleep: { _ in }
+        )
+        #expect(result == .success(false))
+        #expect(reads == 2)
+    }
+
+    @Test func systemTakeoverCannotHideAnUnrestoredSecondFan() {
+        let result = SMCFanWriter.verifyRestore(
+            count: 2, restoring: nil, maxAttempts: 1,
+            readState: { ([3, 1], nil) },
+            sleep: { _ in }
+        )
+        #expect(result == .failure(SMCWriteError(message: "Fan 2 is still in manual mode")))
     }
 
     @Test func restoreVerificationPollsAsyncSMCFirmwareTransition() {

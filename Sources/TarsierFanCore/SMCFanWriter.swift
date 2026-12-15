@@ -11,8 +11,15 @@ public struct SMCWriteError: Error, Sendable, Equatable {
     }
 }
 
-/// 底层 AppleSMC 风扇转速写入器（仅读写风扇相关的安全 SMC 键值，并严格钳制在硬件标称安全转速区间内）。
-public final class SMCFanWriter {
+protocol FanSMC {
+    func open() -> Result<Void, SMCWriteError>
+    func close()
+    func hasKey(_ key: String) -> Bool
+    func read(_ key: String) -> Double?
+    func write(_ key: String, _ value: Double) -> Result<Void, SMCWriteError>
+}
+
+private final class AppleFanSMC: FanSMC {
     private struct SMCKeyData {
         var key: UInt32 = 0
         var versMajor: UInt8 = 0
@@ -57,20 +64,14 @@ public final class SMCFanWriter {
 
     private var conn: io_connect_t = 0
 
-    public init() {}
-
-    deinit {
-        close()
-    }
-
-    public func close() {
+    func close() {
         if conn != 0 {
             IOServiceClose(conn)
             conn = 0
         }
     }
 
-    private func openSMC() -> Result<Void, SMCWriteError> {
+    func open() -> Result<Void, SMCWriteError> {
         if conn != 0 { return .success(()) }
         guard let matching = IOServiceMatching("AppleSMC") else {
             return .failure(SMCWriteError(message: "Unable to create AppleSMC matching dictionary"))
@@ -149,7 +150,10 @@ public final class SMCFanWriter {
         }
         let (kr, out) = callSMC(inp)
         guard kr == KERN_SUCCESS, out.result == 0 else {
-            return .failure(SMCWriteError(message: "SMC write \(Self.fourCCStr(spec.key)) failed (kr=\(kr), result=\(out.result))"))
+            return .failure(SMCWriteError(
+                message: "SMC write \(Self.fourCCStr(spec.key)) failed (kr=\(kr), result=\(out.result))",
+                smcResult: kr == KERN_SUCCESS ? out.result : nil
+            ))
         }
         return .success(())
     }
@@ -204,60 +208,78 @@ public final class SMCFanWriter {
         }
     }
 
+    func hasKey(_ key: String) -> Bool {
+        getKeyInfo(key) != nil
+    }
+
+    func read(_ key: String) -> Double? {
+        getKeyInfo(key).flatMap(decodeNumeric)
+    }
+
+    func write(_ key: String, _ value: Double) -> Result<Void, SMCWriteError> {
+        guard let spec = getKeyInfo(key) else {
+            return .failure(SMCWriteError(message: "\(key) key not found"))
+        }
+        guard let payload = encodeNumeric(value, spec: spec) else {
+            return .failure(SMCWriteError(message: "Unsupported \(key) type: \(spec.type)"))
+        }
+        return writeBytes(spec, payload: payload)
+    }
+}
+
+/// 风扇模式切换与调速。主程序和特权助手共用相同的回读与恢复逻辑。
+public final class SMCFanWriter {
+    private let smc: any FanSMC
+    private let sleep: (TimeInterval) -> Void
+
+    public convenience init() {
+        self.init(smc: AppleFanSMC(), sleep: Thread.sleep(forTimeInterval:))
+    }
+
+    init(smc: any FanSMC, sleep: @escaping (TimeInterval) -> Void) {
+        self.smc = smc
+        self.sleep = sleep
+    }
+
+    deinit { close() }
+
+    public func close() { smc.close() }
+
     private func fanCount() -> Int {
-        guard let spec = getKeyInfo("FNum"), let v = decodeNumeric(spec),
+        guard let v = smc.read("FNum"),
               let count = Int(exactly: v), (1...FanHelperProtocol.maxFanCount).contains(count) else { return 0 }
         return count
     }
 
     private func fanBounds(index: Int) -> (minRPM: Double, maxRPM: Double) {
-        let minVal = getKeyInfo("F\(index)Mn").flatMap(decodeNumeric) ?? 1000.0
-        let maxVal = getKeyInfo("F\(index)Mx").flatMap(decodeNumeric) ?? 6000.0
+        let minVal = smc.read("F\(index)Mn") ?? 1000.0
+        let maxVal = smc.read("F\(index)Mx") ?? 6000.0
         let safeMin = max(500.0, minVal)
         let safeMax = max(safeMin, min(12000.0, maxVal))
         return (safeMin, safeMax)
     }
 
-    private func setThermalUnlockIfPresent(_ unlocked: Bool) -> Result<Void, SMCWriteError> {
-        guard let ftstSpec = getKeyInfo("Ftst") else { return .success(()) }
-        guard let payload = encodeNumeric(unlocked ? 1.0 : 0.0, spec: ftstSpec) else {
-            return .failure(SMCWriteError(message: "Unsupported Ftst type: \(ftstSpec.type)"))
-        }
-        return writeBytes(ftstSpec, payload: payload)
-    }
-
     private func setMode(fanIndex: Int, manual: Bool) -> Result<Void, SMCWriteError> {
-        if let mdSpec = getKeyInfo("F\(fanIndex)Md") {
-            guard let payload = encodeNumeric(manual ? 1.0 : 0.0, spec: mdSpec) else {
-                return .failure(SMCWriteError(message: "Unsupported F\(fanIndex)Md type: \(mdSpec.type)"))
-            }
-            return writeBytes(mdSpec, payload: payload)
+        let key = "F\(fanIndex)Md"
+        if smc.hasKey(key) {
+            return smc.write(key, manual ? 1 : 0)
         }
-        if let fsSpec = getKeyInfo("FS! ") {
-            guard let value = decodeNumeric(fsSpec), let currentMask = Int(exactly: value),
+        if smc.hasKey("FS! ") {
+            guard let value = smc.read("FS! "), let currentMask = Int(exactly: value),
                   (0...65535).contains(currentMask) else {
                 return .failure(SMCWriteError(message: "Cannot read fan mode mask"))
             }
             let bit = 1 << fanIndex
             let nextMask = manual ? (currentMask | bit) : (currentMask & ~bit)
-            guard let payload = encodeNumeric(Double(nextMask), spec: fsSpec) else {
-                return .failure(SMCWriteError(message: "Unsupported FS! type: \(fsSpec.type)"))
-            }
-            return writeBytes(fsSpec, payload: payload)
+            return smc.write("FS! ", Double(nextMask))
         }
         return .failure(SMCWriteError(message: "Fan mode SMC key not supported on this Mac"))
     }
 
     private func writeTargetRPM(fanIndex: Int, rpm: Double) -> Result<Void, SMCWriteError> {
-        guard let tgSpec = getKeyInfo("F\(fanIndex)Tg") else {
-            return .failure(SMCWriteError(message: "F\(fanIndex)Tg key not found"))
-        }
         let (minRPM, maxRPM) = fanBounds(index: fanIndex)
         let clamped = min(maxRPM, max(minRPM, rpm))
-        guard let payload = encodeNumeric(clamped, spec: tgSpec) else {
-            return .failure(SMCWriteError(message: "Unsupported F\(fanIndex)Tg type: \(tgSpec.type)"))
-        }
-        return writeBytes(tgSpec, payload: payload)
+        return smc.write("F\(fanIndex)Tg", clamped)
     }
 
     public func execute(_ command: FanHelperCommand) -> Result<Void, SMCWriteError> {
@@ -282,100 +304,156 @@ public final class SMCFanWriter {
     }
 
     public func setManualRPM(fanIndex: Int, targetRPM: Double) -> Result<Void, SMCWriteError> {
-        if case .failure(let e) = openSMC() { return .failure(e) }
+        if case .failure(let e) = smc.open() { return .failure(e) }
         let count = fanCount()
-        guard fanIndex >= 0, fanIndex < count else {
+        guard (0..<count).contains(fanIndex) else {
             return .failure(SMCWriteError(message: "Fan index \(fanIndex) out of range (count=\(count))"))
         }
-        if case .failure(let e) = setThermalUnlockIfPresent(true) { return .failure(e) }
-        if case .failure(let e) = setMode(fanIndex: fanIndex, manual: true) { return .failure(e) }
-        return writeTargetRPM(fanIndex: fanIndex, rpm: targetRPM)
+        return applyManual(count: count, indices: fanIndex..<(fanIndex + 1)) { _ in targetRPM }
     }
 
     public func setAllPercent(_ percent: Double) -> Result<Void, SMCWriteError> {
-        if case .failure(let e) = openSMC() { return .failure(e) }
+        if case .failure(let e) = smc.open() { return .failure(e) }
         let count = fanCount()
-        guard count > 0 else {
-            return .failure(SMCWriteError(message: "No physical fans detected"))
-        }
         let ratio = min(1.0, max(0.0, percent / 100.0))
-        if case .failure(let e) = setThermalUnlockIfPresent(true) { return .failure(e) }
-        for idx in 0..<count {
-            let (minRPM, maxRPM) = fanBounds(index: idx)
-            let target = minRPM + (maxRPM - minRPM) * ratio
-            if case .failure(let e) = setMode(fanIndex: idx, manual: true) { return .failure(e) }
-            if case .failure(let e) = writeTargetRPM(fanIndex: idx, rpm: target) { return .failure(e) }
+        return applyManual(count: count, indices: 0..<count) { index in
+            let (minRPM, maxRPM) = fanBounds(index: index)
+            return minRPM + (maxRPM - minRPM) * ratio
         }
-        return .success(())
     }
 
     public func setAllManualRPMs(_ rpms: [Double]) -> Result<Void, SMCWriteError> {
-        if case .failure(let e) = openSMC() { return .failure(e) }
+        if case .failure(let e) = smc.open() { return .failure(e) }
         let count = fanCount()
-        guard count > 0 else {
-            return .failure(SMCWriteError(message: "No physical fans detected"))
+        return applyManual(count: count, indices: 0..<min(count, rpms.count)) { rpms[$0] }
+    }
+
+    private func applyManual(
+        count: Int, indices: Range<Int>, target: (Int) -> Double
+    ) -> Result<Void, SMCWriteError> {
+        guard !indices.isEmpty else {
+            return .failure(SMCWriteError(message: "No fans selected for manual control"))
         }
-        if case .failure(let e) = setThermalUnlockIfPresent(true) { return .failure(e) }
-        for idx in 0..<min(count, rpms.count) {
-            if case .failure(let e) = setMode(fanIndex: idx, manual: true) { return .failure(e) }
-            if case .failure(let e) = writeTargetRPM(fanIndex: idx, rpm: rpms[idx]) { return .failure(e) }
+        let hasUnlock = smc.hasKey("Ftst")
+        let didUnlock = hasUnlock && smc.read("Ftst") != 1
+        if didUnlock, case .failure(let error) = smc.write("Ftst", 1) {
+            return .failure(error)
+        }
+
+        func recover(_ error: SMCWriteError, changed: Range<Int>) -> Result<Void, SMCWriteError> {
+            let cleanup = restore(count: count, indices: changed, reason: .rollback(didUnlock: didUnlock))
+            if case .failure(let failure) = cleanup {
+                return .failure(SMCWriteError(message: "\(error.message). Failed to restore fan control: \(failure.message)"))
+            }
+            return .failure(error)
+        }
+
+        // 系统温控让出控制权可能需要数秒。仅对模式写入的 0x82 等待，所有风扇共用一次等待预算。
+        var retries = hasUnlock ? 60 : 0
+        for i in indices {
+            var result = setMode(fanIndex: i, manual: true)
+            while case .failure(let error) = result, error.smcResult == 0x82, retries > 0 {
+                retries -= 1
+                sleep(0.1)
+                result = setMode(fanIndex: i, manual: true)
+            }
+            if case .failure(let error) = result {
+                return recover(error, changed: indices.lowerBound..<i)
+            }
+            if case .failure(let error) = writeTargetRPM(fanIndex: i, rpm: target(i)) {
+                return recover(error, changed: indices.lowerBound..<(i + 1))
+            }
         }
         return .success(())
     }
 
     public func setAuto(fanIndex: Int) -> Result<Void, SMCWriteError> {
-        if case .failure(let e) = openSMC() { return .failure(e) }
+        if case .failure(let e) = smc.open() { return .failure(e) }
         let count = fanCount()
-        guard fanIndex >= 0, fanIndex < count else {
+        guard (0..<count).contains(fanIndex) else {
             return .failure(SMCWriteError(message: "Fan index \(fanIndex) out of range (count=\(count))"))
         }
-        if case .failure(let e) = setMode(fanIndex: fanIndex, manual: false) { return .failure(e) }
-        return finishRestore(count: count, restoring: fanIndex)
+        return restore(count: count, indices: fanIndex..<(fanIndex + 1))
     }
 
     public func setAllAuto() -> Result<Void, SMCWriteError> {
-        if case .failure(let e) = openSMC() { return .failure(e) }
+        if case .failure(let e) = smc.open() { return .failure(e) }
         let count = fanCount()
         guard count > 0 else {
             return .failure(SMCWriteError(message: "Cannot determine the number of fans to restore"))
         }
-        for idx in 0..<count {
-            if case .failure(let e) = setMode(fanIndex: idx, manual: false) { return .failure(e) }
-        }
-        // 先释放手动控制，再回读验证。读回失败也不能让全局手动控制保持开启。
-        if case .failure(let e) = setThermalUnlockIfPresent(false) { return .failure(e) }
-        return finishRestore(count: count, restoring: nil)
+        return restore(count: count, indices: 0..<count)
     }
 
-    private func finishRestore(count: Int, restoring index: Int?) -> Result<Void, SMCWriteError> {
-        let verification = Self.verifyRestore(
-            count: count,
-            restoring: index,
-            readState: {
-                let mask = self.getKeyInfo("FS! ").flatMap(self.decodeNumeric)
-                let modes = (0..<count).map { self.getKeyInfo("F\($0)Md").flatMap(self.decodeNumeric) }
-                return (modes, mask)
-            },
-            sleep: { Thread.sleep(forTimeInterval: $0) }
-        )
-        switch verification {
-        case .failure(let error):
-            return .failure(error)
-        case .success(let otherFanIsManual):
-            if index != nil && !otherFanIsManual {
-                return setThermalUnlockIfPresent(false)
+    private func readState(count: Int) -> (modes: [Double?], mask: Double?) {
+        let modes = (0..<count).map { smc.read("F\($0)Md") }
+        return (modes, smc.read("FS! "))
+    }
+
+    private enum RestoreReason {
+        case userRequest
+        case rollback(didUnlock: Bool)
+    }
+
+    private func restore(
+        count: Int, indices: Range<Int>, reason: RestoreReason = .userRequest
+    ) -> Result<Void, SMCWriteError> {
+        let (modes, mask) = readState(count: count)
+        var firstError: SMCWriteError?
+        for i in indices {
+            // 恢复时跳过系统已接管的风扇。回滚时读数可能滞后，须主动撤销已接受的写入。
+            if case .userRequest = reason, Self.manualMode(index: i, mode: modes[i], mask: mask) == false {
+                continue
             }
-            return .success(())
+            if case .failure(let error) = setMode(fanIndex: i, manual: false) {
+                // 读写之间系统也可能接管。只有明确读到 3 才处理该拒绝，稍后仍需校验全部目标。
+                if error.smcResult == 0x82, smc.read("F\(i)Md") == 3 { continue }
+                firstError = firstError ?? error
+            }
         }
+
+        // 新开启的全局标志即使读数滞后或不可用也要撤销。已有标志由最后一只手动风扇释放。
+        let release: Bool
+        if case .rollback(didUnlock: true) = reason {
+            release = true
+        } else {
+            release = !indices.isEmpty && (0..<count).allSatisfy {
+                indices.contains($0) || Self.manualMode(index: $0, mode: modes[$0], mask: mask) == false
+            } && smc.hasKey("Ftst") && smc.read("Ftst") != 0
+        }
+        if release, case .failure(let error) = smc.write("Ftst", 0) {
+            if let firstError {
+                return .failure(SMCWriteError(message: "\(firstError.message). \(error.message)"))
+            }
+            return .failure(error)
+        }
+        if let firstError { return .failure(firstError) }
+        return Self.verifyRestore(
+            count: count, indices: indices,
+            readState: { self.readState(count: count) }, sleep: sleep
+        ).map { _ in () }
     }
 
-    /// Apple Silicon 的 AppleSMC 固件对 `F%dMd` 的状态切换是异步的（实测需约 100–250ms 才会从 1 回落到 0），
-    /// 写入自动模式后需短暂轮询回读，避免误判为仍处于手动模式。
+    /// 写入后等待 SMC 异步回读，自动模式和系统接管都表示已交还控制权。
     public static func verifyRestore(
         count: Int,
         restoring index: Int?,
         maxAttempts: Int = 30,
         pollInterval: TimeInterval = 0.05,
+        readState: () -> (modes: [Double?], mask: Double?),
+        sleep: (TimeInterval) -> Void
+    ) -> Result<Bool, SMCWriteError> {
+        guard (1...FanHelperProtocol.maxFanCount).contains(count),
+              index.map({ (0..<count).contains($0) }) ?? true else {
+            return .failure(SMCWriteError(message: "Invalid fan selection"))
+        }
+        return verifyRestore(count: count, indices: index.map { $0..<($0 + 1) } ?? (0..<count),
+                             maxAttempts: maxAttempts, pollInterval: pollInterval, readState: readState, sleep: sleep)
+    }
+
+    private static func verifyRestore(
+        count: Int, indices: Range<Int>,
+        maxAttempts: Int = 30, pollInterval: TimeInterval = 0.05,
         readState: () -> (modes: [Double?], mask: Double?),
         sleep: (TimeInterval) -> Void
     ) -> Result<Bool, SMCWriteError> {
@@ -394,7 +472,7 @@ public final class SMCFanWriter {
                     break
                 }
                 if manual {
-                    if index == nil || index == i {
+                    if indices.contains(i) {
                         attemptError = SMCWriteError(message: "Fan \(i + 1) is still in manual mode")
                         break
                     }
@@ -417,7 +495,14 @@ public final class SMCFanWriter {
 
     public static func manualMode(index: Int, mode: Double?, mask: Double?) -> Bool? {
         guard (0..<FanHelperProtocol.maxFanCount).contains(index) else { return nil }
-        if let mode, (0...10).contains(mode) { return mode.rounded() != 0 }
+        if let mode {
+            // 3 表示系统温控已接管，可能停转或拒绝再次写入模式。2 为旧机型强制模式。
+            switch mode {
+            case 0, 3: return false
+            case 1, 2: return true
+            default: return nil
+            }
+        }
         guard let mask, let bits = UInt16(exactly: mask) else { return nil }
         return bits & (1 << index) != 0
     }

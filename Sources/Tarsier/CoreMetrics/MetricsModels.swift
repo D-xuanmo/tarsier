@@ -492,6 +492,18 @@ enum SystemThermalPressure: Int, Sendable, Equatable {
 }
 
 struct FanSensorMetrics: Identifiable, Sendable, Equatable {
+    enum ControlMode: Sendable {
+        case automatic, manual, unknown, unavailable
+
+        @MainActor var label: String {
+            switch self {
+            case .automatic: return L10n.t("自动", "Auto")
+            case .manual: return L10n.t("手动", "Manual")
+            case .unknown, .unavailable: return L10n.t("模式未知", "Unknown")
+            }
+        }
+    }
+
     var id: Int { index }
     var index: Int
     var rawName: String? = nil
@@ -499,7 +511,8 @@ struct FanSensorMetrics: Identifiable, Sendable, Equatable {
     var minRPM: Double? = nil
     var maxRPM: Double? = nil
     var targetRPM: Double? = nil
-    var isManualMode: Bool = false
+    var controlMode: ControlMode = .unavailable
+    var isManualMode: Bool { controlMode == .manual }
 
     var speedRatio: Double {
         guard let maxRPM, maxRPM > 0 else { return 0 }
@@ -599,6 +612,14 @@ struct ThermalMetrics: Sendable {
 
     var hasManualFanMode: Bool {
         fans.contains(where: \.isManualMode)
+    }
+
+    var allFansAutomatic: Bool {
+        !fans.isEmpty && fans.allSatisfy { $0.controlMode == .automatic }
+    }
+
+    var needsFanControlCheck: Bool {
+        fans.contains { $0.isManualMode || $0.controlMode == .unknown }
     }
 
     var maxFanRPM: Double {
