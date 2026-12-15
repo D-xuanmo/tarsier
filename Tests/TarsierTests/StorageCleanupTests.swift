@@ -1,0 +1,179 @@
+import Foundation
+import Testing
+@testable import Tarsier
+
+struct StorageCleanupTests {
+
+    @Test func cleanupScannerFindsRulesAvoidsDuplicatesAndFiltersInstallersByAge() throws {
+        let fm = FileManager.default
+        let tempHome = fm.temporaryDirectory.appendingPathComponent("tarsier-cleanup-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tempHome) }
+
+        // 1. 开发者缓存 + 浏览器缓存 + 第三方应用缓存 + Apple 缓存（应忽略）
+        let derived = tempHome.appendingPathComponent("Library/Developer/Xcode/DerivedData/MyApp-abc", isDirectory: true)
+        let brew = tempHome.appendingPathComponent("Library/Caches/Homebrew/downloads", isDirectory: true)
+        let chrome = tempHome.appendingPathComponent("Library/Caches/Google/Chrome/Default", isDirectory: true)
+        let thirdPartyCache = tempHome.appendingPathComponent("Library/Caches/com.thirdparty.editor", isDirectory: true)
+        let appleCache = tempHome.appendingPathComponent("Library/Caches/com.apple.SafariHelper", isDirectory: true)
+        let diagLogs = tempHome.appendingPathComponent("Library/Logs/DiagnosticReports", isDirectory: true)
+        let appLogs = tempHome.appendingPathComponent("Library/Logs/SomeApp", isDirectory: true)
+        let trashDir = tempHome.appendingPathComponent(".Trash", isDirectory: true)
+        let downloads = tempHome.appendingPathComponent("Downloads", isDirectory: true)
+
+        for d in [derived, brew, chrome, thirdPartyCache, appleCache, diagLogs, appLogs, trashDir, downloads] {
+            try fm.createDirectory(at: d, withIntermediateDirectories: true)
+        }
+
+        try Data(repeating: 1, count: 64 * 1024).write(to: derived.appendingPathComponent("build.o"))
+        try Data(repeating: 2, count: 32 * 1024).write(to: brew.appendingPathComponent("pkg.bottle.tar.gz"))
+        try Data(repeating: 3, count: 48 * 1024).write(to: chrome.appendingPathComponent("img.bin"))
+        try Data(repeating: 4, count: 40 * 1024).write(to: thirdPartyCache.appendingPathComponent("cache.db"))
+        try Data(repeating: 5, count: 40 * 1024).write(to: appleCache.appendingPathComponent("sys.db"))
+        try Data(repeating: 6, count: 16 * 1024).write(to: diagLogs.appendingPathComponent("app.ips"))
+        try Data(repeating: 7, count: 24 * 1024).write(to: appLogs.appendingPathComponent("run.log"))
+        try Data(repeating: 8, count: 20 * 1024).write(to: trashDir.appendingPathComponent("deleted.tmp"))
+
+        let oldDmg = downloads.appendingPathComponent("OldInstaller.dmg")
+        let freshDmg = downloads.appendingPathComponent("FreshInstaller.dmg")
+        try Data(repeating: 9, count: 48 * 1024).write(to: oldDmg)
+        try Data(repeating: 10, count: 48 * 1024).write(to: freshDmg)
+
+        // 把 OldInstaller.dmg 的修改时间设为 14 天前
+        let fourteenDaysAgo = Date().addingTimeInterval(-14 * 86400)
+        try fm.setAttributes([.modificationDate: fourteenDaysAgo], ofItemAtPath: oldDmg.path)
+
+        let service = StorageCleanupService()
+        let result = service.scan(
+            homeDirectory: tempHome.path,
+            minDynamicAppCacheBytes: 16 * 1024,
+            minOldInstallerBytes: 16 * 1024,
+            oldInstallerAgeSeconds: 7 * 86400
+        )
+
+        let namesEn = Set(result.targets.map(\.nameEn))
+        #expect(namesEn.contains("Xcode DerivedData"))
+        #expect(namesEn.contains("Homebrew Download Cache"))
+        #expect(namesEn.contains("Google Chrome Cache"))
+        #expect(namesEn.contains("com.thirdparty.editor Cache"))
+        #expect(!namesEn.contains("com.apple.SafariHelper Cache"))
+        #expect(!namesEn.contains("Homebrew Cache")) // 已被专项规则覆盖，不重复收录
+        #expect(namesEn.contains("Diagnostic & Crash Reports"))
+        #expect(namesEn.contains("User Application Logs"))
+        #expect(namesEn.contains("Items in Trash"))
+        #expect(namesEn.contains("OldInstaller.dmg"))
+        #expect(!namesEn.contains("FreshInstaller.dmg"))
+
+        // 安全级别默认勾选策略：safe 默认勾选，review（废纸篓与旧安装包）默认不勾选
+        let derivedTarget = try #require(result.targets.first { $0.nameEn == "Xcode DerivedData" })
+        #expect(derivedTarget.isSelected)
+        let trashTarget = try #require(result.targets.first { $0.nameEn == "Items in Trash" })
+        #expect(!trashTarget.isSelected)
+        #expect(trashTarget.isPermanentTrashEmpty)
+        let dmgTarget = try #require(result.targets.first { $0.nameEn == "OldInstaller.dmg" })
+        #expect(!dmgTarget.isSelected)
+    }
+
+    @Test func permanentTrashEmptyOnlyOperatesInsideRealTrashDirectory() throws {
+        let fm = FileManager.default
+        let tempHome = fm.temporaryDirectory.appendingPathComponent("tarsier-trash-guard-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tempHome) }
+
+        let trashDir = tempHome.appendingPathComponent(".Trash", isDirectory: true)
+        let importantDir = tempHome.appendingPathComponent("Important", isDirectory: true)
+        try fm.createDirectory(at: trashDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: importantDir, withIntermediateDirectories: true)
+
+        let trashFile = trashDir.appendingPathComponent("stale.dat")
+        let importantFile = importantDir.appendingPathComponent("keep.txt")
+        try Data(repeating: 1, count: 16 * 1024).write(to: trashFile)
+        try Data(repeating: 2, count: 16 * 1024).write(to: importantFile)
+
+        let service = StorageCleanupService()
+
+        // 1. 伪造一个非 .Trash 路径并标记 isPermanentTrashEmpty，必须被安全守卫拒绝
+        let forged = StorageCleanupTarget(
+            nameZh: "伪造",
+            nameEn: "Forged",
+            impactZh: "",
+            impactEn: "",
+            path: importantDir.path,
+            category: .trashAndInstallers,
+            riskLevel: .review,
+            sizeBytes: 16 * 1024,
+            itemCount: 1,
+            cleanContentsOnly: true,
+            isPermanentTrashEmpty: true,
+            isSelected: true
+        )
+        let refusedReport = service.execute(selectedTargets: [forged], homeDirectory: tempHome.path)
+        #expect(fm.fileExists(atPath: importantFile.path))
+        #expect(!refusedReport.failedTargets.isEmpty)
+
+        // 2. 合法 .Trash 路径可正常清空并保留 .Trash 目录本身
+        var validTrash = try #require(service.scan(homeDirectory: tempHome.path).targets.first { $0.isPermanentTrashEmpty })
+        validTrash.isSelected = true
+        let okReport = service.execute(selectedTargets: [validTrash], homeDirectory: tempHome.path)
+        #expect(okReport.failedTargets.isEmpty)
+        #expect(okReport.permanentlyFreedBytes > 0)
+        #expect(!fm.fileExists(atPath: trashFile.path))
+        #expect(fm.fileExists(atPath: trashDir.path))
+    }
+
+    @Test func trashRequiresUnchangedSnapshotAndSeparateSelection() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let trash = home.appendingPathComponent(".Trash")
+        let cache = home.appendingPathComponent("Library/Developer/Xcode/DerivedData")
+        let service = StorageCleanupService()
+        for dir in [trash, cache] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try Data(repeating: 1, count: 16384).write(to: dir.appendingPathComponent("first"))
+        }
+        var scan = service.scan(homeDirectory: home.path)
+        scan.toggleSelection(path: trash.path)
+        #expect(scan.selectedCount == 1)
+        let selected = scan.targets.filter(\.isSelected)
+        #expect(selected.first?.isPermanentTrashEmpty == true)
+        #expect(!service.execute(selectedTargets: scan.targets, homeDirectory: home.path).failedTargets.isEmpty)
+        let late = trash.appendingPathComponent("later")
+        try Data([2]).write(to: late)
+        let report = service.execute(selectedTargets: selected, homeDirectory: home.path)
+        #expect(report.cleanedTargetCount == 0)
+        #expect(!report.failedTargets.isEmpty)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: trash.path).count == 2)
+        scan.toggleSelection(path: cache.path)
+        #expect(!scan.hasPermanentTrashSelected)
+    }
+
+    @Test func fileNamesKeepTrailingWhitespace() {
+        for path in ["/tmp/Summary ", "/tmp/Summary\n", "/tmp/Summary"] {
+            #expect(StorageActionService.normalizedPath(path) == path)
+        }
+    }
+
+    @Test func nestedChangesAndReplacedTrashRequireNewConfirmation() throws {
+        let fm = FileManager.default
+        let home = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: home) }
+        let trash = home.appendingPathComponent(".Trash")
+        let nested = trash.appendingPathComponent("old/nested")
+        try fm.createDirectory(at: nested, withIntermediateDirectories: true)
+        try Data(repeating: 3, count: 32768).write(to: nested.appendingPathComponent("first"))
+        let service = StorageCleanupService()
+        var item = try #require(service.scan(homeDirectory: home.path).targets.first { $0.isPermanentTrashEmpty })
+        item.isSelected = true
+        let later = nested.appendingPathComponent("later")
+        try Data([1]).write(to: later)
+        let changed = service.execute(selectedTargets: [item], homeDirectory: home.path)
+        #expect(!changed.failedTargets.isEmpty)
+        #expect(fm.fileExists(atPath: later.path))
+
+        let moved = home.appendingPathComponent("original")
+        try fm.moveItem(at: trash, to: moved)
+        try fm.createSymbolicLink(at: trash, withDestinationURL: moved)
+        #expect(TrashSnapshot(path: trash.path) == nil)
+        let replaced = service.execute(selectedTargets: [item], homeDirectory: home.path)
+        #expect(!replaced.failedTargets.isEmpty)
+        #expect(fm.fileExists(atPath: later.path))
+    }
+}
