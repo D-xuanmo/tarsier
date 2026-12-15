@@ -26,9 +26,18 @@ let package = Package(
                 .linkedFramework("IOKit")
             ]
         ),
+        .target(
+            name: "CNVMeSMART",
+            path: "Sources/CNVMeSMART",
+            publicHeadersPath: "include",
+            linkerSettings: [
+                .linkedFramework("IOKit"),
+                .linkedFramework("CoreFoundation")
+            ]
+        ),
         .executableTarget(
             name: "Tarsier",
-            dependencies: ["TarsierFanCore"],
+            dependencies: ["TarsierFanCore", "CNVMeSMART"],
             path: "Sources/Tarsier",
             linkerSettings: [
                 .linkedFramework("AppKit"),

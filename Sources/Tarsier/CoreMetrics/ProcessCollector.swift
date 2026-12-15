@@ -332,6 +332,8 @@ final class ProcessCollector {
                 memoryBytes: memBytes,
                 diskReadBytesPerSec: diskReadRate,
                 diskWriteBytesPerSec: diskWriteRate,
+                totalDiskReadBytes: diskRead,
+                totalDiskWriteBytes: diskWrite,
                 architecture: meta.architecture,
                 isEfficiencyMode: isEfficiency,
                 cpuTimes: times,

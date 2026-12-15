@@ -1,6 +1,59 @@
 import Foundation
 import Darwin
 import IOKit
+import CNVMeSMART
+
+enum NVMeSMARTParser {
+    /// NVMe 规范 5.10.1.2：1 Data Unit = 1,000 × 512 字节 = 512,000 字节
+    static let bytesPerDataUnit: UInt64 = 512_000
+
+    static func dataUnitsToBytes(lo: UInt64, hi: UInt64) -> UInt64 {
+        if hi > 0 {
+            return UInt64.max
+        }
+        let (bytes, overflow) = lo.multipliedReportingOverflow(by: bytesPerDataUnit)
+        return overflow ? UInt64.max : bytes
+    }
+
+    static func kelvinToCelsius(_ kelvin: UInt16) -> Double? {
+        guard kelvin >= 200 && kelvin <= 450 else { return nil }
+        return Double(kelvin) - 273.15
+    }
+
+    static func parse(_ raw: TarsierNVMeSMARTResult) -> DiskSMARTMetrics? {
+        guard raw.valid else { return nil }
+
+        let model = cString(from: raw.modelNumber)
+        let firmware = cString(from: raw.firmwareRevision)
+
+        return DiskSMARTMetrics(
+            modelName: model,
+            firmwareRevision: firmware,
+            capacityBytes: raw.capacityBytes,
+            isInternal: raw.isInternal,
+            criticalWarning: raw.criticalWarning,
+            temperatureC: kelvinToCelsius(raw.temperatureKelvin),
+            availableSparePercent: Int(raw.availableSpare),
+            availableSpareThresholdPercent: Int(raw.availableSpareThreshold),
+            percentageUsed: Int(raw.percentageUsed),
+            dataUnitsReadBytes: dataUnitsToBytes(lo: raw.dataUnitsReadLo, hi: raw.dataUnitsReadHi),
+            dataUnitsWrittenBytes: dataUnitsToBytes(lo: raw.dataUnitsWrittenLo, hi: raw.dataUnitsWrittenHi),
+            powerCycles: raw.powerCycles,
+            powerOnHours: raw.powerOnHours,
+            unsafeShutdowns: raw.unsafeShutdowns,
+            mediaErrors: raw.mediaErrors,
+            errorInfoLogEntries: raw.errorInfoLogEntries
+        )
+    }
+
+    private static func cString<T>(from tuple: T) -> String {
+        withUnsafeBytes(of: tuple) { rawBuffer in
+            let bytes = rawBuffer.prefix { $0 != 0 }
+            return String(decoding: bytes, as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+}
 
 final class NetworkAndDiskCollector {
     private var prevNetBytes: [String: (down: UInt64, up: UInt64, pktsIn: UInt64, pktsOut: UInt64)] = [:]
@@ -14,17 +67,12 @@ final class NetworkAndDiskCollector {
     private var prevDiskWriteTimeNs: UInt64 = 0
     private var prevDiskTimestamp: TimeInterval = 0
 
-    // 卷空间与 NVMe SMART 低频缓存（避免每秒触发昂贵的 APFS purgeable space 与 IORegistry 遍历）
-    private var cachedVolumeName: String = "Macintosh HD"
-    private var cachedTotalSpace: UInt64 = 0
-    private var cachedAvailSpace: UInt64 = 0
+    // 多卷空间（DiskVolumeCollector）与 NVMe SMART 低频缓存（避免每秒触发昂贵的 APFS purgeable space 与 IORegistry 遍历）
+    private let volumeCollector = DiskVolumeCollector()
+    private var cachedVolumes: [DiskVolumeInfo] = []
     private var lastVolumeCheckTime: TimeInterval = 0
-    private let importantSpaceLock = NSLock()
-    private var cachedImportantAvailSpace: UInt64? = nil
-    private var isFetchingImportantSpace: Bool = false
-    private var lastImportantSpaceFetchTime: TimeInterval = 0
 
-    private var cachedSmart: (status: String, tempC: Double?, percentageUsed: Int?, powerOnHours: Int?) = ("", nil, nil, nil)
+    private var cachedSmart: DiskSMARTMetrics? = nil
     private var lastSmartCheckTime: TimeInterval = 0
 
     func collectNetwork() -> NetworkMetrics {
@@ -220,21 +268,12 @@ final class NetworkAndDiskCollector {
         prevDiskWriteTimeNs = totalWriteTimeNs
         prevDiskTimestamp = now
 
-        // 卷容量每 15 秒刷新一次：同步仅读取 0ms statfs 容量，将可能阻塞的 APFS CacheDelete 异步化
+        // 多卷容量每 15 秒刷新一次（同步仅读取 0ms statfs，APFS Purgeable 异步刷新）
         if lastVolumeCheckTime == 0 || (now - lastVolumeCheckTime) >= 15.0 {
-            let rootURL = URL(fileURLWithPath: "/")
-            if let vals = try? rootURL.resourceValues(forKeys: [.volumeTotalCapacityKey, .volumeAvailableCapacityKey, .volumeNameKey]) {
-                cachedTotalSpace = UInt64(max(0, vals.volumeTotalCapacity ?? 0))
-                cachedAvailSpace = UInt64(max(0, vals.volumeAvailableCapacity ?? 0))
-                if let name = vals.volumeName, !name.isEmpty {
-                    cachedVolumeName = name
-                }
-            }
+            cachedVolumes = volumeCollector.collectVolumes(now: now)
             lastVolumeCheckTime = now
-            refreshImportantVolumeCapacityAsync(now: now)
         }
-        let effectiveAvailSpace = readCachedImportantCapacity() ?? cachedAvailSpace
-        let usedSpace = cachedTotalSpace > effectiveAvailSpace ? cachedTotalSpace - effectiveAvailSpace : 0
+        let rootVolume = cachedVolumes.first(where: \.isRootVolume) ?? cachedVolumes.first
 
         // NVMe SMART 每 120 秒刷新一次
         if lastSmartCheckTime == 0 || (now - lastSmartCheckTime) >= 120.0 {
@@ -252,54 +291,44 @@ final class NetworkAndDiskCollector {
             totalWriteBytes: totalWrite,
             totalReadOps: totalReadOps,
             totalWriteOps: totalWriteOps,
-            volumeName: cachedVolumeName,
-            totalSpaceBytes: cachedTotalSpace,
-            availableSpaceBytes: effectiveAvailSpace,
-            usedSpaceBytes: usedSpace,
-            smartStatus: cachedSmart.status,
-            smartTemperatureC: cachedSmart.tempC,
-            smartPercentageUsed: cachedSmart.percentageUsed,
-            smartPowerOnHours: cachedSmart.powerOnHours
+            volumeName: rootVolume?.name ?? "Macintosh HD",
+            fileSystemType: rootVolume?.fileSystemType ?? "APFS",
+            totalSpaceBytes: rootVolume?.totalBytes ?? 0,
+            availableSpaceBytes: rootVolume?.availableBytes ?? 0,
+            purgeableSpaceBytes: rootVolume?.purgeableBytes ?? 0,
+            usedSpaceBytes: rootVolume?.usedBytes ?? 0,
+            volumes: cachedVolumes,
+            smartStatus: cachedSmart?.modelName ?? "",
+            smartTemperatureC: cachedSmart?.temperatureC,
+            smartPercentageUsed: cachedSmart?.percentageUsed,
+            smartPowerOnHours: cachedSmart?.powerOnHours.map { Int(clamping: $0) },
+            smart: cachedSmart
         )
     }
 
-    private func readCachedImportantCapacity() -> UInt64? {
-        importantSpaceLock.lock()
-        defer { importantSpaceLock.unlock() }
-        return cachedImportantAvailSpace
+    /// 立即刷新一次多卷快照（外接卷推出或进入存储空间页时调用）
+    func refreshVolumesNow() -> [DiskVolumeInfo] {
+        let now = Date().timeIntervalSinceReferenceDate
+        let fresh = volumeCollector.collectVolumes(now: now)
+        cachedVolumes = fresh
+        lastVolumeCheckTime = now
+        return fresh
     }
 
-    private func refreshImportantVolumeCapacityAsync(now: TimeInterval) {
-        importantSpaceLock.lock()
-        let shouldFetch = !isFetchingImportantSpace
-            && (lastImportantSpaceFetchTime == 0 || (now - lastImportantSpaceFetchTime) >= 30.0)
-        if shouldFetch {
-            isFetchingImportantSpace = true
+    private func readNVMeSMART() -> DiskSMARTMetrics? {
+        var raw = TarsierNVMeSMARTResult()
+        if tarsier_read_primary_nvme_smart(&raw), let parsed = NVMeSMARTParser.parse(raw) {
+            return parsed
         }
-        importantSpaceLock.unlock()
-        guard shouldFetch else { return }
-
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let rootURL = URL(fileURLWithPath: "/")
-            let important = (try? rootURL.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
-                .volumeAvailableCapacityForImportantUsage
-            let finishedAt = Date().timeIntervalSinceReferenceDate
-            guard let self else { return }
-            self.importantSpaceLock.lock()
-            if let important, important > 0 {
-                self.cachedImportantAvailSpace = UInt64(important)
-            }
-            self.lastImportantSpaceFetchTime = finishedAt
-            self.isFetchingImportantSpace = false
-            self.importantSpaceLock.unlock()
-        }
+        return readLegacyIORegistryNVMeSMART()
     }
 
-    private func readNVMeSMART() -> (status: String, tempC: Double?, percentageUsed: Int?, powerOnHours: Int?) {
+    /// 兜底：部分旧款/非标准 NVMe 驱动仅在 IONVMeController 属性字典里暴露 SMART Data
+    private func readLegacyIORegistryNVMeSMART() -> DiskSMARTMetrics? {
         var status = ""
         var tempC: Double? = nil
         var pctUsed: Int? = nil
-        var hours: Int? = nil
+        var hours: UInt64? = nil
 
         if let matching = IOServiceMatching("IONVMeController") {
             var iterator: io_iterator_t = 0
@@ -317,13 +346,21 @@ final class NetworkAndDiskCollector {
                         if let smart = dict["SMART Data"] as? [String: Any] {
                             if let t = smart["TEMPERATURE"] as? Int { tempC = Double(t) }
                             if let p = smart["PERCENTAGE_USED"] as? Int { pctUsed = p }
-                            if let h = smart["POWER_ON_HOURS_0"] as? Int { hours = h }
+                            if let h = smart["POWER_ON_HOURS_0"] as? Int, h >= 0 { hours = UInt64(h) }
                         }
                     }
                 }
             }
         }
-        return (status, tempC, pctUsed, hours)
+        guard !status.isEmpty || tempC != nil || pctUsed != nil || hours != nil else {
+            return nil
+        }
+        return DiskSMARTMetrics(
+            modelName: status,
+            temperatureC: tempC,
+            percentageUsed: pctUsed,
+            powerOnHours: hours
+        )
     }
 
     private static func friendlyInterfaceName(_ name: String) -> String {

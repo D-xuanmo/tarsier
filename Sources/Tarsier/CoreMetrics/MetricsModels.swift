@@ -235,6 +235,65 @@ struct MemoryMetrics: Sendable {
     }
 }
 
+enum DiskSMARTHealthLevel: String, Sendable, Equatable {
+    case healthy
+    case caution
+    case critical
+}
+
+struct DiskSMARTMetrics: Sendable, Equatable {
+    var modelName: String = ""
+    var firmwareRevision: String = ""
+    var capacityBytes: UInt64 = 0
+    var isInternal: Bool = true
+
+    var criticalWarning: UInt8 = 0
+    var temperatureC: Double? = nil
+    var availableSparePercent: Int? = nil
+    var availableSpareThresholdPercent: Int? = nil
+    var percentageUsed: Int? = nil
+
+    var dataUnitsReadBytes: UInt64? = nil       // 硬盘生涯累计读取（NVMe Data Units Read × 512,000 B）
+    var dataUnitsWrittenBytes: UInt64? = nil    // 硬盘生涯累计写入（NVMe Data Units Written × 512,000 B）
+    var powerCycles: UInt64? = nil              // 累计通电次数
+    var powerOnHours: UInt64? = nil             // 累计通电时长（小时）
+    var unsafeShutdowns: UInt64? = nil          // 异常断电次数
+    var mediaErrors: UInt64? = nil              // 介质与数据完整性错误数
+    var errorInfoLogEntries: UInt64? = nil      // 错误信息日志条数
+
+    var isSelfTestPassed: Bool {
+        criticalWarning == 0 && (mediaErrors ?? 0) == 0
+    }
+
+    var remainingHealthPercent: Int? {
+        guard let used = percentageUsed else { return nil }
+        return max(0, min(100, 100 - used))
+    }
+
+    var isSpareHealthy: Bool {
+        guard let spare = availableSparePercent else { return true }
+        let threshold = availableSpareThresholdPercent ?? 10
+        return spare >= threshold
+    }
+
+    var overallHealthLevel: DiskSMARTHealthLevel {
+        if !isSelfTestPassed || !isSpareHealthy || (percentageUsed ?? 0) >= 90 {
+            return .critical
+        }
+        if (percentageUsed ?? 0) >= 75 || (unsafeShutdowns ?? 0) >= 10 {
+            return .caution
+        }
+        return .healthy
+    }
+
+    var modelWithCapacity: String {
+        let base = modelName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !base.isEmpty else { return "" }
+        guard capacityBytes > 0 else { return base }
+        return "\(base) (\(ByteFormat.storageCapacity(capacityBytes)))"
+    }
+}
+
 struct DiskMetrics: Sendable {
     var readBytesPerSec: Double = 0
     var writeBytesPerSec: Double = 0
@@ -246,13 +305,17 @@ struct DiskMetrics: Sendable {
     var totalReadOps: UInt64 = 0
     var totalWriteOps: UInt64 = 0
     var volumeName: String = "Macintosh HD"
+    var fileSystemType: String = "APFS"
     var totalSpaceBytes: UInt64 = 0
     var availableSpaceBytes: UInt64 = 0
+    var purgeableSpaceBytes: UInt64 = 0
     var usedSpaceBytes: UInt64 = 0
+    var volumes: [DiskVolumeInfo] = []
     var smartStatus: String = ""
     var smartTemperatureC: Double? = nil
     var smartPercentageUsed: Int? = nil
     var smartPowerOnHours: Int? = nil
+    var smart: DiskSMARTMetrics? = nil
 
     @MainActor
     var localizedSmartStatus: String {
@@ -674,6 +737,8 @@ struct ProcessItem: Identifiable, Sendable {
     var memoryBytes: UInt64
     var diskReadBytesPerSec: Double
     var diskWriteBytesPerSec: Double
+    var totalDiskReadBytes: UInt64 = 0
+    var totalDiskWriteBytes: UInt64 = 0
     var architecture: ProcessArchitecture
     var isEfficiencyMode: Bool
     var cpuTimes: ProcessCPUTimes? = nil
@@ -1001,6 +1066,46 @@ enum ByteFormat {
         }
         let kb = Double(bytes) / 1024.0
         return String(format: "%.0f KB", kb)
+    }
+
+    /// 十进制存储单位（1 TB = 10^12 B，与 NVMe SMART / smartctl / SSD 标称口径一致）
+    static func storageDecimal(_ bytes: UInt64) -> String {
+        let pb = Double(bytes) / 1_000_000_000_000_000.0
+        if pb >= 1.0 {
+            return String(format: "%.2f PB", pb)
+        }
+        let tb = Double(bytes) / 1_000_000_000_000.0
+        if tb >= 1.0 {
+            return String(format: "%.2f TB", tb)
+        }
+        let gb = Double(bytes) / 1_000_000_000.0
+        if gb >= 1.0 {
+            return String(format: "%.2f GB", gb)
+        }
+        let mb = Double(bytes) / 1_000_000.0
+        if mb >= 1.0 {
+            return String(format: "%.1f MB", mb)
+        }
+        let kb = Double(bytes) / 1_000.0
+        return String(format: "%.0f KB", kb)
+    }
+
+    /// 紧凑十进制硬盘标称容量（如 "500 GB" / "1 TB"）
+    static func storageCapacity(_ bytes: UInt64) -> String {
+        let tb = Double(bytes) / 1_000_000_000_000.0
+        if tb >= 1.0 {
+            let rounded = (tb * 10).rounded() / 10
+            if abs(rounded - rounded.rounded()) < 0.05 {
+                return String(format: "%.0f TB", rounded)
+            }
+            return String(format: "%.1f TB", rounded)
+        }
+        let gb = Double(bytes) / 1_000_000_000.0
+        if gb >= 1.0 {
+            return String(format: "%.0f GB", gb)
+        }
+        let mb = Double(bytes) / 1_000_000.0
+        return String(format: "%.0f MB", mb)
     }
 
     static func memoryCompact(_ bytes: UInt64) -> String {
