@@ -317,7 +317,7 @@ final class ProcessCollector {
             let handleCount: Int32 = hasTaskAll ? Int32(max(0, taskAll.pbsd.pbi_nfiles)) : 0
             let threadCount: Int32 = hasTaskAll ? taskAll.ptinfo.pti_threadnum : 0
 
-            let startTimeKey = (UInt64(bitPattern: Int64(startSec)) << 20) ^ UInt64(max(0, startUsec))
+            let startTimeKey = Self.startTimeKey(sec: startSec, usec: startUsec)
 
             results.append(ProcessItem(
                 pid: pid,
@@ -363,11 +363,58 @@ final class ProcessCollector {
         case failed(Int32)
     }
 
+    struct ProcessIdentity: Sendable, Equatable {
+        let pid: Int32
+        let startTimeKey: UInt64
+    }
+
     struct BatchDirectTerminationResult: Sendable, Equatable {
         let killedCount: Int
+        let signaledPids: [Int32]
         let permissionDeniedPids: [Int32]
         let notFoundCount: Int
         let failedCount: Int
+    }
+
+    static func startTimeKey(sec: Int, usec: Int32) -> UInt64 {
+        (UInt64(bitPattern: Int64(sec)) << 20) ^ UInt64(max(0, usec))
+    }
+
+    /// 通过 sysctl(KERN_PROC_PID) 查询进程是否仍存活（排除僵尸态 SZOMB）并返回启动时间键，
+    /// 适用于所有用户进程（含 root），用于优雅退出后的存活核验并防止 PID 复用误判。
+    static func processStartTimeKey(pid: Int32) -> UInt64? {
+        guard pid > 1 else { return nil }
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        var kp = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        guard sysctl(&mib, 4, &kp, &size, nil, 0) == 0,
+              size == MemoryLayout<kinfo_proc>.stride,
+              kp.kp_proc.p_pid == pid,
+              kp.kp_proc.p_stat != Int8(SZOMB) else {
+            return nil
+        }
+        let start = kp.kp_proc.p_starttime
+        return startTimeKey(sec: start.tv_sec, usec: start.tv_usec)
+    }
+
+    static func isProcessAlive(pid: Int32, expectedStartTimeKey: UInt64? = nil) -> Bool {
+        guard let currentKey = processStartTimeKey(pid: pid) else { return false }
+        if let expected = expectedStartTimeKey, expected != 0 {
+            return currentKey == expected
+        }
+        return true
+    }
+
+    static func liveSurvivors(from targets: [ProcessIdentity]) -> [ProcessIdentity] {
+        var result: [ProcessIdentity] = []
+        var seen: Set<Int32> = []
+        for target in targets where seen.insert(target.pid).inserted {
+            guard let currentKey = processStartTimeKey(pid: target.pid) else { continue }
+            if target.startTimeKey == 0 || currentKey == target.startTimeKey {
+                result.append(ProcessIdentity(pid: target.pid, startTimeKey: currentKey))
+            }
+        }
+        return result
     }
 
     struct PrivilegedTerminationStats: Sendable, Equatable {
@@ -429,6 +476,7 @@ final class ProcessCollector {
 
     static func terminateProcessesDirectly(pids: [Int32], force: Bool) -> BatchDirectTerminationResult {
         var killed = 0
+        var signaled: [Int32] = []
         var denied: [Int32] = []
         var notFound = 0
         var failed = 0
@@ -439,6 +487,7 @@ final class ProcessCollector {
             switch sendSignal(pid: pid, force: force) {
             case .succeeded:
                 killed += 1
+                signaled.append(pid)
             case .permissionDenied:
                 denied.append(pid)
             case .notFound:
@@ -450,6 +499,7 @@ final class ProcessCollector {
 
         return BatchDirectTerminationResult(
             killedCount: killed,
+            signaledPids: signaled,
             permissionDeniedPids: denied,
             notFoundCount: notFound,
             failedCount: failed
@@ -463,7 +513,7 @@ final class ProcessCollector {
     ) -> BatchDirectTerminationResult {
         let pids = collectProcessTreePids(rootPid: rootPid, allProcesses: allProcesses)
         guard !pids.isEmpty else {
-            return BatchDirectTerminationResult(killedCount: 0, permissionDeniedPids: [], notFoundCount: 0, failedCount: 1)
+            return BatchDirectTerminationResult(killedCount: 0, signaledPids: [], permissionDeniedPids: [], notFoundCount: 0, failedCount: 1)
         }
         return terminateProcessesDirectly(pids: pids, force: force)
     }

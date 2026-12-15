@@ -123,4 +123,88 @@ struct ProcessTerminationTests {
         }
         #expect(ProcessCollector.collectProcessTreePids(rootPid: 1, allProcesses: all).isEmpty)
     }
+
+    @Test func livenessAndSurvivorVerificationDetectTermIgnoringProcessAndRespectStartTimeKey() throws {
+        // 启动一个忽略 SIGTERM 的子进程，模拟死锁/拦截 SIGTERM 的真实场景
+        let stubborn = Process()
+        stubborn.executableURL = URL(fileURLWithPath: "/bin/sh")
+        stubborn.arguments = ["-c", "trap '' TERM; sleep 30"]
+        try stubborn.run()
+        let pid = stubborn.processIdentifier
+        defer {
+            if stubborn.isRunning {
+                kill(pid, SIGKILL)
+            }
+            stubborn.waitUntilExit()
+        }
+
+        // 等待 sh 安装好 trap
+        usleep(120_000)
+
+        let startKey = try #require(ProcessCollector.processStartTimeKey(pid: pid))
+        #expect(startKey != 0)
+        #expect(ProcessCollector.isProcessAlive(pid: pid, expectedStartTimeKey: startKey))
+        #expect(!ProcessCollector.isProcessAlive(pid: pid, expectedStartTimeKey: startKey ^ 0xFF))
+        #expect(!ProcessCollector.isProcessAlive(pid: 1))
+        #expect(!ProcessCollector.isProcessAlive(pid: 999_999))
+
+        // 优雅退出 (SIGTERM) 投递成功，但进程忽略了 SIGTERM，仍应出现在存活列表
+        let termOutcome = ProcessCollector.sendSignal(pid: pid, force: false)
+        #expect(termOutcome == .succeeded)
+        usleep(120_000)
+        let identity = ProcessCollector.ProcessIdentity(pid: pid, startTimeKey: startKey)
+        let survivorsAfterTerm = ProcessCollector.liveSurvivors(from: [identity])
+        #expect(survivorsAfterTerm == [identity])
+
+        // 强制结束 (SIGKILL) 必须立即终止进程
+        let killOutcome = ProcessCollector.sendSignal(pid: pid, force: true)
+        #expect(killOutcome == .succeeded)
+        stubborn.waitUntilExit()
+        #expect(!ProcessCollector.isProcessAlive(pid: pid, expectedStartTimeKey: startKey))
+        #expect(ProcessCollector.liveSurvivors(from: [identity]).isEmpty)
+    }
+
+    @Test @MainActor func terminationStateTracksUnresponsiveAndPrunesExitedOrReusedPids() {
+        let state = SystemMonitor.TerminationState()
+        let p1 = ProcessCollector.ProcessIdentity(pid: 4001, startTimeKey: 111)
+        let p2 = ProcessCollector.ProcessIdentity(pid: 4002, startTimeKey: 222)
+        state.markUnresponsive([p1, p2])
+
+        #expect(state.isUnresponsive(pid: 4001, startTimeKey: 111))
+        #expect(!state.isUnresponsive(pid: 4001, startTimeKey: 999)) // PID 复用保护
+        #expect(state.hasAnyUnresponsive(pids: [4002, 5000]))
+
+        let makeProc: (Int32, UInt64) -> ProcessItem = { pid, startKey in
+            ProcessItem(
+                pid: pid,
+                ppid: 1,
+                uid: 501,
+                user: "user",
+                name: "p\(pid)",
+                appName: "p\(pid)",
+                bundlePath: nil,
+                executablePath: "/usr/bin/p\(pid)",
+                cpuPercent: 0,
+                memoryBytes: 0,
+                diskReadBytesPerSec: 0,
+                diskWriteBytesPerSec: 0,
+                architecture: .apple,
+                isEfficiencyMode: false,
+                niceValue: 0,
+                threadCount: 1,
+                handleCount: 1,
+                startTimeKey: startKey
+            )
+        }
+
+        // 4001 仍存活且 startTimeKey 一致，4002 已被新进程复用（startTimeKey 变化）
+        state.prune(liveProcesses: [makeProc(4001, 111), makeProc(4002, 999)])
+        #expect(state.isUnresponsive(pid: 4001, startTimeKey: 111))
+        #expect(!state.isUnresponsive(pid: 4002))
+
+        // 强制结束后清理
+        state.clear(pids: [4001])
+        #expect(!state.isUnresponsive(pid: 4001))
+        #expect(state.unresponsivePids.isEmpty)
+    }
 }

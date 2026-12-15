@@ -54,7 +54,13 @@ private enum ProcessTableCol {
 struct ProcessesView: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var monitor: SystemMonitor
+    @ObservedObject var terminationState: SystemMonitor.TerminationState
     @ObservedObject private var settings = AppSettings.shared
+
+    init(monitor: SystemMonitor) {
+        self.monitor = monitor
+        self.terminationState = monitor.terminationState
+    }
 
     @State private var viewMode: ProcessViewMode = .app
     @State private var archFilter: ProcessArchitecture = .all
@@ -672,6 +678,11 @@ struct ProcessesView: View {
             .onTapGesture {
                 monitor.selectedPid = grp.primaryPid
             }
+            .contextMenu {
+                if let primary = grp.processes.first(where: { $0.pid == grp.primaryPid }) ?? grp.processes.first {
+                    processTerminationContextMenu(for: primary)
+                }
+            }
 
             if isMulti && isExpanded {
                 ForEach(grp.processes) { child in
@@ -817,6 +828,34 @@ struct ProcessesView: View {
         .onTapGesture {
             monitor.selectedPid = proc.pid
         }
+        .contextMenu {
+            processTerminationContextMenu(for: proc)
+        }
+    }
+
+    @ViewBuilder
+    private func processTerminationContextMenu(for proc: ProcessItem) -> some View {
+        Button {
+            monitor.terminateProcess(pid: proc.pid, name: proc.name, force: false)
+        } label: {
+            Label(L10n.t("优雅退出 (SIGTERM)", "Quit (SIGTERM)"), systemImage: "power")
+        }
+        Button {
+            monitor.terminateProcessTree(pid: proc.pid, name: proc.name, force: false)
+        } label: {
+            Label(L10n.t("退出进程树 (SIGTERM)", "Quit Process Tree (SIGTERM)"), systemImage: "arrow.branch")
+        }
+        Divider()
+        Button(role: .destructive) {
+            monitor.terminateProcess(pid: proc.pid, name: proc.name, force: true)
+        } label: {
+            Label(L10n.t("强制结束 (SIGKILL)", "Force Quit (SIGKILL)"), systemImage: "xmark.octagon")
+        }
+        Button(role: .destructive) {
+            monitor.terminateProcessTree(pid: proc.pid, name: proc.name, force: true)
+        } label: {
+            Label(L10n.t("强杀进程树 (SIGKILL)", "Force Kill Tree (SIGKILL)"), systemImage: "trash")
+        }
     }
 
     // MARK: - Inspector Card
@@ -846,17 +885,20 @@ struct ProcessesView: View {
                     .help(L10n.t("在本机采样 5 秒，分析此进程及同一应用的资源占用",
                                  "Sample this process and compare app resource use locally for 5 seconds"))
 
-                    // 精致操作块（按安全 -> 温和控制 -> 危险终止分层，红色操作置底）
-                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 7), GridItem(.flexible(), spacing: 7)], spacing: 7) {
-                        inspectorActionButton(title: L10n.t("Finder 定位", "In Finder"), icon: "folder", destructive: false) {
-                            let target = proc.bundlePath ?? proc.executablePath
-                            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: target)])
+                    // 精致操作块（按安全 -> 调度控制 -> 优雅退出 SIGTERM -> 强制结束 SIGKILL 分层，单进程与进程树成对区分）
+                    VStack(spacing: 7) {
+                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 7), GridItem(.flexible(), spacing: 7)], spacing: 7) {
+                            inspectorActionButton(title: L10n.t("Finder 定位", "In Finder"), icon: "folder", destructive: false) {
+                                let target = proc.bundlePath ?? proc.executablePath
+                                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: target)])
+                            }
+                            inspectorActionButton(title: L10n.t("复制路径", "Copy Path"), icon: "doc.on.doc", destructive: false) {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(proc.executablePath, forType: .string)
+                                monitor.showToast(L10n.t("已复制可执行文件路径", "Copied executable path"))
+                            }
                         }
-                        inspectorActionButton(title: L10n.t("复制路径", "Copy Path"), icon: "doc.on.doc", destructive: false) {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(proc.executablePath, forType: .string)
-                            monitor.showToast(L10n.t("已复制可执行文件路径", "Copied executable path"))
-                        }
+
                         inspectorActionButton(
                             title: proc.isEfficiencyMode
                                 ? L10n.t("恢复默认调度", "Restore Scheduling")
@@ -866,14 +908,72 @@ struct ProcessesView: View {
                         ) {
                             monitor.toggleEfficiencyMode(for: proc)
                         }
-                        inspectorActionButton(title: L10n.t("优雅退出", "Quit"), icon: "power", destructive: false) {
-                            monitor.terminateProcess(pid: proc.pid, name: proc.name, force: false)
+
+                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 7), GridItem(.flexible(), spacing: 7)], spacing: 7) {
+                            inspectorActionButton(title: L10n.t("优雅退出", "Quit"), icon: "power", destructive: false) {
+                                monitor.terminateProcess(pid: proc.pid, name: proc.name, force: false)
+                            }
+                            .help(L10n.t(
+                                "发送 SIGTERM 请求当前进程自行退出，保留未保存数据",
+                                "Send SIGTERM to ask this process to quit gracefully"
+                            ))
+
+                            inspectorActionButton(title: L10n.t("退出进程树", "Quit Tree"), icon: "arrow.branch", destructive: false) {
+                                monitor.terminateProcessTree(pid: proc.pid, name: proc.name, force: false)
+                            }
+                            .help(L10n.t(
+                                "发送 SIGTERM 请求当前进程及全部子进程依次退出",
+                                "Send SIGTERM to ask this process and all child processes to quit gracefully"
+                            ))
+
+                            inspectorActionButton(title: L10n.t("强制结束", "Force Quit"), icon: "xmark.octagon", destructive: true) {
+                                monitor.terminateProcess(pid: proc.pid, name: proc.name, force: true)
+                            }
+                            .help(L10n.t(
+                                "发送 SIGKILL 立即强制终止当前进程（适用于卡死或无响应进程）",
+                                "Send SIGKILL to immediately terminate this process (for hung or deadlocked processes)"
+                            ))
+
+                            inspectorActionButton(title: L10n.t("强杀进程树", "Force Tree"), icon: "trash", destructive: true) {
+                                monitor.terminateProcessTree(pid: proc.pid, name: proc.name, force: true)
+                            }
+                            .help(L10n.t(
+                                "发送 SIGKILL 立即强制终止当前进程及全部子进程",
+                                "Send SIGKILL to immediately terminate this process and all child processes"
+                            ))
                         }
-                        inspectorActionButton(title: L10n.t("强制结束", "Force Quit"), icon: "xmark.octagon", destructive: true) {
-                            monitor.terminateProcess(pid: proc.pid, name: proc.name, force: true)
-                        }
-                        inspectorActionButton(title: L10n.t("结束进程树", "Kill Tree"), icon: "trash", destructive: true) {
-                            monitor.terminateProcessTree(pid: proc.pid, name: proc.name, force: false)
+
+                        let procUnresponsive = terminationState.isUnresponsive(pid: proc.pid, startTimeKey: proc.startTimeKey)
+                        let treeUnresponsive = !procUnresponsive
+                            && !terminationState.unresponsivePids.isEmpty
+                            && terminationState.hasAnyUnresponsive(
+                                pids: ProcessCollector.collectProcessTreePids(rootPid: proc.pid, allProcesses: monitor.processes)
+                            )
+                        if procUnresponsive || treeUnresponsive {
+                            HStack(spacing: 6) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(TarsierPalette.danger)
+                                Text(procUnresponsive
+                                    ? L10n.t(
+                                        "该进程未响应优雅退出（SIGTERM），建议改用「强制结束」或「强杀进程树」",
+                                        "Not responding to graceful quit (SIGTERM). Use Force Quit or Force Tree."
+                                    )
+                                    : L10n.t(
+                                        "该进程树下仍有子进程未响应优雅退出，建议改用「强杀进程树」",
+                                        "Child processes in this tree didn't respond to quit. Use Force Tree."
+                                    ))
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(TarsierPalette.danger)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 6)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(TarsierPalette.dangerPillFill, in: RoundedRectangle(cornerRadius: 7.5, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                                    .strokeBorder(TarsierPalette.dangerPillBorder, lineWidth: 0.75)
+                            )
                         }
                     }
 

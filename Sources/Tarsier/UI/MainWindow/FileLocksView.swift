@@ -5,12 +5,14 @@ import UniformTypeIdentifiers
 struct FileLocksView: View {
     let monitor: SystemMonitor
     @ObservedObject var fileLocksState: SystemMonitor.FileLocksState
+    @ObservedObject var terminationState: SystemMonitor.TerminationState
     @ObservedObject private var settings = AppSettings.shared
     @State private var isDropTargeted: Bool = false
 
     init(monitor: SystemMonitor) {
         self.monitor = monitor
         self.fileLocksState = monitor.fileLocksState
+        self.terminationState = monitor.terminationState
     }
 
     var body: some View {
@@ -70,15 +72,22 @@ struct FileLocksView: View {
                             }
                             Spacer()
                             if !fileLocksState.fileLocks.isEmpty {
+                                let hasUnresponsive = terminationState.hasAnyUnresponsive(pids: fileLocksState.fileLocks.map(\.pid))
                                 TarsierActionButton(
-                                    L10n.t("一键解除全部占用", "Release All Locks"),
+                                    hasUnresponsive
+                                        ? L10n.t("强制解除全部占用", "Force Release All")
+                                        : L10n.t("一键解除全部占用", "Release All Locks"),
                                     systemImage: "xmark.octagon",
                                     variant: .destructiveProminent,
                                     size: .compact
                                 ) {
                                     let targets = fileLocksState.fileLocks.map { (pid: $0.pid, name: $0.processName) }
-                                    monitor.terminateProcesses(targets, force: false)
+                                    let force = hasUnresponsive || NSEvent.modifierFlags.contains(.option)
+                                    monitor.terminateProcesses(targets, force: force)
                                 }
+                                .help(hasUnresponsive
+                                    ? L10n.t("部分进程未响应优雅退出，点击发送 SIGKILL 强制结束全部占用进程", "Some processes didn't respond to quit. Click to force quit (SIGKILL) all.")
+                                    : L10n.t("请求全部占用进程优雅退出 (SIGTERM)；按住 ⌥ 点击可强制结束 (SIGKILL)", "Ask all locking processes to quit (SIGTERM); Option-click to force quit (SIGKILL)"))
                             }
                         }
 
@@ -142,9 +151,18 @@ struct FileLocksView: View {
                                             .truncationMode(.middle)
                                     }
                                     Spacer()
-                                    TarsierActionButton(L10n.t("结束进程", "Quit"), variant: .destructive, size: .compact) {
-                                        monitor.terminateProcess(pid: lock.pid, name: lock.processName, force: false)
+                                    let needsForce = terminationState.isUnresponsive(pid: lock.pid)
+                                    TarsierActionButton(
+                                        needsForce ? L10n.t("强制结束", "Force Quit") : L10n.t("结束进程", "Quit"),
+                                        variant: needsForce ? .destructiveProminent : .destructive,
+                                        size: .compact
+                                    ) {
+                                        let force = needsForce || NSEvent.modifierFlags.contains(.option)
+                                        monitor.terminateProcess(pid: lock.pid, name: lock.processName, force: force)
                                     }
+                                    .help(needsForce
+                                        ? L10n.t("进程未响应优雅退出，点击发送 SIGKILL 强制结束", "Process didn't respond to quit. Click to force quit (SIGKILL).")
+                                        : L10n.t("请求优雅退出 (SIGTERM)；按住 ⌥ 点击可强制结束 (SIGKILL)", "Ask process to quit (SIGTERM); Option-click to force quit (SIGKILL)"))
                                 }
                                 .padding(10)
                                 .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))

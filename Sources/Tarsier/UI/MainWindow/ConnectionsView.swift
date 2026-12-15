@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 
 struct ConnectionsView: View {
     let monitor: SystemMonitor
@@ -157,13 +158,28 @@ struct ConnectionsView: View {
 struct PortReleaseAction: View {
     let connection: PortConnection
     let monitor: SystemMonitor
+    @ObservedObject var terminationState: SystemMonitor.TerminationState
+
+    init(connection: PortConnection, monitor: SystemMonitor) {
+        self.connection = connection
+        self.monitor = monitor
+        self.terminationState = monitor.terminationState
+    }
 
     var body: some View {
         if connection.canRelease {
-            TarsierActionButton(L10n.t("释放端口", "Release"), variant: .destructive, size: .compact) {
-                monitor.terminateProcess(pid: connection.pid, name: connection.processName, force: false)
+            let needsForce = terminationState.isUnresponsive(pid: connection.pid)
+            TarsierActionButton(
+                needsForce ? L10n.t("强制释放", "Force Release") : L10n.t("释放端口", "Release"),
+                variant: needsForce ? .destructiveProminent : .destructive,
+                size: .compact
+            ) {
+                let force = needsForce || NSEvent.modifierFlags.contains(.option)
+                monitor.terminateProcess(pid: connection.pid, name: connection.processName, force: force)
             }
-            .help(L10n.t("请求退出占用端口的进程", "Ask the process using this port to quit"))
+            .help(needsForce
+                ? L10n.t("进程未响应优雅退出，点击发送 SIGKILL 强制结束并释放端口", "Process didn't respond to quit. Click to force quit (SIGKILL) and release port.")
+                : L10n.t("请求退出占用端口的进程 (SIGTERM)；按住 ⌥ 点击可强制结束 (SIGKILL)", "Ask the process using this port to quit (SIGTERM); Option-click to force quit (SIGKILL)"))
         } else {
             Label(L10n.t("只读", "Read-only"), systemImage: "lock")
                 .font(.system(size: 11))
