@@ -2,6 +2,46 @@ import Foundation
 import Combine
 import AppKit
 import CryptoKit
+import Security
+
+enum UpdateTrust {
+    // 以运行中应用的签名要求为信任来源。临时签名版本保留发布页手动更新。
+    private static let publisher: String? = {
+        var code: SecCode?
+        var signed: SecStaticCode?
+        var info: CFDictionary?
+        var requirement: SecRequirement?
+        var expression: CFString?
+        guard SecCodeCopySelf([], &code) == errSecSuccess, let code,
+              SecCodeCopyStaticCode(code, [], &signed) == errSecSuccess, let signed,
+              SecCodeCopySigningInformation(signed, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+              let team = (info as? [String: Any])?[kSecCodeInfoTeamIdentifier as String] as? String,
+              team.count == 10, team.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }),
+              SecCodeCopyDesignatedRequirement(signed, [], &requirement) == errSecSuccess, let requirement,
+              SecRequirementCopyString(requirement, [], &expression) == errSecSuccess, let expression else { return nil }
+        return "(\(expression)) and anchor apple generic and certificate leaf[subject.OU] = \"\(team)\" and identifier \"com.tarsier.monitor\""
+    }()
+
+    static func requirement(for version: String) -> String? {
+        guard let publisher, !version.isEmpty,
+              version.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || ".+-".contains($0)) }) else { return nil }
+        return publisher + " and info[CFBundleShortVersionString] = \"\(version)\""
+    }
+
+    static func checksum(in manifest: String, for asset: String) -> String? {
+        var match: String?
+        for line in manifest.split(whereSeparator: \.isNewline) {
+            let parts = line.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+            guard parts.count == 2 else { continue }
+            var name = parts[1].trimmingCharacters(in: .whitespaces)
+            if name.hasPrefix("*") { name.removeFirst() }
+            guard name == asset else { continue }
+            guard match == nil, parts[0].utf8.count == 64, parts[0].allSatisfy(\.isHexDigit) else { return nil }
+            match = parts[0].lowercased()
+        }
+        return match
+    }
+}
 
 enum TarsierLinks {
     static let repoOwner = "D-xuanmo"
@@ -36,7 +76,8 @@ struct AppReleaseInfo: Equatable, Sendable {
     let checksumURL: URL?
 
     var supportsInAppUpdate: Bool {
-        guard let name = downloadAssetName?.lowercased(), downloadURL != nil else {
+        guard let name = downloadAssetName?.lowercased(), !name.contains("/"),
+              downloadURL?.scheme == "https", checksumURL?.scheme == "https", UpdateTrust.requirement(for: version) != nil else {
             return false
         }
         return name.hasSuffix(".zip") || name.hasSuffix(".dmg")
@@ -75,6 +116,8 @@ enum AppUpdateFailure: Error, Equatable, Sendable {
     case parseFailed
     case noDownloadableAsset
     case downloadFailed(String)
+    case missingChecksum
+    case invalidPublisher
     case checksumMismatch
     case extractFailed(String)
     case invalidAppBundle
@@ -105,6 +148,10 @@ enum AppUpdateFailure: Error, Equatable, Sendable {
             return L10n.t("该版本未提供可自动安装的安装包", "No auto-installable package found for this release")
         case .downloadFailed(let reason):
             return L10n.t("下载更新包失败：\(reason)", "Download failed: \(reason)")
+        case .missingChecksum:
+            return L10n.t("无法获取有效的安装包校验值，已停止更新", "No valid checksum available. Update stopped.")
+        case .invalidPublisher:
+            return L10n.t("无法验证应用签名或版本，已停止更新", "Could not verify the app signature or version. Update stopped.")
         case .checksumMismatch:
             return L10n.t("安装包 SHA256 校验失败，已中止更新", "Package SHA256 verification failed. Update aborted.")
         case .extractFailed(let reason):
@@ -320,7 +367,7 @@ final class AppUpdateManager: ObservableObject {
         guard release.supportsInAppUpdate,
               let downloadURL = release.downloadURL,
               let assetName = release.downloadAssetName else {
-            openDownload(for: release)
+            openReleasePage(for: release)
             return
         }
 
@@ -480,6 +527,10 @@ final class AppUpdateManager: ObservableObject {
             return
         }
 
+        guard let requirement = UpdateTrust.requirement(for: staged.release.version) else {
+            status = .installFailed(staged.release, error: .invalidPublisher)
+            return
+        }
         // 在替换应用或启动独立更新脚本前完成温控确认。取消时保留待安装的更新。
         guard !isInstalling, TarsierAppDelegate.confirmFanControlBeforeQuit() == .terminateNow else { return }
         status = .installing(staged.release)
@@ -493,6 +544,7 @@ final class AppUpdateManager: ObservableObject {
                 try Self.launchDetachedSwapAndRelaunch(
                     oldPID: currentPID,
                     stagedAppURL: staged.appBundleURL,
+                    requirement: requirement,
                     targetAppURL: targetURL,
                     stagingDirectory: staged.stagingDirectory
                 )
@@ -506,6 +558,7 @@ final class AppUpdateManager: ObservableObject {
                 let result = await Task.detached(priority: .userInitiated) {
                     Self.performPrivilegedInstall(
                         stagedAppURL: staged.appBundleURL,
+                        requirement: requirement,
                         targetAppURL: targetURL
                     )
                 }.value
@@ -720,7 +773,7 @@ final class AppUpdateManager: ObservableObject {
     private static func pickChecksumAssetURL(from assets: [GitHubReleaseDTO.Asset]) -> URL? {
         if let asset = assets.first(where: {
             let lower = $0.name.lowercased()
-            return lower == "sha256sums.txt" || lower.contains("sha256")
+            return lower == "sha256sums.txt"
         }) {
             return URL(string: asset.browserDownloadURL)
         }
@@ -761,18 +814,14 @@ final class AppUpdateManager: ObservableObject {
     ) async throws -> StagedAppUpdate {
         try Task.checkCancellation()
 
-        // 1. 如 Release 附带 SHA256SUMS.txt，则严格校验下载包完整性
-        if let checksumURL = release.checksumURL, let assetName = release.downloadAssetName {
-            if let expectedHash = await fetchExpectedSHA256(
-                from: checksumURL,
-                assetName: assetName,
-                currentVersion: currentVersion
-            ) {
-                let actualHash = try computeSHA256(for: archiveURL)
-                if actualHash.lowercased() != expectedHash.lowercased() {
-                    throw AppUpdateFailure.checksumMismatch
-                }
-            }
+        guard let checksumURL = release.checksumURL, let assetName = release.downloadAssetName,
+              let expected = await fetchExpectedSHA256(from: checksumURL, assetName: assetName, currentVersion: currentVersion)
+        else { throw AppUpdateFailure.missingChecksum }
+        guard try computeSHA256(for: archiveURL).lowercased() == expected else {
+            throw AppUpdateFailure.checksumMismatch
+        }
+        guard let requirement = UpdateTrust.requirement(for: release.version) else {
+            throw AppUpdateFailure.invalidPublisher
         }
 
         try Task.checkCancellation()
@@ -792,7 +841,7 @@ final class AppUpdateManager: ObservableObject {
             try FileManager.default.createDirectory(at: mountDir, withIntermediateDirectories: true)
             let attachRes = runProcess(
                 "/usr/bin/hdiutil",
-                arguments: ["attach", archiveURL.path, "-nobrowse", "-readonly", "-noverify", "-mountpoint", mountDir.path]
+                arguments: ["attach", archiveURL.path, "-nobrowse", "-readonly", "-mountpoint", mountDir.path]
             )
             guard attachRes.exitCode == 0 else {
                 throw AppUpdateFailure.extractFailed(attachRes.output.nonEmpty ?? "hdiutil attach failed")
@@ -821,8 +870,10 @@ final class AppUpdateManager: ObservableObject {
             throw AppUpdateFailure.invalidAppBundle
         }
 
-        // 预先移除隔离标记，避免重启后被 Gatekeeper 拦截
-        _ = runProcess("/usr/bin/xattr", arguments: ["-dr", "com.apple.quarantine", extractedApp.path])
+        let check = runProcess("/usr/bin/codesign", arguments: [
+            "--verify", "--strict", "--deep", "-R=\(requirement)", extractedApp.path
+        ])
+        guard check.exitCode == 0 else { throw AppUpdateFailure.invalidPublisher }
 
         // 清理已不再需要的压缩包文件，释放临时空间
         try? FileManager.default.removeItem(at: archiveURL)
@@ -849,25 +900,10 @@ final class AppUpdateManager: ObservableObject {
                   let content = String(data: data, encoding: .utf8) else {
                 return nil
             }
-            for rawLine in content.components(separatedBy: .newlines) {
-                let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !line.isEmpty else { continue }
-                let parts = line.split(maxSplits: 1, omittingEmptySubsequences: true, whereSeparator: { $0.isWhitespace })
-                guard parts.count == 2 else { continue }
-                let hash = String(parts[0])
-                var name = String(parts[1]).trimmingCharacters(in: .whitespaces)
-                if name.hasPrefix("*") {
-                    name.removeFirst()
-                }
-                let fileName = URL(fileURLWithPath: name).lastPathComponent
-                if hash.count == 64, fileName.caseInsensitiveCompare(assetName) == .orderedSame {
-                    return hash
-                }
-            }
+            return UpdateTrust.checksum(in: content, for: assetName)
         } catch {
             return nil
         }
-        return nil
     }
 
     nonisolated private static func computeSHA256(for fileURL: URL) throws -> String {
@@ -922,12 +958,13 @@ final class AppUpdateManager: ObservableObject {
     nonisolated private static func isValidAppBundle(_ appURL: URL) -> Bool {
         let fm = FileManager.default
         let plistURL = appURL.appendingPathComponent("Contents/Info.plist")
-        let macOSDir = appURL.appendingPathComponent("Contents/MacOS", isDirectory: true)
-        guard fm.fileExists(atPath: plistURL.path),
-              let binaries = try? fm.contentsOfDirectory(at: macOSDir, includingPropertiesForKeys: nil),
-              binaries.contains(where: { fm.isExecutableFile(atPath: $0.path) }) else {
-            return false
-        }
+        guard appURL.lastPathComponent == "Tarsier.app",
+              let data = try? Data(contentsOf: plistURL),
+              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              plist["CFBundleIdentifier"] as? String == "com.tarsier.monitor",
+              plist["CFBundleExecutable"] as? String == "Tarsier",
+              fm.isExecutableFile(atPath: appURL.appendingPathComponent("Contents/MacOS/Tarsier").path)
+        else { return false }
         return true
     }
 
@@ -958,6 +995,7 @@ final class AppUpdateManager: ObservableObject {
     private static func launchDetachedSwapAndRelaunch(
         oldPID: Int32,
         stagedAppURL: URL,
+        requirement: String,
         targetAppURL: URL,
         stagingDirectory: URL
     ) throws {
@@ -989,16 +1027,16 @@ final class AppUpdateManager: ObservableObject {
             fi
         fi
 
-        if /usr/bin/ditto "$STAGED_APP" "$TARGET_APP"; then
-            /usr/bin/xattr -dr com.apple.quarantine "$TARGET_APP" >/dev/null 2>&1 || true
+        if /usr/bin/ditto "$STAGED_APP" "$TARGET_APP" &&
+            /usr/bin/codesign --verify --strict --deep "-R=$5" "$TARGET_APP"; then
             /usr/bin/touch "$TARGET_APP" >/dev/null 2>&1 || true
             rm -rf "$BACKUP_APP" "$STAGING_DIR"
             /usr/bin/open -n "$TARGET_APP" >/dev/null 2>&1 || /usr/bin/open "$TARGET_APP" >/dev/null 2>&1
             rm -f "$SELF_SCRIPT"
             exit 0
         else
+            rm -rf "$TARGET_APP"
             if [ -d "$BACKUP_APP" ]; then
-                rm -rf "$TARGET_APP"
                 mv "$BACKUP_APP" "$TARGET_APP"
             fi
             rm -f "$SELF_SCRIPT"
@@ -1016,7 +1054,8 @@ final class AppUpdateManager: ObservableObject {
             String(oldPID),
             stagedAppURL.path,
             targetAppURL.path,
-            stagingDirectory.path
+            stagingDirectory.path,
+            requirement
         ]
         proc.standardInput = FileHandle.nullDevice
         proc.standardOutput = FileHandle.nullDevice
@@ -1077,12 +1116,9 @@ final class AppUpdateManager: ObservableObject {
 
     nonisolated private static func performPrivilegedInstall(
         stagedAppURL: URL,
+        requirement: String,
         targetAppURL: URL
     ) -> PrivilegedInstallOutcome {
-        let scriptURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("tarsier-priv-install-\(UUID().uuidString).sh")
-        defer { try? FileManager.default.removeItem(at: scriptURL) }
-
         let stagedQ = shellQuote(stagedAppURL.path)
         let targetQ = shellQuote(targetAppURL.path)
         let backupQ = shellQuote("\(targetAppURL.path).tarsier-backup-\(UUID().uuidString)")
@@ -1093,29 +1129,23 @@ final class AppUpdateManager: ObservableObject {
         if [ -d \(targetQ) ]; then
             mv \(targetQ) \(backupQ)
         fi
-        if /usr/bin/ditto \(stagedQ) \(targetQ); then
-            /usr/bin/xattr -dr com.apple.quarantine \(targetQ) >/dev/null 2>&1 || true
+        if /usr/bin/ditto \(stagedQ) \(targetQ) &&
+            /usr/bin/codesign --verify --strict --deep \(shellQuote("-R=" + requirement)) \(targetQ); then
             /usr/bin/touch \(targetQ) >/dev/null 2>&1 || true
             rm -rf \(backupQ)
         else
+            rm -rf \(targetQ)
             if [ -d \(backupQ) ]; then
-                rm -rf \(targetQ)
                 mv \(backupQ) \(targetQ)
             fi
             exit 1
         fi
         """
 
-        do {
-            try script.write(to: scriptURL, atomically: true, encoding: .utf8)
-            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
-        } catch {
-            return .failed(error.localizedDescription)
-        }
-
-        let cmd = "/bin/sh \(shellQuote(scriptURL.path))"
+        let cmd = "/bin/sh -c " + shellQuote(script)
         let escapedCmd = cmd
             .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\n", with: "\\n")
             .replacingOccurrences(of: "\"", with: "\\\"")
 
         let appleScript = "do shell script \"\(escapedCmd)\" with administrator privileges"

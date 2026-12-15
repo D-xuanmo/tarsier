@@ -158,10 +158,8 @@ jobs:
           ### 安装说明
           - 支持 **Apple Silicon (M 系列)** 与 **Intel Mac**（Universal Binary），系统要求 **macOS 13.0+**。
           - 推荐下载 \`Tarsier-${VERSION}-universal.dmg\`，打开后将 **Tarsier.app** 拖入 \`Applications\` 文件夹即可；也可直接下载 \`.zip\` 解压运行。
-          - 当前发布包使用 Ad-hoc 签名，首次启动如遇 macOS 提示“无法验证开发者”或“已损坏”，可在终端执行：
-            \`\`\`bash
-            xattr -cr /Applications/Tarsier.app
-            \`\`\`
+          - 当前发布包使用临时签名，请核对发布来源与下方 SHA256 摘要。遇到系统安全警告时暂停安装。
+          - 如果已安装特权助手，请在设置中更新助手，或撤销并移除旧授权。
 
           ### SHA256 Checksums
           \`\`\`

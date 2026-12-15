@@ -88,13 +88,12 @@ if [[ -f "${ROOT_DIR}/LICENSE" ]]; then
     cp "${ROOT_DIR}/LICENSE" "${APP_BUNDLE}/Contents/Resources/LICENSE"
 fi
 
-if command -v codesign >/dev/null 2>&1; then
-    SIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
-    if [[ -f "${APP_BUNDLE}/Contents/Helpers/${HELPER_NAME}" ]]; then
-        codesign --force --sign "${SIGN_IDENTITY}" "${APP_BUNDLE}/Contents/Helpers/${HELPER_NAME}" >/dev/null 2>&1 || true
-    fi
-    codesign --force --deep --sign "${SIGN_IDENTITY}" "${APP_BUNDLE}" >/dev/null 2>&1 || true
+SIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
+if [[ -f "$APP_BUNDLE/Contents/Helpers/$HELPER_NAME" ]]; then
+    codesign --force --options runtime --sign "$SIGN_IDENTITY" "$APP_BUNDLE/Contents/Helpers/$HELPER_NAME"
 fi
+codesign --force --options runtime --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+codesign --verify --deep --strict "$APP_BUNDLE"
 
 echo "==> Done! App bundle ready at: ${APP_BUNDLE}"
 echo "    Launch with: open \"${APP_BUNDLE}\""
