@@ -3,9 +3,11 @@ import IOKit
 
 public struct SMCWriteError: Error, Sendable, Equatable {
     public let message: String
+    let smcResult: UInt8?
 
-    public init(message: String) {
+    public init(message: String, smcResult: UInt8? = nil) {
         self.message = message
+        self.smcResult = smcResult
     }
 }
 
@@ -272,6 +274,10 @@ public final class SMCFanWriter {
             return setManualRPM(fanIndex: index, targetRPM: rpm)
         case .setAllFanRPMs(let rpms):
             return setAllManualRPMs(rpms)
+        case .flushDNS, .restartCoreAudio, .restartBluetooth, .clearProxy:
+            return PrivilegedMaintenanceExecutor.execute(command)
+        case .setBatteryChargeInhibit, .setBatteryHardwareLimit, .restoreBatteryCharging:
+            return SMCBatteryWriter().execute(command)
         }
     }
 

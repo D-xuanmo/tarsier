@@ -4,8 +4,8 @@ import Foundation
 /// 由主应用 `Tarsier` 与独立特权二进制 `TarsierFanHelper` 共享。
 public enum FanHelperProtocol {
     public static let label = "com.tarsier.fanhelper"
-    /// 仅当 Helper 协议或 SMC 写入逻辑有不兼容变更时递增；主程序常规版本更新不会触发重新授权。
-    public static let helperVersion = 3
+    /// 协议、权限范围或 SMC 控制逻辑变化时递增，避免把调速或电池控制指令交给旧版助手。
+    public static let helperVersion = 7
     public static let bundledHelperName = "TarsierFanHelper"
 
     public static let installedHelperDir = "/Library/PrivilegedHelperTools"
@@ -16,23 +16,28 @@ public enum FanHelperProtocol {
     public static let logPath = "/var/log/com.tarsier.fanhelper.log"
     public static let socketListenerKey = "Listeners"
     public static let socketMode: mode_t = 0o600
+    public static let unauthorizedBuild = "Unauthorized client build"
     public static let unauthorizedClient = "Unauthorized client UID"
 
-    /// 单条协议命令最大字节数（防止恶意或异常超长输入）。
+    /// 整个维护操作共用的时间预算，包括多步代理重置。
+    public static let maintenanceTimeout: TimeInterval = 15
+    /// 单条协议命令最大字节数。
     public static let maxLineBytes = 256
     public static let maxFanCount = 8
 
-    /// 仅接受由系统服务配置指定的账户，旧版不带 UID 的启动参数必须重新授权。
-    public static func daemonUID(arguments: [String]) -> uid_t? {
-        guard arguments.count == 2, arguments[0] == "--daemon",
-              let uid = uid_t(arguments[1]), uid > 0, uid != uid_t.max else { return nil }
-        return uid
+    /// 只接受安装时管理员确认的账户与应用构建。旧配置必须重新授权。
+    public static func daemonAuthorization(arguments: [String]) -> (uid: uid_t, cdHash: String)? {
+        guard arguments.count == 3, arguments[0] == "--daemon",
+              let uid = uid_t(arguments[1]), uid > 0, uid != uid_t.max,
+              arguments[2].utf8.count == 40, arguments[2].allSatisfy(\.isHexDigit) else { return nil }
+        return (uid, arguments[2].lowercased())
     }
 
     /// 生成 `launchd` 按需 Socket 唤醒的 LaunchDaemon plist。
     /// - Note: 不设置 `RunAtLoad`，平时无常驻后台进程；连接 Socket 时由 `launchd` 瞬时拉起并在空闲后自动退出。
     public static func launchDaemonPlistXML(
         authorizedUID: uid_t,
+        authorizedCDHash: String,
         label: String = Self.label,
         helperPath: String = Self.installedHelperPath,
         socketPath: String = Self.socketPath,
@@ -50,6 +55,7 @@ public enum FanHelperProtocol {
                 <string>\(xmlEscape(helperPath))</string>
                 <string>--daemon</string>
                 <string>\(authorizedUID)</string>
+                <string>\(xmlEscape(authorizedCDHash))</string>
             </array>
             <key>Sockets</key>
             <dict>
@@ -80,7 +86,7 @@ public enum FanHelperProtocol {
     }
 }
 
-/// 严格白名单的风扇控制指令集（不接受任意 SMC key 或 shell 命令）。
+/// 严格白名单的特权助手指令集（涵盖风扇调速、电池充电上限保护与系统维护，不接受任意 SMC key 或 shell 命令）。
 public enum FanHelperCommand: Sendable, Equatable {
     case ping
     case autoAll
@@ -88,6 +94,33 @@ public enum FanHelperCommand: Sendable, Equatable {
     case setAllPercent(Double)
     case setFanRPM(index: Int, rpm: Double)
     case setAllFanRPMs([Double])
+    case flushDNS
+    case restartCoreAudio
+    case restartBluetooth
+    case clearProxy(serviceName: String)
+    case setBatteryChargeInhibit(Bool)
+    case setBatteryHardwareLimit(Int)
+    case restoreBatteryCharging
+
+    public var isMaintenanceCommand: Bool {
+        switch self {
+        case .flushDNS, .restartCoreAudio, .restartBluetooth, .clearProxy:
+            return true
+        case .ping, .autoAll, .autoFan, .setAllPercent, .setFanRPM, .setAllFanRPMs,
+             .setBatteryChargeInhibit, .setBatteryHardwareLimit, .restoreBatteryCharging:
+            return false
+        }
+    }
+
+    public var isBatteryCommand: Bool {
+        switch self {
+        case .setBatteryChargeInhibit, .setBatteryHardwareLimit, .restoreBatteryCharging:
+            return true
+        case .ping, .autoAll, .autoFan, .setAllPercent, .setFanRPM, .setAllFanRPMs,
+             .flushDNS, .restartCoreAudio, .restartBluetooth, .clearProxy:
+            return false
+        }
+    }
 
     /// 转换为 CLI 参数数组（兼容独立 CLI 模式与回退模式）。
     public var cliArguments: [String] {
@@ -109,6 +142,22 @@ public enum FanHelperCommand: Sendable, Equatable {
                 .map { "\(Int(round(max(0, $0))))" }
                 .joined(separator: ",")
             return ["set-all-rpm", list]
+        case .flushDNS:
+            return ["flush-dns"]
+        case .restartCoreAudio:
+            return ["restart-coreaudio"]
+        case .restartBluetooth:
+            return ["restart-bluetooth"]
+        case .clearProxy(let serviceName):
+            let encoded = Data(serviceName.utf8).base64EncodedString()
+            return ["clear-proxy", encoded]
+        case .setBatteryChargeInhibit(let inhibit):
+            return ["battery-inhibit", inhibit ? "on" : "off"]
+        case .setBatteryHardwareLimit(let percent):
+            let clamped = min(SMCBatteryWriter.maxHardwareLimit, max(SMCBatteryWriter.minHardwareLimit, percent))
+            return ["battery-limit", "\(clamped)"]
+        case .restoreBatteryCharging:
+            return ["battery-restore"]
         }
     }
 
@@ -172,6 +221,45 @@ public enum FanHelperCommand: Sendable, Equatable {
                 rpms.append(v)
             }
             return .setAllFanRPMs(rpms)
+        case "flush-dns":
+            guard arguments.count == 1 else { return nil }
+            return .flushDNS
+        case "restart-coreaudio":
+            guard arguments.count == 1 else { return nil }
+            return .restartCoreAudio
+        case "restart-bluetooth":
+            guard arguments.count == 1 else { return nil }
+            return .restartBluetooth
+        case "clear-proxy":
+            guard arguments.count == 2,
+                  let data = Data(base64Encoded: arguments[1]),
+                  let service = String(data: data, encoding: .utf8),
+                  !service.isEmpty,
+                  service.utf8.count <= 128,
+                  !service.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else {
+                return nil
+            }
+            return .clearProxy(serviceName: service)
+        case "battery-inhibit":
+            guard arguments.count == 2 else { return nil }
+            switch arguments[1] {
+            case "on":
+                return .setBatteryChargeInhibit(true)
+            case "off":
+                return .setBatteryChargeInhibit(false)
+            default:
+                return nil
+            }
+        case "battery-limit":
+            guard arguments.count == 2,
+                  let percent = Int(arguments[1]),
+                  (SMCBatteryWriter.minHardwareLimit...SMCBatteryWriter.maxHardwareLimit).contains(percent) else {
+                return nil
+            }
+            return .setBatteryHardwareLimit(percent)
+        case "battery-restore":
+            guard arguments.count == 1 else { return nil }
+            return .restoreBatteryCharging
         default:
             return nil
         }

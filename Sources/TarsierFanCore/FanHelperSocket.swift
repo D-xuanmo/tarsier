@@ -1,5 +1,38 @@
 import Darwin
 import Foundation
+import Security
+
+/// 临时签名没有可跨版本复用的团队身份，授权绑定管理员确认时运行的二进制。
+public enum HelperClientIdentity {
+    private static func cdHash(of code: SecCode) -> String? {
+        var signed: SecStaticCode?
+        var info: CFDictionary?
+        guard SecCodeCheckValidity(code, [], nil) == errSecSuccess,
+              SecCodeCopyStaticCode(code, [], &signed) == errSecSuccess, let signed,
+              SecCodeCopySigningInformation(signed, [], &info) == errSecSuccess,
+              let data = (info as? [String: Any])?[kSecCodeInfoUnique as String] as? Data,
+              data.count == 20 else { return nil }
+        return data.map { String(format: "%02x", $0) }.joined()
+    }
+
+    public static func currentCDHash() -> String? {
+        var code: SecCode?
+        guard SecCodeCopySelf([], &code) == errSecSuccess, let code else { return nil }
+        return cdHash(of: code)
+    }
+
+    static func peerCDHash(fd: Int32) -> String? {
+        var token = audit_token_t()
+        var size = socklen_t(MemoryLayout<audit_token_t>.size)
+        guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &size) == 0,
+              size == MemoryLayout<audit_token_t>.size else { return nil }
+        let attributes = [kSecGuestAttributeAudit as String: withUnsafeBytes(of: token) { Data($0) }]
+        var code: SecCode?
+        guard SecCodeCopyGuestWithAttributes(nil, attributes as CFDictionary, [], &code) == errSecSuccess,
+              let code else { return nil }
+        return cdHash(of: code)
+    }
+}
 
 public enum FanHelperSocketError: Error, Sendable, Equatable {
     case invalidSocketPath
@@ -148,6 +181,7 @@ public final class FanHelperSocketServer {
 
     private let listeningFDs: [Int32]
     private let authorizedUID: uid_t
+    private let authorizedCDHash: String
     private let ownsFDs: Bool
     private let boundSocketPath: String?
     private let idleTimeoutMs: Int32
@@ -157,6 +191,7 @@ public final class FanHelperSocketServer {
     public init(
         listeningFDs: [Int32],
         authorizedUID: uid_t,
+        authorizedCDHash: String,
         ownsFDs: Bool = false,
         boundSocketPath: String? = nil,
         idleTimeoutMs: Int32 = 15_000,
@@ -165,6 +200,7 @@ public final class FanHelperSocketServer {
     ) {
         self.listeningFDs = listeningFDs
         self.authorizedUID = authorizedUID
+        self.authorizedCDHash = authorizedCDHash
         self.ownsFDs = ownsFDs
         self.boundSocketPath = boundSocketPath
         self.idleTimeoutMs = idleTimeoutMs
@@ -187,10 +223,12 @@ public final class FanHelperSocketServer {
     public static func bind(
         socketPath: String,
         authorizedUID: uid_t = geteuid(),
+        authorizedCDHash: String? = HelperClientIdentity.currentCDHash(),
         idleTimeoutMs: Int32 = 15_000,
         helperVersion: Int = FanHelperProtocol.helperVersion,
         executor: @escaping CommandExecutor
     ) -> FanHelperSocketServer? {
+        guard let authorizedCDHash else { return nil }
         unlink(socketPath)
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return nil }
@@ -220,6 +258,7 @@ public final class FanHelperSocketServer {
         return FanHelperSocketServer(
             listeningFDs: [fd],
             authorizedUID: authorizedUID,
+            authorizedCDHash: authorizedCDHash,
             ownsFDs: true,
             boundSocketPath: socketPath,
             idleTimeoutMs: idleTimeoutMs,
@@ -274,6 +313,11 @@ public final class FanHelperSocketServer {
         var egid: gid_t = 0
         guard getpeereid(fd, &euid, &egid) == 0, euid == authorizedUID else {
             sendResponse(.error(FanHelperProtocol.unauthorizedClient), to: fd)
+            return
+        }
+
+        guard HelperClientIdentity.peerCDHash(fd: fd) == authorizedCDHash else {
+            sendResponse(.error(FanHelperProtocol.unauthorizedBuild), to: fd)
             return
         }
 

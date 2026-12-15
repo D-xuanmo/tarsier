@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import TarsierFanCore
 
 enum FanControlPreset: String, CaseIterable, Identifiable {
@@ -60,18 +61,21 @@ enum FanHelperStatus: Sendable, Equatable {
     var adjustmentHint: String {
         switch self {
         case .installed:
-            return L10n.t("当前账户已启用免密调速。", "Passwordless fan control is enabled for this account.")
+            return L10n.t("当前账户已为此应用构建启用免密特权助手（覆盖风扇调速、充电上限保护、DNS 刷新、音频/蓝牙重启与系统代理重置）。", "Passwordless privileged helper is enabled for this account and build (fan control, charge limit, DNS flush, CoreAudio/Bluetooth restart, proxy reset).")
         case .accessDenied:
-            return L10n.t("当前账户每次调速都需要管理员授权。", "This account requires administrator approval for each adjustment.")
+            return L10n.t("当前账户每次执行特权操作都需要管理员授权。", "This account requires administrator approval for each privileged action.")
         case .needsUpdate(let installedVersion):
-            if installedVersion < 2 {
-                return L10n.t("旧版助手未限制账户，请更新助手或将其移除。", "The old helper allows other accounts to adjust fans. Update or remove it.")
+            if installedVersion == FanHelperProtocol.helperVersion {
+                return L10n.t("应用构建已变更，请更新助手以重新授权。", "This app build needs authorization. Update the helper.")
             }
-            return L10n.t("有新版调速助手可用，请更新以应用最新修复。", "A newer fan helper is available. Update it to apply the latest fixes.")
+            if installedVersion < 2 {
+                return L10n.t("旧版助手未限制账户，请更新助手或将其移除。", "The old helper allows other accounts to run privileged commands. Update or remove it.")
+            }
+            return L10n.t("请更新特权助手以使用新版风扇控制和工具箱功能。", "Update the privileged helper for the latest fan controls and Toolbox actions.")
         case .needsRepair:
-            return L10n.t("调速助手未响应，请重新授权或移除助手。", "The fan helper is not responding. Repair or remove it.")
+            return L10n.t("特权助手未响应，请重新授权或移除助手。", "The privileged helper is not responding. Repair or remove it.")
         case .notInstalled:
-            return L10n.t("首次调速需要管理员授权安装助手。", "The first adjustment requires administrator approval to install the helper.")
+            return L10n.t("管理员授权后，当前账户和当前应用构建可跨重启免密使用助手。", "Admin approval enables the helper for this account and app build across restarts.")
         }
     }
 }
@@ -97,8 +101,17 @@ enum FanControlService {
             print("OK \(FanHelperProtocol.helperVersion)")
             return 0
         }
-        let writer = SMCFanWriter()
-        switch writer.execute(command) {
+        let outcome: Result<Void, SMCWriteError>
+        if command.isMaintenanceCommand {
+            outcome = PrivilegedMaintenanceExecutor.execute(command)
+        } else if command.isBatteryCommand {
+            let batteryWriter = SMCBatteryWriter()
+            outcome = batteryWriter.execute(command)
+        } else {
+            let writer = SMCFanWriter()
+            outcome = writer.execute(command)
+        }
+        switch outcome {
         case .success:
             return 0
         case .failure(let err):
@@ -154,6 +167,8 @@ enum FanControlService {
             return .accessDenied
         case .success(.error(FanHelperProtocol.unauthorizedClient)):
             return .accessDenied
+        case .success(.error(FanHelperProtocol.unauthorizedBuild)):
+            return .needsUpdate(installedVersion: FanHelperProtocol.helperVersion)
         case .success(.error), .failure:
             return .needsRepair
         }
@@ -228,6 +243,58 @@ enum FanControlService {
         executeCommandSync(.autoAll, installPrompt: nil, fallbackPrompt: prompt)
     }
 
+    /// 供「充电上限保护」复用持久化免密助手执行电池 SMC 控制指令。
+    /// - Parameter interactive: 为 `true` 时（用户主动开启/调整）可在未安装助手时引导一次授权安装；
+    ///   为 `false` 时（后台状态机自动切换）仅在免密助手就绪时静默执行，避免后台突然弹出密码框。
+    static func executeBatteryCommandSync(
+        _ command: FanHelperCommand,
+        interactive: Bool,
+        installPrompt: String? = nil,
+        fallbackPrompt: String? = nil
+    ) -> FanControlResult {
+        guard command.isBatteryCommand else {
+            return .failure("Not a battery control command")
+        }
+        if !interactive {
+            let status = checkHelperStatusSync()
+            guard status.isReady else {
+                return .failure("Privileged helper is not ready")
+            }
+            switch FanHelperSocketClient.send(command, timeoutSeconds: 4) {
+            case .success(.ok):
+                return .success
+            case .success(.error(let msg)):
+                return .failure(msg)
+            case .failure(let error):
+                return .failure(error.message)
+            }
+        }
+        return executeCommandSync(
+            command,
+            installPrompt: installPrompt,
+            fallbackPrompt: fallbackPrompt ?? "Tarsier needs administrator privileges to update battery charge limit."
+        )
+    }
+
+    /// 退出应用时同步恢复正常充电（免密助手就绪时直接走 Socket 静默恢复，不在退出流程中安装新服务）。
+    static func restoreBatteryChargingBlocking(prompt: String) -> FanControlResult {
+        executeCommandSync(.restoreBatteryCharging, installPrompt: nil, fallbackPrompt: prompt)
+    }
+
+    /// 供「实用工具箱」复用持久化免密助手执行白名单系统维护指令。
+    static func executeMaintenanceSync(
+        _ command: FanHelperCommand,
+        installPrompt: String,
+        fallbackPrompt: String
+    ) -> FanControlResult {
+        executeCommandSync(command, installPrompt: installPrompt, fallbackPrompt: fallbackPrompt)
+    }
+
+    @MainActor
+    static func maintenanceInstallPrompt() -> String {
+        installPromptForFirstUse()
+    }
+
     // MARK: - Explicit Install / Uninstall (Settings)
 
     @MainActor
@@ -260,8 +327,8 @@ enum FanControlService {
     @MainActor
     private static func installPromptForFirstUse() -> String {
         L10n.t(
-            "Tarsier 需要管理员权限来安装或更新风扇调速助手。仅当前账户可免密调速，原有账户的授权将被替换。",
-            "Tarsier needs administrator privileges to install or update the fan helper. Passwordless control will be limited to this account, replacing any previous authorization."
+            "Tarsier 需要管理员权限来安装或更新系统特权助手（授权仅适用于当前账户和此应用构建，更换构建后需重新授权。授权后风扇调速、充电上限保护、DNS 刷新、音频/蓝牙修复、代理重置均可免密执行）。",
+            "Tarsier needs administrator privileges to authorize this account and app build. New builds require reauthorization. Future fan control, charge limit, and maintenance tools will run without password prompts."
         )
     }
 
@@ -294,7 +361,15 @@ enum FanControlService {
             guard installation == .success else { return installation }
         }
 
-        switch FanHelperSocketClient.send(command, timeoutSeconds: 4.0) {
+        let timeout: TimeInterval
+        switch command {
+        case .setAllPercent, .setFanRPM, .setAllFanRPMs:
+            // 等待系统让出控制权最多约 6 秒，失败后还需留出恢复和回读时间。
+            timeout = 10
+        default:
+            timeout = command.isMaintenanceCommand ? FanHelperProtocol.maintenanceTimeout + 2 : 4
+        }
+        switch FanHelperSocketClient.send(command, timeoutSeconds: timeout) {
         case .success(.ok):
             return .success
         case .success(.error(let msg)):
@@ -306,7 +381,9 @@ enum FanControlService {
 
     static func buildInstallShellCommand(
         bundledHelperPath: String,
-        tempPlistPath: String
+        tempPlistPath: String,
+        helperDigest: String,
+        plistDigest: String
     ) -> String {
         let label = FanHelperProtocol.label
         let helperDir = FanHelperProtocol.installedHelperDir
@@ -321,8 +398,9 @@ enum FanControlService {
             "if /bin/launchctl print system/\(label) >/dev/null 2>&1; then /bin/launchctl bootout system/\(label) >/dev/null 2>&1 || true; i=0; while /bin/launchctl print system/\(label) >/dev/null 2>&1 && [ $i -lt 20 ]; do /bin/sleep 0.1; i=$((i+1)); done; fi",
             "/bin/rm -f \(shellQuote(sockPath))",
             "/usr/bin/install -o root -g wheel -m 755 \(shellQuote(bundledHelperPath)) \(shellQuote(helperDst))",
-            "(/usr/bin/xattr -d com.apple.quarantine \(shellQuote(helperDst)) >/dev/null 2>&1 || true)",
+            "test \"$(/usr/bin/shasum -a 256 \(shellQuote(helperDst)) | /usr/bin/cut -d ' ' -f1)\" = \(shellQuote(helperDigest))",
             "/usr/bin/install -o root -g wheel -m 644 \(shellQuote(tempPlistPath)) \(shellQuote(plistDst))",
+            "test \"$(/usr/bin/shasum -a 256 \(shellQuote(plistDst)) | /usr/bin/cut -d ' ' -f1)\" = \(shellQuote(plistDigest)) || { /bin/rm -f \(shellQuote(plistDst)); exit 1; }",
             "(/bin/launchctl enable system/\(label) >/dev/null 2>&1 || true)",
             "(/bin/launchctl bootstrap system \(shellQuote(plistDst)) || (/bin/sleep 0.3 && /bin/launchctl bootstrap system \(shellQuote(plistDst))))"
         ]
@@ -344,6 +422,11 @@ enum FanControlService {
             return .failure("Bundled \(FanHelperProtocol.bundledHelperName) binary not found")
         }
 
+        guard let clientHash = HelperClientIdentity.currentCDHash() else {
+            return .failure("Could not verify the Tarsier code signature.")
+        }
+        let helperDigest: String
+        let plistDigest: String
         let stagingDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("tarsier-fanhelper-install-\(UUID().uuidString)", isDirectory: true)
         let stagedHelperURL = stagingDir.appendingPathComponent(FanHelperProtocol.bundledHelperName)
@@ -353,17 +436,22 @@ enum FanControlService {
         do {
             try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
             // 先由主进程复制到非 TCC 受限的临时目录，避免应用位于桌面/下载目录时 root 提权脚本读取 bundle 触发权限拦截
-            try FileManager.default.copyItem(at: URL(fileURLWithPath: helperSrc), to: stagedHelperURL)
+            let helperData = try Data(contentsOf: URL(fileURLWithPath: helperSrc))
+            helperDigest = SHA256.hash(data: helperData).map { String(format: "%02x", $0) }.joined()
+            try helperData.write(to: stagedHelperURL, options: .atomic)
             // 提权前记录发起授权的账户，不能使用安装脚本的 root 身份。
-            try FanHelperProtocol.launchDaemonPlistXML(authorizedUID: geteuid())
-                .write(to: stagedPlistURL, atomically: true, encoding: .utf8)
+            let plist = FanHelperProtocol.launchDaemonPlistXML(authorizedUID: geteuid(), authorizedCDHash: clientHash)
+            plistDigest = SHA256.hash(data: Data(plist.utf8)).map { String(format: "%02x", $0) }.joined()
+            try plist.write(to: stagedPlistURL, atomically: true, encoding: .utf8)
         } catch {
             return .failure("Failed to stage fan helper files: \(error.localizedDescription)")
         }
 
         let shellCmd = buildInstallShellCommand(
             bundledHelperPath: stagedHelperURL.path,
-            tempPlistPath: stagedPlistURL.path
+            tempPlistPath: stagedPlistURL.path,
+            helperDigest: helperDigest,
+            plistDigest: plistDigest
         )
         let installResult = runPrivilegedShellSync(shellCmd, prompt: prompt)
         guard installResult == .success else {
