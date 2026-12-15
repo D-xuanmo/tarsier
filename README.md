@@ -1,12 +1,12 @@
 <div align="center">
   <img src="Resources/Brand/app-icon-a.svg" alt="Tarsier Logo" width="108" height="108" />
   <h1>Tarsier</h1>
-  <p><strong>Lightweight, zero-dependency native macOS system monitor & diagnostics tool</strong></p>
+  <p><strong>A native system manager for macOS</strong></p>
 
   <p>
     <a href="https://github.com/D-xuanmo/tarsier/releases"><img src="https://img.shields.io/github/v/release/D-xuanmo/tarsier?include_prereleases&label=Release" alt="Release" /></a>
     <img src="https://img.shields.io/badge/macOS-13.0%2B-000000?logo=apple&logoColor=white" alt="macOS 13.0+" />
-    <img src="https://img.shields.io/badge/Arch-Apple%20Silicon%20%26%20Intel-blue" alt="Universal Binary" />
+    <img src="https://img.shields.io/badge/Arch-Apple%20Silicon%20%26%20Intel-blue" alt="Apple Silicon &amp; Intel" />
     <img src="https://img.shields.io/badge/Swift-6.0-F05138?logo=swift&logoColor=white" alt="Swift 6.0" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-green" alt="AGPL-3.0" /></a>
   </p>
@@ -14,252 +14,165 @@
   <p>
     <strong>English</strong> · <a href="README_ZH.md">简体中文</a>
   </p>
+  <p>
+    <a href="https://github.com/D-xuanmo/tarsier/releases">Download Tarsier</a> · <a href="#installation">Installation</a> · <a href="#permissions-and-privacy">Permissions and privacy</a>
+  </p>
 </div>
 
----
+Tarsier lives in your menu bar. Check load and temperature at a glance, then open the main window to investigate a slowdown, find large folders, uninstall apps or run maintenance tools. Monitoring and history analysis run locally, with no third-party dependencies.
 
-**Tarsier** is a native macOS system monitoring application built entirely with Swift, SwiftUI, and AppKit. It combines live menu bar metrics, a pinnable popover panel, and a full-featured diagnostics main window — covering hardware telemetry, process scheduling, port & file lock inspection, startup item management, automation rules, and local history analysis — with **zero third-party dependencies**.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/en/storage-dark.webp" />
+  <img src="docs/screenshots/en/storage-light.webp" alt="Storage lists the disk space used by built-in Mac apps alongside a bubble chart sized by allocated space" width="100%" />
+</picture>
+<p align="center"><sub>Storage · A scan of the built-in macOS applications folder · <a href="docs/screenshots/en/storage-light.webp">Light</a> · <a href="docs/screenshots/en/storage-dark.webp">Dark</a></sub></p>
 
-## Screenshots
+> These screenshots show the development build. Check the [release notes](https://github.com/D-xuanmo/tarsier/releases) for features available in each download.
 
-### Dark Mode
+## Where did the disk space go?
 
-<table>
-  <tr>
-    <td width="50%" align="center">
-      <img src="docs/screenshots/processes.png" alt="Processes &amp; Hardware Overview (Dark)" /><br />
-      <sub><strong>Main Window · Processes &amp; Inspector</strong></sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="docs/screenshots/performance-cpu.png" alt="CPU Performance (Dark)" /><br />
-      <sub><strong>Performance · CPU &amp; Per-Core Activity</strong></sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" align="center">
-      <img src="docs/screenshots/performance-memory.png" alt="Memory Performance (Dark)" /><br />
-      <sub><strong>Performance · Memory &amp; Paging</strong></sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="docs/screenshots/performance-disk.png" alt="Disk Performance (Dark)" /><br />
-      <sub><strong>Performance · Disk I/O &amp; SMART</strong></sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" align="center">
-      <img src="docs/screenshots/performance-network.png" alt="Network Performance (Dark)" /><br />
-      <sub><strong>Performance · Network &amp; Active Adapters</strong></sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="docs/screenshots/performance-gpu.png" alt="GPU Performance (Dark)" /><br />
-      <sub><strong>Performance · GPU, Power, Frequency &amp; Thermal Zones</strong></sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" align="center">
-      <img src="docs/screenshots/performance-sensors.png" alt="Thermal &amp; Sensors (Dark)" /><br />
-      <sub><strong>Performance · Thermal, Fan Control &amp; Sensors</strong></sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="docs/screenshots/settings.png" alt="Settings &amp; Menu Bar Live Preview (Dark)" /><br />
-      <sub><strong>Settings · Live Menu Bar Preview &amp; Language</strong></sub>
-    </td>
-  </tr>
-</table>
+Drop a folder into **Storage** or select a volume to scan. Bubbles, a sunburst and a treemap show the space allocated on disk. Click a folder to drill down, or open **Large Files** to see the 100 largest files that occupy at least 1 MiB each.
 
-### Light Mode
+- **Review cleanup candidates.** Compare Xcode build products, package and browser caches, logs and old installers in **Cleanup**. Each entry shows its size and what happens if you remove it. Rebuildable caches and release archives have different review labels.
+- **Uninstall an app.** In **Uninstaller**, review the app bundle, preferences, containers, caches and startup items together. Check shared containers and items with uncertain ownership individually. If you already removed the app, use **Orphan Leftovers** to look for remaining files.
 
-<table>
-  <tr>
-    <td width="50%" align="center">
-      <img src="docs/screenshots/processes-light.png" alt="Processes &amp; Hardware Overview (Light)" /><br />
-      <sub><strong>Main Window · Processes &amp; Inspector</strong></sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="docs/screenshots/performance-cpu-light.png" alt="CPU Performance (Light)" /><br />
-      <sub><strong>Performance · CPU &amp; Per-Core Activity</strong></sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" align="center">
-      <img src="docs/screenshots/performance-memory-light.png" alt="Memory Performance (Light)" /><br />
-      <sub><strong>Performance · Memory &amp; Paging</strong></sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="docs/screenshots/performance-disk-light.png" alt="Disk Performance (Light)" /><br />
-      <sub><strong>Performance · Disk I/O &amp; SMART</strong></sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" align="center">
-      <img src="docs/screenshots/performance-network-light.png" alt="Network Performance (Light)" /><br />
-      <sub><strong>Performance · Network &amp; Active Adapters</strong></sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="docs/screenshots/performance-gpu-light.png" alt="GPU Performance (Light)" /><br />
-      <sub><strong>Performance · GPU, Power, Frequency &amp; Thermal Zones</strong></sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" align="center">
-      <img src="docs/screenshots/performance-sensors-light.png" alt="Thermal &amp; Sensors (Light)" /><br />
-      <sub><strong>Performance · Thermal, Fan Control &amp; Sensors</strong></sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="docs/screenshots/settings-light.png" alt="Settings &amp; Menu Bar Live Preview (Light)" /><br />
-      <sub><strong>Settings · Live Menu Bar Preview &amp; Language</strong></sub>
-    </td>
-  </tr>
-</table>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/en/cleanup-dark.webp" />
+  <img src="docs/screenshots/en/cleanup-light.webp" alt="Cleanup lists the sizes of caches and archives with Xcode Archives marked for review and left unchecked" width="100%" />
+</picture>
+<p align="center"><sub>Cleanup · Compare the recommendations for Xcode build caches and release archives · <a href="docs/screenshots/en/cleanup-light.webp">Light</a> · <a href="docs/screenshots/en/cleanup-dark.webp">Dark</a></sub></p>
 
-### Menu Bar Popover
+**Moving to Trash and emptying Trash are separate actions.** Cleanup and Uninstaller move selected items to Trash. Emptying Trash permanently deletes files, requires its own confirmation and cannot be combined with other cleanup actions. If the contents have changed since the scan, rescan and review them again.
 
-<table>
-  <tr>
-    <td width="50%" align="center">
-      <img src="docs/screenshots/popover.png" alt="Menu Bar Popover (Dark)" width="340" /><br />
-      <sub><strong>Menu Bar Floating Popover · Dark Mode</strong></sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="docs/screenshots/popover-light.png" alt="Menu Bar Popover (Light)" width="340" /><br />
-      <sub><strong>Menu Bar Floating Popover · Light Mode</strong></sub>
-    </td>
-  </tr>
-</table>
+## What slowed down my Mac?
 
-## Key Features
+Open **History Analysis**, choose a time range and click **Peak CPU** to see the snapshot at that moment. In this example, `swift-frontend` tops the process list when CPU usage hits 100%. That gives you a process to sample the next time it happens. Drag across the chart to zoom in. Gaps indicate missing samples.
 
-### 1. Menu Bar Status & Floating Popover
-- **Customizable Menu Bar Metrics**. Combine a CPU sparkline (last 18 readings), CPU usage and temperature, memory usage, download speed, battery percentage, system power and fan speeds. The battery icon reflects charge level and charging status. Preview the layout in Settings.
-- **Status Indicators**: Menu bar readings use the system text color. An orange line appears under the CPU temperature at 68°C and turns red at 82°C. An orange underline also marks each manually controlled fan’s speed. The menu bar icon shows an alert when CPU usage reaches 85% or temperature reaches 82°C.
-- **Quick Popover**: Left-click the menu bar icon to toggle the popover (with one-click pin support) or right-click for a quick menu. Includes a 2×3 hardware overview grid, a live thermal & fan strip, plus **Processes**, **Ports**, **File Locks**, and **Thermals** quick tabs. Typing `:port` (e.g. `:3000`) in the search box automatically switches to the listening ports list.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/en/history-dark.webp" />
+  <img src="docs/screenshots/en/history-light.webp" alt="History Analysis shows a selected CPU peak, the memory trend, a system snapshot and the busiest processes at that moment" width="100%" />
+</picture>
+<p align="center"><sub>History Analysis · Match a spike in system load to the processes running at the time · <a href="docs/screenshots/en/history-light.webp">Light</a> · <a href="docs/screenshots/en/history-dark.webp">Dark</a></sub></p>
 
-### 2. Process Management & Scheduling
-- **Three View Modes**: Switch effortlessly between **Apps** (grouped by `.app`), **Tree**, and **List** views. Sort by Name, PID, CPU, Memory, Disk Read/Write, Threads, or Handles, and filter by **Apple / Rosetta** architecture or high-load processes.
-- **Process Inspector**: Inspect executable paths, launch command lines, associated TCP/UDP ports, architecture, and scheduling attributes (`Nice`, Efficiency Mode).
-- **Deep Diagnosis**. Select a process, click **Deep Diagnosis**, and reproduce the slowdown during the five-second sample. Review average CPU, starting and ending memory, disk rates, interrupt wakeups, active threads, hot functions, memory regions, file activity, and network transfers. For processes owned by the same user in the same app bundle, rank the top five by CPU, memory, or disk I/O. Click **Sample** to investigate a different process in the ranking.
-- Sampling runs locally on demand and can be cancelled. Tarsier keeps diagnostic details out of the history database and does not upload reports. System permissions and available symbols may limit what `sample`, `vmmap`, and `nettop` can show. Stack counts do not measure CPU share. Open modes and file offset changes are clues only. Seeking also changes offsets, so per-file byte counts cannot be inferred. Brief activity may go unobserved.
-- **Quick Actions**. Reveal in Finder, copy paths, toggle **Efficiency Mode**, request a quit, force quit or terminate a process tree. If permission is denied, you can retry with administrator authorization. For a process tree or batch file lock release, a single prompt covers only the restricted processes. macOS may still block the request.
+| Symptom | Where to look |
+| --- | --- |
+| An app is slow right now | In **Processes**, switch between grouped apps, a process tree and a flat list. Select a process, click **Deep Diagnosis** and reproduce the problem during the five-second sample. |
+| Fans are loud or the battery drains quickly | Compare CPU, memory, disk, network, GPU, battery and thermal charts in **Performance**. Supported Macs also show a chassis heat map, fan speeds and NVMe SMART data. |
+| A development server reports a busy port | Enter `:3000` in **Ports** for an exact match. Once you verify the owner, **Release** asks that process to quit. |
+| A file won’t move or a disk won’t eject | Drop a file, folder or external drive into **File Locks** to see which processes are using it. Save your work before releasing locks. |
+| An app keeps starting in the background | **Startup Items** shows triggers, status and configuration files. Start or stop user agents from there. |
 
-### 3. Seven Hardware Performance Monitors
-Use the selector at the top of Performance to view the last **2, 5, 10 or 30 minutes, or 1, 6 or 24 hours**. All charts share the selection, which defaults to 5 minutes and is remembered across launches. Ranges up to 10 minutes show live readings from the current session. Longer ranges and earlier sessions use [local snapshots](#5-local-history-analysis). Hover for sample times and values. Gaps indicate missing readings.
+## Put everyday tools in the menu bar
 
-- **CPU**: Overall & per-logical-core line charts, independent P-Core and E-Core cluster curves, core temperatures, load averages, L1/L2 caches, and system uptime.
-- **Memory**. Compare available memory with completely free memory. The memory breakdown, top five processes by memory usage and virtual memory and paging statistics adapt to the window width.
-- **Disk**: Live read/write throughput, IOPS, average latency, volume capacity, and NVMe / APFS SMART health and temperature info.
-- **Network**: Per-adapter live upload/download speeds, packet rates, cumulative traffic, IPv4/IPv6 addresses, MTU, and link speed.
-- **GPU**: Overall device utilization, Renderer & Tiler load, VRAM footprint, real-time GPU power & frequency, and multi-zone GPU thermal sensors.
-- **Battery**: Charge percentage, live power draw/charge (W), battery health, cycle count, design/full capacity, voltage/current, and power adapter wattage (automatically switches to AC mode on desktop Macs).
-- **Thermal & Sensors**. View fan speeds (RPM), CPU and GPU core temperature trends, system power (W) and a chassis thermal map. Choose a preset or set custom fan speeds. The first adjustment prompts you to install the [fan control helper](#permissions--privacy).
-- **Quitting with manual fan speeds**. Choose **Restore Auto & Quit** before quitting or installing an update. If you cancel authorization or Tarsier cannot restore and verify automatic control, the app stays open and installation does not start. **Quit Without Restoring** keeps the manual settings.
+Click the menu bar icon to open a panel you can pin, or right-click for shortcuts. In **Settings → Floating Panel**, choose a preset, drag cards to rearrange or resize them, and fit frequent actions into a row of icons. Search the panel by process name, PID or `:port`.
 
-### 4. System Diagnostics Toolbox
-- **Ports & Connections**. Browse TCP listeners, bound UDP ports and active connections. Search by local or remote address, PID or process name, or enter `:3000` for an exact port match. Refresh rescans running processes. When process access is limited, Tarsier adds read-only entries from macOS `nettop`, showing QUIC connections as UDP. For verified entries, **Release** asks the owning process to quit.
-- **File Locks**: Drag and drop any file, folder, or un-ejectable external drive into the window (or menu bar popover) to locate locking processes and release them individually or all at once.
-- **Startup Items & Services**: Scan user `LaunchAgents`, system `LaunchAgents`, and `LaunchDaemons`, inspect live running status and triggers, preview `.plist` files (automatically converting binary plists to readable XML), and start/stop user agents directly.
-- **Efficiency suggestions** appear in the menu bar and popover by default on Macs with both performance and efficiency cores. A process owned by the current user must spend at least 60 seconds in the background, average at least 80% of one CPU core for 30 seconds, spend half or more of its CPU time on performance cores, and still be using them. Suggestions require battery power, at least 60% system CPU usage, or thermal pressure. Foreground apps, apps with power assertions and their subprocesses are excluded.
-- Use Automation to turn off suggestions, unmute apps or opt in to silent system notifications. Tarsier combines suggestions into at most one notification every 30 minutes across all apps, skips notifications while the popover is open and withdraws stale suggestions. Choosing Enable Efficiency Mode applies background scheduling to the selected process only. Tarsier restores that change when the app returns to the foreground, the load and power conditions clear for 60 seconds, suggestions are disabled, the Mac sleeps or Tarsier quits normally. The system decides which cores to use.
-- **Automation Rules**: Define rules by process name or path keyword to automatically apply **Efficiency Mode** or adjust priority (`Nice +15` / `Nice -5`) when matching processes launch, complete with hit counters and last-triggered timestamps.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/en/panel-dark.webp" />
+  <img src="docs/screenshots/en/panel-light.webp" alt="Floating Panel editor with live hardware and process previews on the left and a list of available shortcuts on the right" width="100%" />
+</picture>
+<p align="center"><sub>Floating Panel · Combine live metrics, port lookup and shortcuts in one layout · <a href="docs/screenshots/en/panel-light.webp">Light</a> · <a href="docs/screenshots/en/panel-dark.webp">Dark</a></sub></p>
 
-### 5. Local History Analysis
+Use **Toolbox** to keep your Mac awake, lock the keyboard for cleaning, hide desktop icons or show hidden files. Set a charge limit on supported Macs. For troubleshooting, inspect proxy settings, flush DNS, restart Wi-Fi, Finder, Dock, audio or Bluetooth services, or rebuild the Open With menu.
 
-While running, Tarsier saves a snapshot about every 10 seconds in a local SQLite database (WAL mode, `~/Library/Application Support/Tarsier/history.sqlite`). Settings lets you keep 3, 7 (default), 14 or 30 days of history or clear the database.
+## Installation
 
-- **Find a peak.** Choose the last hour, 24 hours, 7 days, 30 days or a custom interval. CPU, memory, GPU and combined disk throughput cards show peaks and averages across all available readings in the range. Click a card to inspect the peak.
-- **Explore trends.** Switch between CPU and memory, GPU, combined or separate disk reads and writes, network traffic, temperatures, fastest fan speed and power. Hover for readings, click to select a snapshot, drag to zoom in or step back out. Details missing from older snapshots stay blank.
-- **Filter events.** Consecutive samples form an event when CPU, memory or GPU usage reaches 90%, CPU or GPU temperature reaches 90°C, or combined disk throughput reaches 100 MB/s. A missing reading or a gap over 30 seconds ends the event. Filter by metric or show only sustained events. Click a row to inspect the peak. Use the top CPU process at that instant as a starting point for investigation.
-- **Trace processes.** Each snapshot includes the five busiest processes by CPU and any other observed process using at least 80% CPU or 20% of physical memory. Search by name or PID, sort by peak CPU, high-load sample count or cumulative time, and click to inspect a process’s CPU trend. Time counts only adjacent high readings up to 30 seconds apart. Missing readings stay blank. Older records contain just the top five, grouped by name and PID. New records also distinguish process start times.
+Requires **macOS 13 Ventura or later** on Apple Silicon or Intel.
 
-### 6. Low Overhead & Native Experience
-- **Visibility-Aware Throttling**: Automatically pauses heavy collectors (such as port scanning and process tree building) when windows and popovers are closed, and uses timer coalescing to minimize background wakeups and battery impact.
-- **Preferences & Localization**: Instant Chinese / English language switching (with System auto-detection), Light / Dark / System appearance, configurable refresh intervals (`0.5s` / `1.0s` / `2.0s` / `5.0s`), hide Dock icon when main window closes, launch at login, and GitHub Releases update checking.
-- **On battery**, the menu bar refreshes at most once every 2 seconds while both the main window and popover are closed or minimized. Opening either or connecting power restores the selected interval. History snapshots continue about every 10 seconds.
+1. Download `Tarsier-<version>-universal.dmg` or `.zip` from [GitHub Releases](https://github.com/D-xuanmo/tarsier/releases). Verify its SHA256 digest against `SHA256SUMS.txt` from the same release.
+2. Open the disk image or extract the archive, drag **Tarsier.app** into **Applications** and launch it. Click the eyes in the menu bar to open the panel.
 
----
+Public releases currently use ad hoc signatures. Verify the download source and stop if macOS displays a security warning. Ad hoc builds notify you of updates and direct you to the release page for manual installation. In-app installation checks the checksum manifest, app identifier, version and a trusted signing identity matching the running app. Installation stops if any check fails.
 
-## Installation & Usage
+<details>
+<summary>Build from source and run tests</summary>
 
-### System Requirements
-- **OS**: macOS 13.0 (Ventura) or later
-- **Architecture**: Apple Silicon (M-series) & Intel Mac (Universal Binary)
-
-### Option 1: Download Prebuilt App (Recommended)
-1. Download the latest `Tarsier-<version>-universal.dmg` (or `.zip`) from [GitHub Releases](https://github.com/D-xuanmo/tarsier/releases).
-2. Open the `.dmg` and drag **Tarsier.app** into your `Applications` folder.
-
-> **First Launch Note**: Release builds are currently ad-hoc signed. If macOS displays an "unverified developer" or "app is damaged" warning on first launch, remove the quarantine attribute in Terminal and open it again:
-> ```bash
-> xattr -cr /Applications/Tarsier.app
-> ```
-
-### Option 2: Build from Source
-Requires **Xcode** (or Command Line Tools with Swift 6.0+).
+Install Xcode or Command Line Tools with Swift 6.0 or later.
 
 ```bash
 git clone https://github.com/D-xuanmo/tarsier.git
 cd tarsier
-
-# Build Release for the current architecture
+swift test
 ./scripts/build-app.sh release
-
-# Build a Universal Binary (arm64 + x86_64)
-BUILD_UNIVERSAL=1 ./scripts/build-app.sh release
-
-# Launch the built app
 open build/Tarsier.app
 ```
 
-`scripts/build-app.sh` supports the following optional arguments and environment variables:
-- First argument: build configuration — `release` (default) or `debug`
-- `BUILD_UNIVERSAL=1`: build a universal `arm64 + x86_64` binary
-- `APP_VERSION` / `APP_BUILD`: override version and build numbers written into `Info.plist`
-- `CODESIGN_IDENTITY`: custom code-signing identity (defaults to `-` for ad-hoc signing)
+The [build script](scripts/build-app.sh) defaults to `release` for the current architecture and also accepts `debug`. To include both arm64 and x86_64, run `BUILD_UNIVERSAL=1 ./scripts/build-app.sh release`. Set `APP_VERSION` and `APP_BUILD` to override the version and build numbers. `CODESIGN_IDENTITY` defaults to `-` for ad hoc signing.
 
----
+</details>
 
-## Project Structure
+## Permissions and privacy
 
-```text
-tarsier/
-├── Package.swift                        # SwiftPM manifest (macOS 13+, zero third-party deps)
-├── Resources/
-│   ├── Info.plist                       # App metadata (LSUIElement menu bar app)
-│   ├── AppIcon.icns                     # macOS app icon
-│   └── Brand/                           # Brand & menu bar SVG assets
-├── docs/screenshots/                    # App screenshots for README
-├── scripts/
-│   └── build-app.sh                     # Script to compile and assemble Tarsier.app
-├── .github/workflows/
-│   └── release.yml                      # Tag-triggered Universal DMG/ZIP GitHub Release workflow
-├── Sources/TarsierFanCore/              # Fan protocol, local communication and AppleSMC writes
-├── Sources/TarsierFanHelper/            # On-demand fan control helper
-└── Sources/Tarsier/
-    ├── App/                             # App entry, menu bar, popover/main window, settings, localization & updates
-    ├── CoreMetrics/                     # Native telemetry, process/port/file-lock scanners, startup & SQLite history
-    └── UI/
-        ├── Popover/                     # Menu bar popover panel
-        ├── MainWindow/                  # Processes, Performance, Ports, File Locks, History, Startup, Rules & Settings views
-        └── Components/                  # Wave charts, heat cells, segmented controls, glass surfaces & brand marks
-```
+- **Local data.** Metrics and history stay on your Mac. Tarsier uploads no telemetry. Deep Diagnosis runs on demand, keeps reports local and leaves its details out of the history database. You can disable automatic GitHub Releases update checks in Settings.
+- **Feature permissions.** Scanning some protected folders requires Full Disk Access. Keyboard Lock needs Accessibility and, on some macOS versions, Input Monitoring. macOS may restrict access to system processes. Tarsier does not directly start or stop system `LaunchDaemons`.
+- **Privileged helper.** After administrator approval, `launchd` starts the helper on demand. Version 7 verifies both the macOS account and the authorized build’s code signature hash. It supports fan control, SMC charge limits, flushing DNS, restarting audio and Bluetooth services, and disabling system proxies.
+- **Updating or removing the helper.** After changing builds or accounts, go to **Settings → Privileged Helper** and choose **Update** to reauthorize or **Revoke & Remove**. Updating the app alone leaves previous helper permissions in place. **Remove the helper before deleting Tarsier.**
 
-## Technical Implementation
+## Monitoring and control details
 
-Tarsier uses macOS system frameworks directly and requires no third-party packages.
+<details>
+<summary>Menu bar indicators and performance charts</summary>
 
-- **UI Layer**: `SwiftUI` + `AppKit` (`NSStatusItem`, `NSPopover`, `NSVisualEffectView`)
-- **CPU / Memory**: `Darwin` / `Mach` / `sysctl`
-- **Processes / Ports / File Locks**: `libproc` (`proc_pidinfo`, `proc_pidfdinfo`) and `setpriority`
-- **Thermals / GPU / Battery / Disk**: `IOKit` (AppleSMC primary + IOHID sensor fallback, IOAccelerator, IOPowerSources, NVMe SMART)
-- **Network Interfaces**: BSD `getifaddrs`
-- **History & System Integration**: Built-in `SQLite3` (WAL mode), `ServiceManagement` (`SMAppService`), and `launchctl`
+- Arrange a CPU sparkline (last 18 readings), usage, temperature, memory, network speed, battery level, system power and fan speeds in Settings. CPU temperature gets an orange underline at 68°C and a red one at 82°C. An orange underline also marks each manually controlled fan. The menu bar icon alerts at 85% CPU usage or 82°C.
+- **Performance** offers 2, 5, 10 and 30 minutes or 1, 6 and 24 hours. The range defaults to 5 minutes and persists across launches. Ranges up to 10 minutes use live readings from the current session. Longer ranges and earlier sessions use history snapshots. Hover for times and readings.
+- Available metrics include performance and efficiency core loads, memory pressure and paging, disk IOPS and latency, per-interface network traffic, GPU engine load, battery health and cycle count. Availability depends on hardware, system version and permissions.
+- Choose a refresh interval of 0.5, 1, 2 or 5 seconds. When the main window and panel are hidden, expensive work such as port scanning pauses. On battery, the menu bar then refreshes at most once every 2 seconds. Opening either window or connecting power restores the chosen interval.
 
-## Permissions & Privacy
+</details>
 
-- **Fan control helper**. With administrator approval, Tarsier installs a system-wide helper. `launchd` starts it on demand and it exits when idle. Passwordless control is limited to the macOS account that requested authorization. Other programs running under that account can also use the helper. Other accounts need administrator approval for each adjustment. Authorizing a new account replaces the previous authorization.
-- **Update or remove the helper**. If you installed an older helper, go to **Settings → Fan Control Privileges** and choose **Update** or **Revoke & Remove**. Updating the app alone leaves the old helper's permissions in place. Remove the helper before deleting the app.
-- **System Protection**: Due to macOS SIP and standard user privileges, certain system processes only expose basic metadata, and system-level `LaunchDaemons` cannot be started or stopped directly without elevation.
-- **Local-First Privacy**: All telemetry and history records stay strictly on your Mac — no ads, no analytics, and no data upload. The only outbound network request is the optional update check against the public GitHub Releases API (which can be disabled in Settings).
+<details>
+<summary>History snapshots and events</summary>
+
+- While running, Tarsier saves a snapshot about every 10 seconds to the local SQLite database at `~/Library/Application Support/Tarsier/history.sqlite`. History defaults to 7 days. Choose 3, 7, 14 or 30 days in Settings or clear the database.
+- Choose the last hour, 24 hours, 7 days, 30 days or a custom interval. CPU, memory, GPU and combined disk throughput cards show peaks and averages across available readings. Trends also cover network traffic, temperatures, fastest fan speed and power. Click to select a snapshot and drag to zoom.
+- Consecutive readings form an event when CPU, memory or GPU usage reaches 90%, CPU or GPU temperature reaches 90°C, or combined disk throughput reaches 100 MB/s. A missing reading or a gap over 30 seconds ends the event for that metric.
+- Snapshots include the five busiest processes by CPU and any other observed process using at least 80% CPU or 20% of physical memory. Search by name or PID and sort by peak CPU, high-load sample count or cumulative time. Time counts only adjacent high readings up to 30 seconds apart. Older records contain the top five grouped by name and PID. Newer records also distinguish process start times.
+
+</details>
+
+<details>
+<summary>Process diagnosis, ports and file locks</summary>
+
+- Filter processes by architecture or load. The inspector shows executable paths, command lines, ports and scheduling attributes. Deep Diagnosis covers CPU, memory, disk rates, wakeups, threads, hot functions, memory regions, file activity and network transfers. Compare the top five processes in the same app bundle under the same user by CPU, memory or disk I/O, then sample one of them. You can cancel a sample.
+- Permissions and available symbols limit what `sample`, `vmmap` and `nettop` can show. Stack counts do not measure CPU share. File offsets also change when seeking, so they cannot tell you how many bytes a process read or wrote per file. Short samples can miss brief activity.
+- **Ports** lets you search TCP listeners, bound UDP ports and active connections by address, PID or process name. Refresh rescans running processes. When access is limited, supplemental `nettop` entries are read-only and show QUIC as UDP.
+- Request a quit, force quit or terminate a process tree. For a process tree or batch file lock release, a single administrator prompt covers only the restricted processes. macOS may still deny the request.
+
+</details>
+
+<details>
+<summary>Efficiency suggestions and automation</summary>
+
+- On Macs with both performance and efficiency cores, suggestions appear in the menu bar and panel by default. A process owned by the current user must stay in the background for at least 60 seconds, average at least 80% of one core over 30 seconds, spend at least half its CPU time on performance cores and still be using them. Suggestions require battery power, system CPU usage of at least 60% or thermal pressure. Foreground apps, apps with power assertions and their subprocesses are excluded.
+- Use **Automation** to disable suggestions, unmute apps or opt in to silent notifications. Tarsier groups suggestions into at most one notification every 30 minutes, skips notifications while the panel is open and withdraws stale ones.
+- Accepting a suggestion changes scheduling for the selected process only. Tarsier restores that change when the app returns to the foreground, the load and power conditions clear for 60 seconds, suggestions are disabled, the Mac sleeps or Tarsier quits normally. macOS decides which cores to use.
+- Match a process name or path keyword to automatically enable Efficiency Mode or adjust priority (`Nice +15` or `Nice -5`). Each rule shows its hit count and most recent trigger time.
+
+</details>
+
+<details>
+<summary>Fan control and charge limits</summary>
+
+- **Auto** means macOS controls the fans, which can stop under light load. **Unknown** means Tarsier cannot confirm the control mode. Switching to manual speeds can take a few seconds. If the adjustment fails, Tarsier attempts to return the fans it switched to automatic control and reports the error.
+- With manual fan speeds, choose **Restore Auto & Quit** before quitting or installing an update. If you cancel authorization or Tarsier cannot restore and verify automatic control, the app stays open and installation does not start. **Quit Without Restoring** keeps the manual settings.
+- Tarsier prefers native macOS charge limits and can also use SMC on supported models. On quit, it only restores native charge settings changed during this session and left unchanged by other software.
+
+</details>
+
+<details>
+<summary>Source layout</summary>
+
+| Directory | Responsibilities |
+| --- | --- |
+| [App](Sources/Tarsier/App) | Menu bar, windows, panel layout, preferences, localization and updates |
+| [UI](Sources/Tarsier/UI) | SwiftUI and AppKit views, floating panel and charts |
+| [CoreMetrics](Sources/Tarsier/CoreMetrics) | Mach, libproc and IOKit collectors, storage scans, uninstall plans, startup items and SQLite history |
+| [SystemTools](Sources/Tarsier/CoreMetrics/SystemTools) | Power, networking, system services and Finder tools |
+| [CNVMeSMART](Sources/CNVMeSMART) | C and IOKit access to NVMe SMART data |
+| [TarsierFanCore](Sources/TarsierFanCore) and [TarsierFanHelper](Sources/TarsierFanHelper) | Local authorization and communication, SMC control and on-demand privileged maintenance |
+| [Tests](Tests/TarsierTests) and [release workflow](.github/workflows/release.yml) | Regression tests, universal DMG and ZIP builds, and checksums |
+
+</details>
 
 ## License
 
-Licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)**. See [LICENSE](LICENSE) for details.
+[GNU Affero General Public License v3.0](LICENSE)
