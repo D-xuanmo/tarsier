@@ -17,12 +17,24 @@ final class FloatingPanelController: NSObject, NSPopoverDelegate {
     var onOpenMainWindow: ((MainNavTab, PerformanceSubTab?) -> Void)?
     var onVisibilityChange: ((Bool) -> Void)?
 
-    private static let cardWidth: CGFloat = 416
-    private static let cardHeight: CGFloat = 742
+    private static let cardWidth: CGFloat = PopoverLayoutConfig.fixedPanelWidth
+    private static let defaultMaxCardHeight: CGFloat = PopoverLayoutConfig.defaultMaxPanelHeight
+
+    private func resolvedCardHeight() -> CGFloat {
+        let screenMaxHeight: CGFloat = {
+            let screen = anchorButton?.window?.screen ?? NSScreen.main
+            guard let visible = screen?.visibleFrame.height else { return Self.defaultMaxCardHeight }
+            return min(Self.defaultMaxCardHeight, max(PopoverLayoutConfig.minPanelHeight, visible - 72))
+        }()
+        return AppSettings.shared.popoverLayout.estimatedPanelHeight(
+            hasEfficiencySuggestions: !SystemMonitor.shared.advisor.suggestions.isEmpty,
+            maxHeight: screenMaxHeight
+        )
+    }
 
     override init() {
         super.init()
-        popover.contentSize = NSSize(width: Self.cardWidth, height: Self.cardHeight)
+        popover.contentSize = NSSize(width: Self.cardWidth, height: Self.defaultMaxCardHeight)
         popover.animates = true
         // 使用 .applicationDefined 并由事件监听器统一处理外部点击收起，
         // 避免 .transient 点击状态栏图标时出现「先关闭再重开」的二次触发，同时支持 Pin 置顶。
@@ -35,6 +47,12 @@ final class FloatingPanelController: NSObject, NSPopoverDelegate {
             self,
             selector: #selector(handleAppearanceDidChange),
             name: AppSettings.appearanceDidChangeNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handlePopoverLayoutDidChange),
+            name: AppSettings.popoverLayoutDidChangeNotification,
             object: nil
         )
         systemAppearanceObservation = NSApplication.shared.observe(
@@ -54,6 +72,20 @@ final class FloatingPanelController: NSObject, NSPopoverDelegate {
 
     @objc private func handleAppearanceDidChange() {
         applyAppearance()
+    }
+
+    @objc private func handlePopoverLayoutDidChange() {
+        syncPopoverSizeIfVisible()
+    }
+
+    func syncPopoverSizeIfVisible() {
+        guard popover.isShown else { return }
+        let targetHeight = resolvedCardHeight()
+        let targetSize = NSSize(width: Self.cardWidth, height: targetHeight)
+        popover.contentSize = targetSize
+        if let hosting = hostingController {
+            hosting.view.frame = NSRect(origin: .zero, size: targetSize)
+        }
     }
 
     func applyAppearance() {
@@ -83,10 +115,12 @@ final class FloatingPanelController: NSObject, NSPopoverDelegate {
         self.anchorButton = button
 
         SystemMonitor.shared.setPopoverVisible(true)
+        let targetHeight = resolvedCardHeight()
+        let targetSize = NSSize(width: Self.cardWidth, height: targetHeight)
         let hosting = NSHostingController(rootView: makeRootView())
-        hosting.view.frame = NSRect(x: 0, y: 0, width: Self.cardWidth, height: Self.cardHeight)
+        hosting.view.frame = NSRect(origin: .zero, size: targetSize)
         popover.contentViewController = hosting
-        popover.contentSize = NSSize(width: Self.cardWidth, height: Self.cardHeight)
+        popover.contentSize = targetSize
         hostingController = hosting
         applyAppearance()
 

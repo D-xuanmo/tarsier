@@ -1,11 +1,13 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-enum PopoverTab: String, CaseIterable {
+enum PopoverTab: String, CaseIterable, Codable, Identifiable, Sendable {
     case procs = "Top 进程"
     case ports = "监听端口"
     case locks = "文件查占用"
     case thermal = "温控"
+
+    var id: String { rawValue }
 
     @MainActor
     var localizedTitle: String {
@@ -39,6 +41,7 @@ struct MenuBarPopoverView: View {
     @ObservedObject var connectionsState: SystemMonitor.ConnectionsState
     @ObservedObject var fileLocksState: SystemMonitor.FileLocksState
     @ObservedObject var settings: AppSettings
+    @ObservedObject private var toolManager = SystemToolManager.shared
     @ObservedObject private var updateManager = AppUpdateManager.shared
     var isPinned: Bool
     var onTogglePin: () -> Void
@@ -60,34 +63,62 @@ struct MenuBarPopoverView: View {
         self.isPinned = isPinned
         self.onTogglePin = onTogglePin
         self.onOpenMainWindow = onOpenMainWindow
+        self._selectedTab = State(initialValue: settings.popoverLayout.enabledGroupTabs.first ?? .procs)
     }
 
     @State private var searchText: String = ""
-    @State private var selectedTab: PopoverTab = .procs
+    @State private var selectedTab: PopoverTab
     @State private var procSort: PopoverProcSort = .cpu
     @State private var isDropTargeted: Bool = false
-    @State private var hoveredCard: PerformanceSubTab? = nil
     @State private var awaitingManualUpdateCheck: Bool = false
+
+    private var layout: PopoverLayoutConfig {
+        settings.popoverLayout
+    }
+
+    private var enabledGroupTabs: [PopoverTab] {
+        let tabs = layout.enabledGroupTabs
+        return tabs.isEmpty ? [.procs] : tabs
+    }
+
+    private var activeGroupTab: PopoverTab {
+        enabledGroupTabs.contains(selectedTab) ? selectedTab : enabledGroupTabs[0]
+    }
+
+    private var canvasInnerWidth: CGFloat {
+        PopoverLayoutConfig.fixedPanelWidth - PopoverLayoutConfig.canvasHorizontalPadding * 2
+    }
 
     var body: some View {
         VStack(spacing: 0) {
+            // 顶部固定栏（不参与自定义画布）
             topBar
             Divider().opacity(0.45)
-            hardwareGrid
+
+            // 中间动态内容区（搜索直出 OR 全自由 12 列 Bento 画布）
+            middleContent
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
             Divider().opacity(0.45)
-            lowerSection
-            Divider().opacity(0.45)
+            // 底部固定状态栏（承载计数、Toast 与历史分析入口）
             footerBar
         }
-        .frame(width: 416, height: 742)
+        .frame(width: PopoverLayoutConfig.fixedPanelWidth)
+        .frame(maxHeight: .infinity)
         .background(TarsierPalette.popoverBackdropScrim.ignoresSafeArea())
         .environment(\.locale, settings.locale)
         .onAppear {
+            selectedTab = enabledGroupTabs.contains(selectedTab) ? selectedTab : enabledGroupTabs[0]
             monitor.setPopoverVisible(true)
-            monitor.setPopoverTab(selectedTab)
+            monitor.setPopoverTab(activeGroupTab)
         }
         .onChangeCompat(of: selectedTab) { newTab in
             monitor.setPopoverTab(newTab)
+        }
+        .onChangeCompat(of: settings.popoverLayout.enabledGroupTabs) { newTabs in
+            if !newTabs.contains(selectedTab), let first = newTabs.first {
+                selectedTab = first
+            }
         }
         .onChangeCompat(of: updateManager.status) { newStatus in
             if case .installFailed(let release, let error) = newStatus {
@@ -134,7 +165,7 @@ struct MenuBarPopoverView: View {
         }
     }
 
-    // MARK: - Top Bar
+    // MARK: - Top Bar (Fixed)
 
     private var topBar: some View {
         HStack(spacing: 6) {
@@ -145,9 +176,12 @@ struct MenuBarPopoverView: View {
                 TextField(L10n.t("搜进程、PID 或 :端口", "Search process, PID, or :port"), text: $searchText)
                     .textFieldStyle(.plain)
                     .font(.system(size: 12))
-                    .onChangeCompat(of: searchText) { newValue in
-                        if newValue.trimmingCharacters(in: .whitespaces).hasPrefix(":") {
-                            selectedTab = .ports
+                    .onChangeCompat(of: searchText.trimmingCharacters(in: .whitespaces).hasPrefix(":")) { enteringPorts in
+                        guard enteringPorts else { return }
+                        if enabledGroupTabs.contains(.ports), selectedTab != .ports {
+                            selectedTab = .ports  // 切换标签时统一刷新一次
+                        } else {
+                            monitor.refreshConnectionsNow()
                         }
                     }
                 if !searchText.isEmpty {
@@ -258,335 +292,151 @@ struct MenuBarPopoverView: View {
         .padding(.vertical, 10)
     }
 
-    // MARK: - 2x3 Hardware Grid + Compact Thermal Bar
+    // MARK: - Dynamic Bento Middle Content
 
-    private var hardwareGrid: some View {
-        let cols = [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)]
-        return VStack(spacing: 8) {
-            LazyVGrid(columns: cols, spacing: 8) {
-            // 1. CPU
-            miniCard(tab: .cpu) {
-                HStack {
-                    Label("CPU", systemImage: "cpu")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Text(String(format: "%.1f%%", monitor.cpu.totalUsage))
-                        .font(.system(size: 13, weight: .bold).monospacedDigit())
-                }
-                SmoothWaveChart(
-                    primary: monitor.cpuHistory,
-                    secondary: monitor.cpuSysHistory,
-                    primaryColor: TarsierPalette.cpu,
-                    secondaryColor: TarsierPalette.cpuSystem,
-                    maxValue: 100
-                )
-                .frame(height: 28)
-                Text(cpuSubtitle)
-                    .font(.system(size: 11).monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-
-            // 2. Memory
-            miniCard(tab: .memory) {
-                HStack {
-                    Label(L10n.t("内存", "Memory"), systemImage: "memorychip")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Text("\(ByteFormat.memoryCompact(monitor.memory.usedBytes))/\(ByteFormat.memoryCompact(monitor.memory.totalBytes))")
-                        .font(.system(size: 12, weight: .bold).monospacedDigit())
-                }
-                memoryBar
-                    .frame(height: 8)
-                    .padding(.vertical, 10)
-                HStack {
-                    Text(L10n.t("压力\(monitor.memory.pressure.localizedTitle)", monitor.memory.pressure.localizedTitle))
-                        .foregroundStyle(pressureColor)
-                    Spacer()
-                    Text("Swap \(ByteFormat.memoryCompact(monitor.memory.swapUsedBytes))")
-                        .foregroundStyle(.secondary)
-                }
-                .font(.system(size: 11).monospacedDigit())
-            }
-
-            // 3. Network
-            miniCard(tab: .network) {
-                HStack {
-                    Label(L10n.t("网络", "Network"), systemImage: "wifi")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Text("↓ \(ByteFormat.speedCompact(monitor.network.downBytesPerSec))")
-                        .font(.system(size: 12, weight: .bold).monospacedDigit())
-                        .foregroundStyle(TarsierPalette.network)
-                }
-                SmoothWaveChart(
-                    primary: monitor.netDownHistory,
-                    secondary: monitor.netUpHistory,
-                    primaryColor: TarsierPalette.network,
-                    secondaryColor: TarsierPalette.cpu,
-                    maxValue: 0
-                )
-                .frame(height: 28)
-                Text("↑ \(ByteFormat.speed(monitor.network.upBytesPerSec)) · \(monitor.network.localizedPrimaryInterface)")
-                    .font(.system(size: 11).monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-
-            // 4. Disk
-            miniCard(tab: .disk) {
-                HStack {
-                    Label(L10n.t("磁盘", "Disk"), systemImage: "internaldrive")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Text(ByteFormat.speed(monitor.disk.readBytesPerSec + monitor.disk.writeBytesPerSec))
-                        .font(.system(size: 12, weight: .bold).monospacedDigit())
-                }
-                SmoothWaveChart(
-                    primary: monitor.diskReadHistory,
-                    secondary: monitor.diskWriteHistory,
-                    primaryColor: TarsierPalette.memory,
-                    secondaryColor: TarsierPalette.disk,
-                    maxValue: 0
-                )
-                .frame(height: 28)
-                Text(L10n.t(
-                    "可用 \(ByteFormat.memoryCompact(monitor.disk.availableSpaceBytes)) · \(monitor.disk.volumeName)",
-                    "\(ByteFormat.memoryCompact(monitor.disk.availableSpaceBytes)) free · \(monitor.disk.volumeName)"
-                ))
-                    .font(.system(size: 11).monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-
-            // 5. GPU
-            miniCard(tab: .gpu) {
-                HStack {
-                    Label("GPU", systemImage: "display")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Text(String(format: "%.0f%%", monitor.gpu.utilizationPercent))
-                        .font(.system(size: 13, weight: .bold).monospacedDigit())
-                }
-                ZStack(alignment: .leading) {
-                    Capsule().fill(Color.primary.opacity(0.08))
-                    Capsule()
-                        .fill(TarsierPalette.gpu)
-                        .scaleEffect(x: min(1, max(0, monitor.gpu.utilizationPercent / 100.0)), y: 1, anchor: .leading)
-                }
-                .frame(height: 7)
-                .padding(.vertical, 6)
-                Text(gpuSubtitle)
-                    .font(.system(size: 11).monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-
-            // 6. Battery
-            miniCard(tab: .battery) {
-                HStack {
-                    Label(
-                        L10n.t("电池", "Battery"),
-                        systemImage: monitor.battery.isCharging
-                            ? TarsierSymbols.batteryCharging
-                            : (monitor.battery.isPassthrough ? "powerplug" : TarsierSymbols.batteryLevel)
-                    )
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Text(monitor.battery.isPresent ? "\(monitor.battery.percentage)%" : L10n.t("交流电", "AC Power"))
-                        .font(.system(size: 13, weight: .bold).monospacedDigit())
-                        .foregroundStyle(monitor.battery.isPresent && monitor.battery.percentage <= 20 ? TarsierPalette.danger : TarsierPalette.battery)
-                }
-                ZStack(alignment: .leading) {
-                    Capsule().fill(Color.primary.opacity(0.08))
-                    Capsule()
-                        .fill(monitor.battery.isPresent && monitor.battery.percentage <= 20 ? TarsierPalette.danger : TarsierPalette.battery)
-                        .scaleEffect(x: CGFloat(monitor.battery.isPresent ? monitor.battery.percentage : 100) / 100.0, y: 1, anchor: .leading)
-                }
-                .frame(height: 7)
-                .padding(.vertical, 6)
-                Text(batterySubtitle)
-                    .font(.system(size: 11).monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-            .help(
-                monitor.battery.isPresent
-                    ? monitor.battery.powerTooltipText
-                    : L10n.t("交流电供电（无内置电池）", "AC powered (no internal battery)")
+    @ViewBuilder
+    private var middleContent: some View {
+        let trimmedSearch = searchText.trimmingCharacters(in: .whitespaces)
+        if !trimmedSearch.isEmpty && !layout.containsSearchablePanel {
+            inlineSearchOverlay(query: trimmedSearch)
+        } else {
+            let rows = layout.packRows(
+                autoExpandSingleOrphan: true,
+                hideEmptyEfficiency: advisor.suggestions.isEmpty
             )
-            }
-
-            popoverThermalStrip
-        }
-        .padding(12)
-    }
-
-    private var popoverThermalStrip: some View {
-        let thermal = monitor.thermal
-        let fans = thermal.fans
-        let hasFans = !fans.isEmpty
-        let hasManual = thermal.hasManualFanMode
-        let anyRunning = fans.contains { $0.currentRPM >= 50 }
-        let isHovered = hoveredCard == .thermal
-        let fillColor: Color = colorScheme == .dark
-            ? Color.white.opacity(isHovered ? 0.085 : 0.055)
-            : Color.white.opacity(isHovered ? 0.85 : 0.62)
-        let borderColor: Color = colorScheme == .dark
-            ? Color.white.opacity(isHovered ? 0.16 : 0.09)
-            : Color.black.opacity(isHovered ? 0.11 : 0.065)
-
-        let tempSummary: String = {
-            var parts: [String] = []
-            if let cpuT = thermal.cpuTemperatureC {
-                parts.append(String(format: "CPU %.0f°C", cpuT))
-            }
-            if let gpuT = thermal.gpuTemperatureC {
-                parts.append(String(format: "GPU %.0f°C", gpuT))
-            }
-            if let sysW = thermal.systemPowerWatts {
-                parts.append(String(format: "%.1fW", sysW))
-            }
-            if parts.isEmpty {
-                return thermal.thermalPressure.localizedTitle
-            }
-            return parts.joined(separator: " · ")
-        }()
-
-        let fanSummary: String = {
-            if fans.count >= 2 {
-                return "\(Int(round(max(0, fans[0].currentRPM)))) / \(Int(round(max(0, fans[1].currentRPM)))) RPM"
-            }
-            if let first = fans.first {
-                return "\(Int(round(max(0, first.currentRPM)))) RPM"
-            }
-            return L10n.t("被动散热", "Fanless")
-        }()
-
-        return Button {
-            onOpenMainWindow(.performance, .thermal)
-        } label: {
-            HStack(spacing: 7) {
-                Image(systemName: anyRunning ? "fanblades.fill" : "fanblades")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(hasManual ? TarsierPalette.warning : (anyRunning ? TarsierPalette.thermal : .secondary))
-
-                Text(L10n.t("散热", "Thermal"))
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(.secondary)
-
-                Text(verbatim: tempSummary)
-                    .font(.system(size: 11, weight: .medium).monospacedDigit())
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-
-                Spacer(minLength: 4)
-
-                if hasManual {
-                    Text(L10n.t("手动", "Manual"))
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(TarsierPalette.warning)
-                        .padding(.horizontal, 4.5)
-                        .padding(.vertical, 1)
-                        .background(TarsierPalette.warning.opacity(0.14), in: Capsule())
+            if rows.isEmpty {
+                emptyCanvasPlaceholder
+            } else if shouldUsePinnedBottomTabGroup(rows: rows) {
+                let upperRows = Array(rows.dropLast())
+                VStack(spacing: 0) {
+                    if !upperRows.isEmpty {
+                        bentoRowsStack(upperRows)
+                            .padding(PopoverLayoutConfig.canvasHorizontalPadding)
+                        Divider().opacity(0.45)
+                    }
+                    pinnedTabGroupSection
                 }
-
-                Text(verbatim: fanSummary)
-                    .font(.system(size: 11, weight: .bold).monospacedDigit())
-                    .foregroundStyle(hasManual ? TarsierPalette.warning : (hasFans && anyRunning ? TarsierPalette.thermal : .secondary))
-                    .lineLimit(1)
-
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(.tertiary)
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(fillColor, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(borderColor, lineWidth: 0.75)
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering in
-            hoveredCard = hovering ? .thermal : (hoveredCard == .thermal ? nil : hoveredCard)
-        }
-        .help(L10n.t("点击打开散热与传感器面板", "Click to open Thermal & Sensors"))
-    }
-
-    private func miniCard<Content: View>(tab: PerformanceSubTab, @ViewBuilder content: () -> Content) -> some View {
-        let isHovered = hoveredCard == tab
-        let fillColor: Color = colorScheme == .dark
-            ? Color.white.opacity(isHovered ? 0.085 : 0.055)
-            : Color.white.opacity(isHovered ? 0.85 : 0.62)
-        let borderColor: Color = colorScheme == .dark
-            ? Color.white.opacity(isHovered ? 0.16 : 0.09)
-            : Color.black.opacity(isHovered ? 0.11 : 0.065)
-
-        return Button {
-            onOpenMainWindow(.performance, tab)
-        } label: {
-            VStack(alignment: .leading, spacing: 4) {
-                content()
-            }
-            .padding(9)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(fillColor, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .strokeBorder(borderColor, lineWidth: 0.75)
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering in
-            hoveredCard = hovering ? tab : (hoveredCard == tab ? nil : hoveredCard)
-        }
-    }
-
-    private var memoryBar: some View {
-        GeometryReader { geo in
-            let total = max(1.0, Double(monitor.memory.totalBytes))
-            let appW = geo.size.width * (Double(monitor.memory.appBytes) / total)
-            let wiredW = geo.size.width * (Double(monitor.memory.wiredBytes) / total)
-            let compW = geo.size.width * (Double(monitor.memory.compressedBytes) / total)
-            ZStack(alignment: .leading) {
-                Capsule().fill(Color.primary.opacity(0.08))
-                HStack(spacing: 0) {
-                    TarsierPalette.cpu.frame(width: max(0, appW))
-                    TarsierPalette.memory.frame(width: max(0, wiredW))
-                    TarsierPalette.disk.frame(width: max(0, compW))
+            } else {
+                ScrollView {
+                    bentoRowsStack(rows)
+                        .padding(PopoverLayoutConfig.canvasHorizontalPadding)
                 }
-                .clipShape(Capsule())
             }
         }
     }
 
-    // MARK: - Lower Tab Section
+    /// 经典结构优化：当底部唯一交互面板是 `.tabGroup` 且位于最后一行、上方无其它列表面板时，
+    /// 保持顶部卡片固定不滚，下方 Tab 列表自然撑满剩余高度并内部滚动，与原版体验完全一致。
+    private func shouldUsePinnedBottomTabGroup(rows: [PopoverLayoutRow]) -> Bool {
+        guard let last = rows.last,
+              last.items.count == 1,
+              last.items[0].widget.kind == .tabGroup else {
+            return false
+        }
+        let upperRows = rows.dropLast()
+        let hasUpperPanel = upperRows.contains { row in
+            row.items.contains { $0.widget.kind.category == .panels }
+        }
+        guard !hasUpperPanel else { return false }
+        let upperHeight = upperRows.reduce(CGFloat(0)) { partial, row in
+            partial + PopoverLayoutConfig.estimatedRowHeight(for: row) + PopoverLayoutConfig.gridSpacing
+        }
+        return upperHeight <= 420
+    }
 
-    private var lowerSection: some View {
-        VStack(spacing: 0) {
+    private func bentoRowsStack(_ rows: [PopoverLayoutRow]) -> some View {
+        VStack(alignment: .leading, spacing: PopoverLayoutConfig.gridSpacing) {
+            ForEach(rows) { row in
+                HStack(alignment: .top, spacing: PopoverLayoutConfig.gridSpacing) {
+                    ForEach(row.items) { rowItem in
+                        let width = PopoverBentoGridMath.itemWidth(
+                            span: rowItem.renderSpan,
+                            totalWidth: canvasInnerWidth
+                        )
+                        renderWidget(rowItem.widget.kind, span: rowItem.renderSpan)
+                            .frame(width: width)
+                    }
+                    if row.remainingColumns > 0 {
+                        Spacer(minLength: 0)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func renderWidget(_ kind: PopoverWidgetKind, span: Int) -> some View {
+        switch kind.category {
+        case .charts, .status, .tools:
+            PopoverAtomicWidgetView(
+                kind: kind,
+                span: span,
+                monitor: monitor,
+                toolManager: toolManager,
+                isEditorPreview: false,
+                onOpenMainWindow: onOpenMainWindow
+            )
+        case .panels:
+            switch kind {
+            case .tabGroup:
+                embeddedTabGroupCard
+            case .procList:
+                standaloneProcListCard
+            case .portList:
+                standalonePortListCard
+            case .fileLocks:
+                standaloneFileLocksCard
+            case .thermalPanel:
+                popoverThermalPane
+            case .efficiency:
+                EfficiencyCards(
+                    items: advisor.suggestions,
+                    accept: advisor.accept,
+                    ignore: advisor.ignore
+                )
+            default:
+                EmptyView()
+            }
+        }
+    }
+
+    private var emptyCanvasPlaceholder: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "square.grid.2x2")
+                .font(.system(size: 24, weight: .medium))
+                .foregroundStyle(.tertiary)
+            Text(L10n.t("悬浮面板暂无展示内容", "No widgets placed in popover"))
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(.secondary)
+            TarsierActionButton(
+                L10n.t("前往设置添加内容", "Customize in Settings"),
+                systemImage: "slider.horizontal.3",
+                variant: .primary(accent: TarsierPalette.accentSolid),
+                size: .compact
+            ) {
+                onOpenMainWindow(.settings, nil)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(24)
+    }
+
+    // MARK: - Inline Search Fallback (when user removed list panels)
+
+    private func inlineSearchOverlay(query: String) -> some View {
+        let isPortQuery = query.hasPrefix(":")
+        return VStack(spacing: 0) {
             HStack {
-                TarsierSegmentedControl(
-                    options: PopoverTab.allCases,
-                    selection: $selectedTab,
-                    title: \.localizedTitle,
-                    size: .compact,
-                    surface: .popover
+                Label(
+                    isPortQuery
+                        ? L10n.t("端口搜索结果", "Matching Listening Ports")
+                        : L10n.t("进程搜索结果", "Matching Processes"),
+                    systemImage: isPortQuery ? "network" : "magnifyingglass"
                 )
-
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(.secondary)
                 Spacer()
-
-                if selectedTab == .procs {
+                if !isPortQuery {
                     TarsierSegmentedControl(
                         options: PopoverProcSort.allCases,
                         selection: $procSort,
@@ -601,21 +451,29 @@ struct MenuBarPopoverView: View {
 
             ScrollView {
                 VStack(spacing: 4) {
-                    switch selectedTab {
-                    case .procs:
-                        if searchText.isEmpty {
-                            EfficiencyCards(items: advisor.suggestions, accept: advisor.accept, ignore: advisor.ignore)
-                        }
+                    if isPortQuery {
+                        popoverPortsList
+                    } else {
                         popoverProcessList
-                    case .ports:
-                        LazyVStack(spacing: 4) {
-                            popoverPortsList
-                        }
-                    case .locks:
-                        popoverFileLocksPane
-                    case .thermal:
-                        popoverThermalPane
                     }
+                }
+                .padding(.horizontal, 10)
+                .padding(.bottom, 8)
+            }
+        }
+    }
+
+    // MARK: - Pinned & Embedded Panel Widgets
+
+    private var pinnedTabGroupSection: some View {
+        VStack(spacing: 0) {
+            tabGroupHeaderBar
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+
+            ScrollView {
+                VStack(spacing: 4) {
+                    tabGroupActiveBody
                 }
                 .padding(.horizontal, 10)
                 .padding(.bottom, 8)
@@ -623,6 +481,177 @@ struct MenuBarPopoverView: View {
         }
         .frame(maxHeight: .infinity)
     }
+
+    private var embeddedTabGroupCard: some View {
+        VStack(spacing: 0) {
+            tabGroupHeaderBar
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+            Divider().opacity(0.35)
+            ScrollView {
+                VStack(spacing: 4) {
+                    tabGroupActiveBody
+                }
+                .padding(8)
+            }
+            .frame(height: 230)
+        }
+        .background(panelSurfaceFill, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(panelSurfaceBorder, lineWidth: 0.75)
+        )
+    }
+
+    private var tabGroupHeaderBar: some View {
+        HStack {
+            TarsierSegmentedControl(
+                options: enabledGroupTabs,
+                selection: Binding(
+                    get: { activeGroupTab },
+                    set: { selectedTab = $0 }
+                ),
+                title: \.localizedTitle,
+                size: .compact,
+                surface: .popover
+            )
+
+            Spacer()
+
+            if activeGroupTab == .procs {
+                TarsierSegmentedControl(
+                    options: PopoverProcSort.allCases,
+                    selection: $procSort,
+                    title: \.localizedTitle,
+                    size: .compact,
+                    surface: .popover
+                )
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var tabGroupActiveBody: some View {
+        switch activeGroupTab {
+        case .procs:
+            if searchText.isEmpty && !layout.contains(.efficiency) {
+                EfficiencyCards(items: advisor.suggestions, accept: advisor.accept, ignore: advisor.ignore)
+            }
+            popoverProcessList
+        case .ports:
+            LazyVStack(spacing: 4) {
+                popoverPortsList
+            }
+        case .locks:
+            popoverFileLocksPane
+        case .thermal:
+            popoverThermalPane
+        }
+    }
+
+    private var standaloneProcListCard: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Label(L10n.t("Top 进程", "Top Processes"), systemImage: "list.bullet.rectangle")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                TarsierSegmentedControl(
+                    options: PopoverProcSort.allCases,
+                    selection: $procSort,
+                    title: \.localizedTitle,
+                    size: .compact,
+                    surface: .popover
+                )
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+
+            Divider().opacity(0.35)
+
+            ScrollView {
+                VStack(spacing: 4) {
+                    popoverProcessList
+                }
+                .padding(8)
+            }
+            .frame(height: 196)
+        }
+        .background(panelSurfaceFill, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(panelSurfaceBorder, lineWidth: 0.75)
+        )
+    }
+
+    private var standalonePortListCard: some View {
+        let listeningCount = connectionsState.scan.filtered(searchText, listeningOnly: true).count
+        return VStack(spacing: 0) {
+            HStack {
+                Label(L10n.t("监听端口", "Listening Ports"), systemImage: "network")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Text("\(listeningCount)")
+                    .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 5.5)
+                    .padding(.vertical, 1)
+                    .background(Color.primary.opacity(0.06), in: Capsule())
+                Spacer()
+                Button {
+                    monitor.refreshConnectionsNow()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help(L10n.t("刷新端口列表", "Refresh Ports"))
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+
+            Divider().opacity(0.35)
+
+            ScrollView {
+                LazyVStack(spacing: 4) {
+                    popoverPortsList
+                }
+                .padding(8)
+            }
+            .frame(height: 164)
+        }
+        .background(panelSurfaceFill, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(panelSurfaceBorder, lineWidth: 0.75)
+        )
+    }
+
+    private var standaloneFileLocksCard: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label(L10n.t("文件查占用", "File Locks"), systemImage: "lock.doc")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(.secondary)
+            popoverFileLocksPane
+        }
+        .padding(10)
+        .background(panelSurfaceFill, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(panelSurfaceBorder, lineWidth: 0.75)
+        )
+    }
+
+    private var panelSurfaceFill: Color {
+        colorScheme == .dark ? Color.white.opacity(0.045) : Color.white.opacity(0.62)
+    }
+
+    private var panelSurfaceBorder: Color {
+        colorScheme == .dark ? Color.white.opacity(0.09) : Color.black.opacity(0.065)
+    }
+
+    // MARK: - List Contents
 
     private var popoverProcessList: some View {
         let q = searchText.trimmingCharacters(in: .whitespaces).lowercased()
@@ -873,7 +902,7 @@ struct MenuBarPopoverView: View {
 
                     ForEach(FanControlPreset.allCases) { preset in
                         let isSelected: Bool = {
-                            if preset == .auto { return !hasManual }
+                            if preset == .auto { return thermal.allFansAutomatic }
                             guard hasManual,
                                   let targetPct = preset.speedPercent,
                                   let manualFan = fans.first(where: \.isManualMode),
@@ -885,7 +914,7 @@ struct MenuBarPopoverView: View {
                         }()
                         let activeTint: Color = (preset == .auto) ? TarsierPalette.battery : TarsierPalette.thermal
                         Button {
-                            if preset == .auto && !hasManual { return }
+                            if preset == .auto && thermal.allFansAutomatic { return }
                             monitor.applyFanPreset(preset)
                         } label: {
                             Text(preset.localizedTitle)
@@ -925,7 +954,7 @@ struct MenuBarPopoverView: View {
         )
     }
 
-    // MARK: - Footer
+    // MARK: - Footer (Fixed)
 
     private var footerBar: some View {
         HStack {
@@ -1004,50 +1033,6 @@ struct MenuBarPopoverView: View {
         default:
             return L10n.t("检查更新", "Check for Updates")
         }
-    }
-
-    private var cpuSubtitle: String {
-        let tempPart = monitor.cpu.temperatureC.map { String(format: " · %.0f°C", $0) } ?? ""
-        if let clusterSummary = monitor.cpu.popoverClusterUsageSummary {
-            return "\(clusterSummary)\(tempPart)"
-        }
-        return L10n.format(
-            "用户 %.0f%% · 系统 %.0f%%%@",
-            "User %.0f%% · Sys %.0f%%%@",
-            monitor.cpu.userUsage,
-            monitor.cpu.systemUsage,
-            tempPart
-        )
-    }
-
-    private var gpuSubtitle: String {
-        let mem = L10n.t(
-            "显存 \(ByteFormat.memoryCompact(monitor.gpu.inUseMemoryBytes))",
-            "VRAM \(ByteFormat.memoryCompact(monitor.gpu.inUseMemoryBytes))"
-        )
-        if let temp = monitor.gpu.temperatureC {
-            return "\(mem) · \(String(format: "%.0f°C", temp))"
-        }
-        return "\(monitor.gpu.modelName) · \(mem)"
-    }
-
-    private var pressureColor: Color {
-        switch monitor.memory.pressure {
-        case .normal: return TarsierPalette.success
-        case .warning: return TarsierPalette.warning
-        case .critical: return TarsierPalette.danger
-        }
-    }
-
-    private var batterySubtitle: String {
-        guard monitor.battery.isPresent else {
-            return L10n.t("台式 Mac · 持续供电", "Desktop Mac · AC Power")
-        }
-        let pwr = monitor.battery.compactPowerText
-        return L10n.t(
-            "\(pwr) · 健康 \(monitor.battery.healthPercentage)% · \(monitor.battery.cycleCount)次",
-            "\(pwr) · Health \(monitor.battery.healthPercentage)% · \(monitor.battery.cycleCount) cyc"
-        )
     }
 
     private func chooseFileToScan() {

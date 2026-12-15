@@ -72,12 +72,16 @@ struct MenuBarStatusTests {
         #expect(MenuBarMetricFormat.power(99.96) == "100W")
         #expect(MenuBarMetricFormat.power(142.4) == "142W")
 
-        #expect(MenuBarMetricFormat.network(0) == "↓0K")
-        #expect(MenuBarMetricFormat.network(512 * 1024) == "↓512K")
-        #expect(MenuBarMetricFormat.network(999.6 * 1024) == "↓1.0M")
-        #expect(MenuBarMetricFormat.network(12.5 * 1_048_576) == "↓12.5M")
-        #expect(MenuBarMetricFormat.network(100.0 * 1_048_576) == "↓100M")
-        #expect(MenuBarMetricFormat.network(1.2 * 1_073_741_824) == "↓1.2G")
+        #expect(MenuBarMetricFormat.networkRate(0) == "0K")
+        #expect(MenuBarMetricFormat.networkRate(512 * 1024) == "512K")
+        #expect(MenuBarMetricFormat.networkRate(999.6 * 1024) == "1.0M")
+        #expect(MenuBarMetricFormat.networkRate(12.5 * 1_048_576) == "12.5M")
+        #expect(MenuBarMetricFormat.networkRate(100.0 * 1_048_576) == "100M")
+        #expect(MenuBarMetricFormat.networkRate(1.2 * 1_073_741_824) == "1.2G")
+
+        let pair = MenuBarMetricFormat.network(upBytesPerSec: 256 * 1024, downBytesPerSec: 12.5 * 1_048_576)
+        #expect(pair == MenuBarNetworkReading(upload: "256K", download: "12.5M"))
+        #expect(pair.accessibilityLabel == "↑256K, ↓12.5M")
 
         #expect(MenuBarMetricFormat.memory(0) == "0M")
         #expect(MenuBarMetricFormat.memory(512 * 1_048_576) == "512M")
@@ -94,7 +98,7 @@ struct MenuBarStatusTests {
             cpu: MenuBarMetricFormat.cpu(16),
             temperature: MenuBarTemperatureView(celsius: 61),
             memory: MenuBarMetricFormat.memory(UInt64(24.0 * 1_073_741_824)),
-            network: MenuBarMetricFormat.network(20 * 1024),
+            network: MenuBarMetricFormat.network(upBytesPerSec: 12 * 1024, downBytesPerSec: 20 * 1024),
             battery: MenuBarMetricFormat.battery(80),
             power: MenuBarMetricFormat.power(19.5),
             fans: [FanSensorMetrics(index: 0, currentRPM: 2304), FanSensorMetrics(index: 1, currentRPM: 2496)]
@@ -105,7 +109,7 @@ struct MenuBarStatusTests {
             cpu: MenuBarMetricFormat.cpu(48),
             temperature: MenuBarTemperatureView(celsius: 72),
             memory: MenuBarMetricFormat.memory(UInt64(18.6 * 1_073_741_824)),
-            network: MenuBarMetricFormat.network(85 * 1024),
+            network: MenuBarMetricFormat.network(upBytesPerSec: 45 * 1024, downBytesPerSec: 85 * 1024),
             battery: MenuBarMetricFormat.battery(64),
             power: MenuBarMetricFormat.power(24.8),
             fans: [FanSensorMetrics(index: 0, currentRPM: 1850), FanSensorMetrics(index: 1, currentRPM: 1920)]
@@ -116,10 +120,10 @@ struct MenuBarStatusTests {
             cpu: MenuBarMetricFormat.cpu(100),
             temperature: MenuBarTemperatureView(celsius: 100),
             memory: MenuBarMetricFormat.memory(UInt64(99.9 * 1_073_741_824)),
-            network: MenuBarMetricFormat.network(99.9 * 1_048_576),
+            network: MenuBarMetricFormat.network(upBytesPerSec: 88.8 * 1_048_576, downBytesPerSec: 99.9 * 1_048_576),
             battery: MenuBarMetricFormat.battery(100),
             power: MenuBarMetricFormat.power(99.9),
-            fans: [FanSensorMetrics(index: 0, currentRPM: 5400, isManualMode: true), FanSensorMetrics(index: 1, currentRPM: 5600)]
+            fans: [FanSensorMetrics(index: 0, currentRPM: 5400, controlMode: .manual), FanSensorMetrics(index: 1, currentRPM: 5600)]
         )
 
         func renderedWidth(_ readings: MenuBarReadings) throws -> Int {
@@ -165,9 +169,10 @@ struct MenuBarStatusTests {
             showIcon: true,
             cpu: "24%",
             temperature: MenuBarTemperatureView(celsius: 58),
+            network: MenuBarMetricFormat.network(upBytesPerSec: 12 * 1024, downBytesPerSec: 48 * 1024),
             battery: "80%",
             power: "18.4W",
-            fans: [FanSensorMetrics(index: 0, currentRPM: 1800, isManualMode: false)]
+            fans: [FanSensorMetrics(index: 0, currentRPM: 1800, controlMode: .automatic)]
         )
         let width = ceil(max(MenuBarLayout.minimumItemLength, renderer.contentWidth + MenuBarLayout.horizontalPadding * 2))
         let templateImage = renderer.makeImage(canvasWidth: width)
@@ -213,7 +218,7 @@ struct MenuBarStatusTests {
         // 手动风扇 -> 彩色动态图
         renderer.readings = MenuBarReadings(
             showIcon: true,
-            fans: [FanSensorMetrics(index: 0, currentRPM: 3200, isManualMode: true)]
+            fans: [FanSensorMetrics(index: 0, currentRPM: 3200, controlMode: .manual)]
         )
         #expect(renderer.usesColorAccents)
         #expect(!renderer.makeImage(canvasWidth: width).isTemplate)
@@ -281,5 +286,85 @@ struct MenuBarStatusTests {
         let lightLuma = try averageOpaqueLuminance(appearanceName: .aqua)
         let darkLuma = try averageOpaqueLuminance(appearanceName: .darkAqua)
         #expect(darkLuma > lightLuma + 80)
+    }
+
+    @MainActor
+    @Test func stackedNetworkViewMatchesFanVerticalHeightAndTracksBothDirections() throws {
+        let networkView = MenuBarNetworkSpeedView(
+            network: MenuBarMetricFormat.network(upBytesPerSec: 128 * 1024, downBytesPerSec: 4.5 * 1_048_576)
+        )
+        let fanView = MenuBarFanSpeedView(
+            fans: [
+                FanSensorMetrics(index: 0, currentRPM: 1850),
+                FanSensorMetrics(index: 1, currentRPM: 1920)
+            ]
+        )
+
+        let netRenderer = ImageRenderer(content: networkView)
+        netRenderer.scale = 2
+        let fanRenderer = ImageRenderer(content: fanView)
+        fanRenderer.scale = 2
+
+        let netImage = try #require(netRenderer.cgImage)
+        let fanImage = try #require(fanRenderer.cgImage)
+        #expect(netImage.height == fanImage.height)
+
+        let base = MenuBarReadings(
+            showIcon: true,
+            network: MenuBarMetricFormat.network(upBytesPerSec: 10 * 1024, downBytesPerSec: 20 * 1024)
+        )
+        let uploadChanged = MenuBarReadings(
+            showIcon: true,
+            network: MenuBarMetricFormat.network(upBytesPerSec: 15 * 1024, downBytesPerSec: 20 * 1024)
+        )
+        let downloadChanged = MenuBarReadings(
+            showIcon: true,
+            network: MenuBarMetricFormat.network(upBytesPerSec: 10 * 1024, downBytesPerSec: 25 * 1024)
+        )
+        #expect(base != uploadChanged)
+        #expect(base != downloadChanged)
+        #expect(base.accessibilityLabel.contains("↑10K, ↓20K"))
+    }
+
+    @MainActor
+    @Test func customItemOrderSplitsAroundIconAndShiftsEyeCenter() {
+        // sanitized 去重并补齐缺失项
+        let sanitized = MenuBarDisplayItem.sanitized([.network, .cpu, .network, .icon])
+        #expect(sanitized.count == MenuBarDisplayItem.allCases.count)
+        #expect(sanitized.prefix(3) == [.network, .cpu, .icon])
+
+        let defaultReadings = MenuBarReadings(
+            showIcon: true,
+            cpu: "24%",
+            memory: "16.0G",
+            network: MenuBarMetricFormat.network(upBytesPerSec: 10 * 1024, downBytesPerSec: 20 * 1024),
+            itemOrder: MenuBarDisplayItem.defaultOrder
+        )
+        let customOrder: [MenuBarDisplayItem] = [.network, .cpu, .icon, .memory, .temp, .sparkline, .battery, .power, .fan]
+        let reorderedReadings = MenuBarReadings(
+            showIcon: true,
+            cpu: "24%",
+            memory: "16.0G",
+            network: MenuBarMetricFormat.network(upBytesPerSec: 10 * 1024, downBytesPerSec: 20 * 1024),
+            itemOrder: customOrder
+        )
+
+        #expect(defaultReadings.leadingMetricItems.isEmpty)
+        #expect(defaultReadings.trailingMetricItems == [.cpu, .memory, .network])
+        #expect(reorderedReadings.leadingMetricItems == [.network, .cpu])
+        #expect(reorderedReadings.trailingMetricItems == [.memory])
+        #expect(defaultReadings.layoutSignature != reorderedReadings.layoutSignature)
+
+        let renderer = MenuBarImageRenderer()
+        renderer.readings = defaultReadings
+        let defaultEyeX = renderer.eyeCenterX(in: 220)
+
+        renderer.readings = reorderedReadings
+        let shiftedEyeX = renderer.eyeCenterX(in: 220)
+        #expect(shiftedEyeX > defaultEyeX + 20)
+
+        let img = renderer.makeImage(canvasWidth: ceil(renderer.contentWidth + MenuBarLayout.horizontalPadding * 2))
+        #expect(img.isTemplate)
+        #expect(img.size.width > 0)
     }
 }

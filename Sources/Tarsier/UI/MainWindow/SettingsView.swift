@@ -7,6 +7,7 @@ struct SettingsView: View {
     @ObservedObject var settings: AppSettings
     @ObservedObject private var updateManager = AppUpdateManager.shared
     @ObservedObject private var fanHelper = FanHelperManager.shared
+    @ObservedObject private var permissions = SystemPermissionCenter.shared
 
     @State private var dbSizeBytes: UInt64 = 0
     @State private var isRepoLinkHovered: Bool = false
@@ -33,99 +34,40 @@ struct SettingsView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                // MARK: - 1. 顶部菜单栏实时显示项（带实时状态栏预览）
+                // MARK: - 1. 顶部菜单栏实时显示项（带实时状态栏预览 + 拖拽排序）
                 settingsSection(
                     title: L10n.t("顶部菜单栏", "Menu Bar"),
-                    subtitle: L10n.t("自定义 macOS 状态栏展示的实时指标，修改后即时生效", "Customize live metrics shown in the macOS menu bar with instant updates"),
+                    helpText: L10n.t("自定义 macOS 状态栏展示的实时指标与顺序，拖拽卡片即可调整左右排列，修改后即时生效。", "Customize live metrics and their left-to-right order in the macOS menu bar. Drag cards to reorder with instant updates."),
                     icon: "menubar.rectangle",
                     accent: TarsierPalette.cpu
                 ) {
                     // 实时菜单栏预览条（独立子视图订阅高频指标，避免整页设置表单每秒重绘）
                     SettingsMenuBarLivePreview(monitor: monitor, settings: settings)
 
-                    // 2x5 开关卡片网格
-                    LazyVGrid(
-                        columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
-                        spacing: 10
+                    // 独立拖拽网格子视图（完全隔离拖拽帧更新，避免重绘整页 SettingsView）
+                    SettingsMenuBarReorderGrid(
+                        monitor: monitor,
+                        settings: settings,
+                        guardedBinding: guardedMenuBarBinding
+                    )
+
+                    rowDivider
+
+                    // 眼睛图标灵动交互（行为开关，非独立占位项）
+                    settingRow(
+                        title: L10n.t("图标灵动交互", "Eye Animations"),
+                        helpText: L10n.t("悬停视线追踪、自然眨眼与高负载瞳孔变化", "Hover gaze tracking, natural blinking, and load dilation")
                     ) {
-                        menuBarToggleTile(
-                            accent: TarsierPalette.cpuSystem,
-                            title: L10n.t("眼睛图标", "Eye Icon"),
-                            subtitle: L10n.t("显示或隐藏菜单栏品牌大眼", "Show or hide menu bar eye icon"),
-                            isOn: guardedMenuBarBinding(\.showMenuBarIcon)
-                        ) { active in
-                            TarsierMenuBarIcon(
-                                color: active ? TarsierPalette.cpuSystem : .secondary,
-                                size: CGSize(width: 15, height: 12)
-                            )
-                        }
-                        menuBarToggleTile(
-                            icon: "sparkles",
-                            accent: TarsierPalette.memory,
-                            title: L10n.t("图标灵动交互", "Eye Animations"),
-                            subtitle: L10n.t("悬停追踪、自然眨眼与负载瞳孔", "Hover gaze, blinking & load dilation"),
-                            isOn: $settings.animateMenuBarIcon,
-                            isDisabled: !settings.showMenuBarIcon
-                        )
-                        menuBarToggleTile(
-                            icon: "waveform.path.ecg",
-                            accent: TarsierPalette.cpu,
-                            title: L10n.t("CPU 迷你波形", "CPU Sparkline"),
-                            subtitle: L10n.t("最近 18 次采样", "Last 18 readings"),
-                            isOn: guardedMenuBarBinding(\.showMenuBarSparkline)
-                        )
-                        menuBarToggleTile(
-                            icon: "cpu",
-                            accent: TarsierPalette.cpu,
-                            title: L10n.t("CPU 利用率", "CPU Usage"),
-                            subtitle: L10n.t("实时总百分比读数", "Live total utilization percentage"),
-                            isOn: guardedMenuBarBinding(\.showMenuBarCPU)
-                        )
-                        menuBarToggleTile(
-                            icon: "thermometer.medium",
-                            accent: TarsierPalette.cpuSystem,
-                            title: L10n.t("CPU 温度", "CPU Temperature"),
-                            subtitle: L10n.t("处理器实时温度", "Live processor temperature"),
-                            isOn: guardedMenuBarBinding(\.showMenuBarTemp)
-                        )
-                        menuBarToggleTile(
-                            icon: "memorychip",
-                            accent: TarsierPalette.memory,
-                            title: L10n.t("内存已用", "Memory Used"),
-                            subtitle: L10n.t("物理内存占用 (GB)", "Physical memory footprint (GB)"),
-                            isOn: guardedMenuBarBinding(\.showMenuBarMemory)
-                        )
-                        menuBarToggleTile(
-                            icon: "arrow.down.circle",
-                            accent: TarsierPalette.network,
-                            title: L10n.t("实时下载网速", "Download Speed"),
-                            subtitle: L10n.t("实时网络下载速度", "Live network download throughput"),
-                            isOn: guardedMenuBarBinding(\.showMenuBarNetwork)
-                        )
-                        menuBarToggleTile(
-                            icon: TarsierSymbols.batteryLevel,
-                            accent: TarsierPalette.battery,
-                            title: L10n.t("电池电量", "Battery Level"),
-                            subtitle: L10n.t("剩余电量百分比", "Remaining battery percentage"),
-                            isOn: guardedMenuBarBinding(\.showMenuBarBattery)
-                        )
-                        menuBarToggleTile(
-                            icon: "bolt.fill",
-                            accent: TarsierPalette.battery,
-                            title: L10n.t("整机功耗", "System Power"),
-                            subtitle: L10n.t("整机实时功耗 (W)", "Whole-machine live power (W)"),
-                            isOn: guardedMenuBarBinding(\.showMenuBarPower)
-                        )
-                        menuBarToggleTile(
-                            icon: "fanblades",
-                            accent: TarsierPalette.thermal,
-                            title: L10n.t("风扇转速", "Fan Speed"),
-                            subtitle: L10n.t("双行上下显示实时 RPM", "Stacked dual-line live RPM"),
-                            isOn: guardedMenuBarBinding(\.showMenuBarFan)
-                        )
+                        Toggle("", isOn: $settings.animateMenuBarIcon)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .disabled(!settings.showMenuBarIcon)
                     }
+                    .opacity(settings.showMenuBarIcon ? 1.0 : 0.52)
                     .onChangeCompat(of: settings.showMenuBarIcon) { _ in monitor.onMenuBarLayoutChange?() }
                     .onChangeCompat(of: settings.animateMenuBarIcon) { _ in monitor.onMenuBarLayoutChange?() }
+                    .onChangeCompat(of: settings.menuBarItemOrder) { _ in monitor.onMenuBarLayoutChange?() }
                     .onChangeCompat(of: settings.showMenuBarSparkline) { _ in monitor.onMenuBarLayoutChange?() }
                     .onChangeCompat(of: settings.showMenuBarCPU) { _ in monitor.onMenuBarLayoutChange?() }
                     .onChangeCompat(of: settings.showMenuBarTemp) { enabled in
@@ -151,16 +93,27 @@ struct SettingsView: View {
                     }
                 }
 
+                // MARK: - 1.5 悬浮面板内容与排版（固定 416pt 宽 · 12 列 Bento 画布）
+                settingsSection(
+                    title: L10n.t("悬浮面板内容", "Floating Panel"),
+                    helpText: L10n.t(
+                        "顶部搜索操作栏与底部状态栏保持固定；中间画布可自由添加或移除模块、拖拽卡片排序，并拖动卡片右边缘调整排版宽度。其中「快捷工具」缩至 2 格会自动切换为纯图标按钮。",
+                        "Top and bottom bars stay fixed. Arrange, add, or remove widgets in the 12-column canvas, and drag a card's right edge to resize. Quick Tools automatically switch to icon-only mode at 2/12 width."
+                    ),
+                    icon: "rectangle.3.group",
+                    accent: TarsierPalette.accent
+                ) {
+                    PopoverLayoutEditorView(monitor: monitor, settings: settings)
+                }
+
                 // MARK: - 2. 外观与系统行为
                 settingsSection(
                     title: L10n.t("外观与窗口行为", "Appearance & Behavior"),
-                    subtitle: L10n.t("调整界面语言、主题外观、Dock 显示策略与开机自启", "Configure language, theme, Dock behavior, and launch at login"),
                     icon: "paintbrush",
                     accent: TarsierPalette.memory
                 ) {
                     settingRow(
-                        title: L10n.t("界面语言", "Language"),
-                        subtitle: L10n.t("切换应用显示语言，修改后立即生效", "Switch app display language with immediate effect")
+                        title: L10n.t("界面语言", "Language")
                     ) {
                         TarsierSegmentedControl(
                             items: AppLanguage.allCases.map { ($0.optionLabel, $0) },
@@ -174,8 +127,7 @@ struct SettingsView: View {
                     rowDivider
 
                     settingRow(
-                        title: L10n.t("界面外观", "Appearance"),
-                        subtitle: L10n.t("切换浅色、深色或自动跟随 macOS 系统外观", "Choose Light, Dark, or match macOS system appearance")
+                        title: L10n.t("界面外观", "Appearance")
                     ) {
                         TarsierSegmentedControl(
                             items: AppAppearanceMode.allCases.map { ($0.localizedTitle, $0) },
@@ -190,7 +142,7 @@ struct SettingsView: View {
 
                     settingRow(
                         title: L10n.t("关闭主窗口后自动隐藏 Dock 图标", "Hide Dock icon when main window closes"),
-                        subtitle: L10n.t("保持仅菜单栏常驻，减少视觉干扰与后台内存占用", "Stay in the menu bar only to reduce clutter and memory usage")
+                        helpText: L10n.t("保持仅菜单栏常驻，减少视觉干扰与后台内存占用。", "Stay in the menu bar only to reduce clutter and background memory usage.")
                     ) {
                         Toggle("", isOn: $settings.hideDockWhenMainWindowClosed)
                             .labelsHidden()
@@ -201,8 +153,7 @@ struct SettingsView: View {
                     rowDivider
 
                     settingRow(
-                        title: L10n.t("登录 macOS 时自动启动", "Launch at login"),
-                        subtitle: L10n.t("开机登录系统后自动启动", "Automatically open Tarsier when you log in to macOS")
+                        title: L10n.t("登录 macOS 时自动启动", "Launch at login")
                     ) {
                         Toggle("", isOn: $settings.launchAtLogin)
                             .labelsHidden()
@@ -211,17 +162,17 @@ struct SettingsView: View {
                     }
                 }
 
-                // MARK: - 3. 风扇调速权限
+                // MARK: - 3. 系统特权免密助手（风扇调速 + 工具箱维护）
                 settingsSection(
-                    title: L10n.t("风扇调速权限", "Fan Control Privileges"),
-                    subtitle: L10n.t("仅一个账户可免密调速。为当前账户授权会替换原有授权。", "Only one account can use passwordless control. Authorizing this account replaces the previous authorization."),
+                    title: L10n.t("系统特权免密助手", "Privileged Helper"),
+                    helpText: L10n.t("授权仅适用于当前账户和当前应用构建，涵盖风扇、限充、DNS、音频、蓝牙和代理维护。更换构建后需重新授权。", "Allows fan, battery, DNS, audio, Bluetooth and proxy actions for this account and app build. A new build requires approval."),
                     icon: "fanblades",
                     accent: TarsierPalette.thermal
                 ) {
                     HStack(spacing: 12) {
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 7) {
-                                Text(L10n.t("免密风扇调速助手", "Passwordless Fan Helper"))
+                                Text(L10n.t("持久化按需特权助手", "On-Demand Privileged Helper"))
                                     .font(.system(size: 12.5, weight: .medium))
                                 fanHelperStatusBadge
                             }
@@ -237,16 +188,29 @@ struct SettingsView: View {
                     }
                 }
 
+                // MARK: - 3.5 系统权限总览
+                settingsSection(
+                    title: L10n.t("系统权限总览", "System Permissions"),
+                    helpText: L10n.t("按需授权，仅影响对应高级排查与治理功能；所有探测均在本地只读完成。", "Optional macOS permissions used by advanced storage and utility features — checked locally only."),
+                    icon: "checkmark.shield",
+                    accent: TarsierPalette.accent
+                ) {
+                    permissionRow(kind: .fullDiskAccess)
+                    rowDivider
+                    permissionRow(kind: .accessibility)
+                    rowDivider
+                    permissionRow(kind: .inputMonitoring)
+                }
+
                 // MARK: - 4. 刷新频率与历史数据
                 settingsSection(
                     title: L10n.t("刷新与历史数据", "Refresh & History"),
-                    subtitle: L10n.t("调整数据刷新频率与本地历史记录的保留时长", "Configure sampling interval and local history retention"),
                     icon: TarsierSymbols.performanceGauge,
                     accent: TarsierPalette.disk
                 ) {
                     settingRow(
                         title: L10n.t("刷新频率", "Refresh Interval"),
-                        subtitle: L10n.t("使用电池且仅显示菜单栏时，刷新间隔至少为 2 秒", "On battery, menu bar only mode refreshes at most once every 2 seconds")
+                        helpText: L10n.t("使用电池且仅显示菜单栏时，刷新间隔自动限制为至少 2 秒以节省电量。", "On battery in menu bar only mode, the refresh interval is automatically at least 2 seconds.")
                     ) {
                         TarsierSegmentedControl(
                             items: refreshOptions.map { ($0.label, $0.value) },
@@ -261,8 +225,7 @@ struct SettingsView: View {
                     rowDivider
 
                     settingRow(
-                        title: L10n.t("历史记录保留时长", "History Retention"),
-                        subtitle: L10n.t("自动定期记录系统状态，超出周期后自动清理", "Automatically records snapshots locally and prunes older data")
+                        title: L10n.t("历史记录保留时长", "History Retention")
                     ) {
                         TarsierSegmentedControl(
                             items: retentionOptions.map { ($0.label, $0.days) },
@@ -276,21 +239,18 @@ struct SettingsView: View {
                     rowDivider
 
                     HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 6) {
-                                Text(L10n.t("本地历史数据", "Local History Database"))
-                                    .font(.system(size: 12.5, weight: .medium))
-                                Text(ByteFormat.memory(dbSizeBytes))
-                                    .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 1.5)
-                                    .background(TarsierPalette.subtleSurface, in: Capsule())
-                            }
-                            Text(L10n.t("仅保存在本地设备，可随时定位查看或清空", "Stored locally on this Mac only; reveal or clear anytime"))
-                                .font(.system(size: 11))
+                        HStack(spacing: 6) {
+                            Text(L10n.t("本地历史数据", "Local History Database"))
+                                .font(.system(size: 12.5, weight: .medium))
+                            Text(ByteFormat.memory(dbSizeBytes))
+                                .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
                                 .foregroundStyle(.secondary)
-                                .lineLimit(1)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(TarsierPalette.subtleSurface, in: Capsule())
+                            TarsierHelpPopoverButton(
+                                text: L10n.t("历史采样快照仅保存在本地设备，可随时定位文件查看或一键清空。", "Snapshots are stored strictly on this Mac and can be revealed or cleared anytime.")
+                            )
                         }
 
                         Spacer()
@@ -488,7 +448,7 @@ struct SettingsView: View {
 
                     settingRow(
                         title: L10n.t("启动时自动检查更新", "Check for updates automatically"),
-                        subtitle: L10n.t("仅请求 GitHub Releases 公开接口比对版本号，不上传任何本地数据", "Queries GitHub Releases API to compare versions; no local data is ever sent")
+                        helpText: L10n.t("仅请求 GitHub Releases 公开接口比对版本号，不上传任何本地数据。", "Queries GitHub Releases API to compare versions; no local data is ever sent.")
                     ) {
                         Toggle("", isOn: $settings.autoCheckUpdates)
                             .labelsHidden()
@@ -551,12 +511,125 @@ struct SettingsView: View {
             }
             .padding(.horizontal, 24)
             .padding(.vertical, 20)
-            .frame(maxWidth: 800, alignment: .leading)
+            .frame(maxWidth: 820, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .center)
         }
         .onAppear {
             dbSizeBytes = monitor.historyStore.databaseFileSizeBytes
             fanHelper.refreshStatus()
+            permissions.refreshAll()
+        }
+    }
+
+    private func permissionRow(kind: SystemPermissionKind) -> some View {
+        let status = permissions.status(for: kind)
+        let isGranted = status == .granted
+        let isResetting = permissions.isResetting(kind)
+        return HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(kind.localizedTitle)
+                        .font(.system(size: 12.5, weight: .medium))
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(isGranted ? TarsierPalette.success : Color.secondary.opacity(0.6))
+                            .frame(width: 6, height: 6)
+                        Text(status.localizedTitle)
+                            .font(.system(size: 10.5, weight: .semibold))
+                    }
+                    .foregroundStyle(isGranted ? TarsierPalette.success : .secondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 1.5)
+                    .background(
+                        (isGranted ? TarsierPalette.success.opacity(0.13) : TarsierPalette.subtleSurface),
+                        in: Capsule()
+                    )
+                    TarsierHelpPopoverButton(text: kind.localizedDescription, iconSize: 11.5)
+                }
+                if !isGranted {
+                    Text(kind.localizedTroubleshootingHint)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+            }
+
+            Spacer(minLength: 12)
+
+            HStack(spacing: 6) {
+                if !isGranted {
+                    Menu {
+                        if kind.requiresAppRelaunchAfterGrant {
+                            Button {
+                                triggerPermissionRelaunch()
+                            } label: {
+                                Label(
+                                    L10n.t("重启 Tarsier 使权限生效", "Relaunch Tarsier to Apply"),
+                                    systemImage: "arrow.clockwise"
+                                )
+                            }
+                        }
+
+                        Button {
+                            triggerPermissionReset(for: kind)
+                        } label: {
+                            Label(
+                                L10n.t("重置旧签名记录 (TCC)", "Reset Stale TCC Record"),
+                                systemImage: "arrow.counterclockwise"
+                            )
+                        }
+                        .disabled(isResetting)
+
+                        Divider()
+
+                        Button {
+                            permissions.refreshAll()
+                        } label: {
+                            Label(
+                                L10n.t("重新检测权限状态", "Re-check Permission"),
+                                systemImage: "checkmark.shield"
+                            )
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(isResetting ? L10n.t("重置中...", "Resetting...") : L10n.t("已开启仍无效？", "Already enabled?"))
+                                .font(.system(size: 11, weight: .medium))
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8.5, weight: .semibold))
+                        }
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(TarsierPalette.subtleSurface, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                }
+
+                TarsierActionButton(
+                    isGranted ? L10n.t("打开设置", "Open Settings") : L10n.t("前往授权", "Grant Access"),
+                    systemImage: "arrow.up.forward.square",
+                    variant: isGranted ? .secondary : .primary(accent: TarsierPalette.accentSolid),
+                    size: .compact
+                ) {
+                    permissions.openSystemSettings(for: kind, promptIfSupported: !isGranted)
+                }
+            }
+        }
+    }
+
+    private func triggerPermissionReset(for kind: SystemPermissionKind) {
+        permissions.resetRecord(for: kind) { ok in
+            monitor.showToast(ok ? kind.localizedResetSuccessMessage : kind.localizedResetFallbackMessage)
+        }
+    }
+
+    private func triggerPermissionRelaunch() {
+        if !permissions.relaunchApplication() {
+            monitor.showToast(L10n.t(
+                "请从菜单栏彻底退出 Tarsier 后再重新打开以使权限生效",
+                "Quit Tarsier completely from the menu bar and reopen it to apply the permission"
+            ))
         }
     }
 
@@ -614,7 +687,7 @@ struct SettingsView: View {
             switch fanHelper.status {
             case .notInstalled:
                 TarsierActionButton(
-                    L10n.t("授权免密调速", "Enable Passwordless"),
+                    L10n.t("授权免密助手", "Enable Passwordless"),
                     systemImage: "checkmark.shield",
                     variant: .primary(accent: TarsierPalette.accentSolid),
                     size: .compact
@@ -954,7 +1027,7 @@ struct SettingsView: View {
 
     private func settingsSection<Content: View>(
         title: String,
-        subtitle: String,
+        helpText: String? = nil,
         icon: String,
         accent: Color,
         @ViewBuilder content: () -> Content
@@ -969,12 +1042,12 @@ struct SettingsView: View {
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(accent)
                 }
-                VStack(alignment: .leading, spacing: 1.5) {
+                HStack(spacing: 5) {
                     Text(title)
                         .font(.system(size: 14, weight: .semibold))
-                    Text(subtitle)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
+                    if let helpText {
+                        TarsierHelpPopoverButton(text: helpText, iconSize: 12)
+                    }
                 }
                 Spacer()
             }
@@ -1013,80 +1086,6 @@ struct SettingsView: View {
         )
     }
 
-    private func menuBarToggleTile(
-        icon: String,
-        accent: Color,
-        title: String,
-        subtitle: String,
-        isOn: Binding<Bool>,
-        isDisabled: Bool = false
-    ) -> some View {
-        menuBarToggleTile(
-            accent: accent,
-            title: title,
-            subtitle: subtitle,
-            isOn: isOn,
-            isDisabled: isDisabled
-        ) { active in
-            Image(systemName: icon)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(active ? accent : .secondary)
-        }
-    }
-
-    private func menuBarToggleTile<IconContent: View>(
-        accent: Color,
-        title: String,
-        subtitle: String,
-        isOn: Binding<Bool>,
-        isDisabled: Bool = false,
-        @ViewBuilder iconView: (Bool) -> IconContent
-    ) -> some View {
-        let active = isOn.wrappedValue && !isDisabled
-        return HStack(spacing: 10) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(active ? accent.opacity(0.14) : TarsierPalette.controlSurface)
-                    .frame(width: 28, height: 28)
-                iconView(active)
-            }
-
-            VStack(alignment: .leading, spacing: 1.5) {
-                Text(title)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.primary)
-                Text(subtitle)
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-
-            Spacer(minLength: 6)
-
-            Toggle("", isOn: isOn)
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.small)
-        }
-        .padding(.horizontal, 11)
-        .padding(.vertical, 9)
-        .background(
-            active ? accent.opacity(colorScheme == .dark ? 0.08 : 0.045) : TarsierPalette.subtleSurface,
-            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(active ? accent.opacity(0.24) : Color.clear, lineWidth: 0.75)
-        )
-        .opacity(isDisabled ? 0.52 : 1.0)
-        .disabled(isDisabled)
-        .contentShape(Rectangle())
-        .onTapGesture {
-            guard !isDisabled else { return }
-            isOn.wrappedValue.toggle()
-        }
-    }
-
     private func copyButton(_ title: String, text: String, confirmation: String) -> some View {
         TarsierActionButton(title, systemImage: "doc.on.doc", size: .compact) {
             let pasteboard = NSPasteboard.general
@@ -1098,16 +1097,24 @@ struct SettingsView: View {
 
     private func settingRow<Control: View>(
         title: String,
-        subtitle: String,
+        subtitle: String? = nil,
+        helpText: String? = nil,
         @ViewBuilder control: () -> Control
     ) -> some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.system(size: 12.5, weight: .medium))
-                Text(subtitle)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 5) {
+                    Text(title)
+                        .font(.system(size: 12.5, weight: .medium))
+                    if let helpText {
+                        TarsierHelpPopoverButton(text: helpText, iconSize: 11.5)
+                    }
+                }
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
             }
             Spacer(minLength: 12)
             control()
@@ -1121,12 +1128,335 @@ struct SettingsView: View {
     }
 }
 
+private struct MenuBarTileFramePreferenceKey: PreferenceKey {
+    static var defaultValue: [MenuBarDisplayItem: CGRect] = [:]
+
+    static func reduce(value: inout [MenuBarDisplayItem: CGRect], nextValue: () -> [MenuBarDisplayItem: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
+
+/// 独立顶部菜单栏拖拽排序网格：外层静态容器接管手势 + 网格虚线落点槽 + 顶层浮卡直接按容器坐标定位，彻底消除跟手偏移与飘动。
+private struct SettingsMenuBarReorderGrid: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let monitor: SystemMonitor
+    @ObservedObject var settings: AppSettings
+    let guardedBinding: (ReferenceWritableKeyPath<AppSettings, Bool>) -> Binding<Bool>
+
+    @State private var draftOrder: [MenuBarDisplayItem]
+    @State private var frameBox = LayoutFrameBox<MenuBarDisplayItem>()
+    @State private var draggingItem: MenuBarDisplayItem? = nil
+    @State private var dragCardSize: CGSize = .zero
+    @State private var dragGrabOffset: CGSize = .zero
+    @State private var dragPointerLocation: CGPoint = .zero
+    @State private var didIgnoreCurrentDrag: Bool = false
+    @State private var lastSwapAt: Date = .distantPast
+
+    init(
+        monitor: SystemMonitor,
+        settings: AppSettings,
+        guardedBinding: @escaping (ReferenceWritableKeyPath<AppSettings, Bool>) -> Binding<Bool>
+    ) {
+        self.monitor = monitor
+        self.settings = settings
+        self.guardedBinding = guardedBinding
+        self._draftOrder = State(initialValue: settings.menuBarItemOrder)
+    }
+
+    private var activeOrder: [MenuBarDisplayItem] {
+        draggingItem != nil ? draftOrder : settings.menuBarItemOrder
+    }
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            LazyVGrid(
+                columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
+                spacing: 10
+            ) {
+                ForEach(activeOrder) { item in
+                    let isPlaceholder = draggingItem == item
+                    tileContent(for: item, isDraggingOverlay: false)
+                        .opacity(isPlaceholder ? 0.22 : 1.0)
+                        .overlay {
+                            if isPlaceholder {
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .strokeBorder(
+                                        TarsierPalette.accent.opacity(0.65),
+                                        style: StrokeStyle(lineWidth: 1.25, dash: [4, 3])
+                                    )
+                            }
+                        }
+                        .background(
+                            GeometryReader { geo in
+                                Color.clear.preference(
+                                    key: MenuBarTileFramePreferenceKey.self,
+                                    value: [item: geo.frame(in: .named("menuBarOrderGrid"))]
+                                )
+                            }
+                        )
+                }
+            }
+
+            if let dragging = draggingItem, dragCardSize.width > 0 {
+                tileContent(for: dragging, isDraggingOverlay: true)
+                    .frame(width: dragCardSize.width, height: dragCardSize.height)
+                    .scaleEffect(1.02)
+                    .shadow(color: .black.opacity(0.22), radius: 10, y: 4)
+                    .position(
+                        x: dragPointerLocation.x - dragGrabOffset.width,
+                        y: dragPointerLocation.y - dragGrabOffset.height
+                    )
+                    .allowsHitTesting(false)
+                    .zIndex(50)
+            }
+        }
+        .coordinateSpace(name: "menuBarOrderGrid")
+        .onPreferenceChange(MenuBarTileFramePreferenceKey.self) { frames in
+            frameBox.rects = frames
+        }
+        .gesture(containerReorderDragGesture)
+        .onChangeCompat(of: settings.menuBarItemOrder) { newOrder in
+            if draggingItem == nil {
+                draftOrder = newOrder
+            }
+        }
+    }
+
+    private var containerReorderDragGesture: some Gesture {
+        DragGesture(minimumDistance: 6, coordinateSpace: .named("menuBarOrderGrid"))
+            .onChanged { value in
+                if didIgnoreCurrentDrag { return }
+
+                if draggingItem == nil {
+                    guard let hit = frameBox.rects.first(where: { $0.value.contains(value.startLocation) }) else {
+                        didIgnoreCurrentDrag = true
+                        return
+                    }
+                    // 避开右侧开关 Toggle 区域，防止拨动开关误触发拖拽
+                    if value.startLocation.x > hit.value.maxX - 46 {
+                        didIgnoreCurrentDrag = true
+                        return
+                    }
+                    draftOrder = settings.menuBarItemOrder
+                    draggingItem = hit.key
+                    dragCardSize = hit.value.size
+                    dragGrabOffset = CGSize(
+                        width: value.startLocation.x - hit.value.midX,
+                        height: value.startLocation.y - hit.value.midY
+                    )
+                }
+
+                guard let current = draggingItem else { return }
+                dragPointerLocation = value.location
+
+                let now = Date()
+                guard now.timeIntervalSince(lastSwapAt) >= 0.14 else { return }
+
+                if let target = frameBox.rects.first(where: { $0.key != current && $0.value.contains(value.location) }),
+                   let fromIdx = draftOrder.firstIndex(of: current),
+                   let toIdx = draftOrder.firstIndex(of: target.key),
+                   fromIdx != toIdx {
+                    lastSwapAt = now
+                    withAnimation(.interactiveSpring(response: 0.22, dampingFraction: 0.86)) {
+                        let moved = draftOrder.remove(at: fromIdx)
+                        draftOrder.insert(moved, at: toIdx)
+                    }
+                }
+            }
+            .onEnded { _ in
+                didIgnoreCurrentDrag = false
+                guard draggingItem != nil else { return }
+                let committed = draftOrder
+                withAnimation(.interactiveSpring(response: 0.20, dampingFraction: 0.88)) {
+                    draggingItem = nil
+                }
+                if committed != settings.menuBarItemOrder {
+                    settings.menuBarItemOrder = committed
+                }
+            }
+    }
+
+    @ViewBuilder
+    private func tileContent(for item: MenuBarDisplayItem, isDraggingOverlay: Bool) -> some View {
+        switch item {
+        case .icon:
+            toggleTile(
+                accent: TarsierPalette.cpuSystem,
+                title: L10n.t("眼睛图标", "Eye Icon"),
+                isOn: guardedBinding(\.showMenuBarIcon),
+                isDragging: isDraggingOverlay
+            ) { active in
+                TarsierMenuBarIcon(
+                    color: active ? TarsierPalette.cpuSystem : .secondary,
+                    size: CGSize(width: 15, height: 12)
+                )
+            }
+        case .sparkline:
+            toggleTile(
+                icon: "waveform.path.ecg",
+                accent: TarsierPalette.cpu,
+                title: L10n.t("CPU 迷你波形", "CPU Sparkline"),
+                helpText: isDraggingOverlay ? nil : L10n.t("显示最近 18 次 CPU 采样迷你曲线", "Displays a mini sparkline of the last 18 CPU readings"),
+                isOn: guardedBinding(\.showMenuBarSparkline),
+                isDragging: isDraggingOverlay
+            )
+        case .cpu:
+            toggleTile(
+                icon: "cpu",
+                accent: TarsierPalette.cpu,
+                title: L10n.t("CPU 利用率", "CPU Usage"),
+                isOn: guardedBinding(\.showMenuBarCPU),
+                isDragging: isDraggingOverlay
+            )
+        case .temp:
+            toggleTile(
+                icon: "thermometer.medium",
+                accent: TarsierPalette.cpuSystem,
+                title: L10n.t("CPU 温度", "CPU Temperature"),
+                isOn: guardedBinding(\.showMenuBarTemp),
+                isDragging: isDraggingOverlay
+            )
+        case .memory:
+            toggleTile(
+                icon: "memorychip",
+                accent: TarsierPalette.memory,
+                title: L10n.t("内存已用", "Memory Used"),
+                isOn: guardedBinding(\.showMenuBarMemory),
+                isDragging: isDraggingOverlay
+            )
+        case .network:
+            toggleTile(
+                icon: "arrow.up.arrow.down",
+                accent: TarsierPalette.network,
+                title: L10n.t("网速", "Network Speed"),
+                isOn: guardedBinding(\.showMenuBarNetwork),
+                isDragging: isDraggingOverlay
+            )
+        case .battery:
+            toggleTile(
+                icon: TarsierSymbols.batteryLevel,
+                accent: TarsierPalette.battery,
+                title: L10n.t("电池电量", "Battery Level"),
+                isOn: guardedBinding(\.showMenuBarBattery),
+                isDragging: isDraggingOverlay
+            )
+        case .power:
+            toggleTile(
+                icon: "bolt.fill",
+                accent: TarsierPalette.battery,
+                title: L10n.t("整机功耗", "System Power"),
+                isOn: guardedBinding(\.showMenuBarPower),
+                isDragging: isDraggingOverlay
+            )
+        case .fan:
+            toggleTile(
+                icon: "fanblades",
+                accent: TarsierPalette.thermal,
+                title: L10n.t("风扇转速", "Fan Speed"),
+                isOn: guardedBinding(\.showMenuBarFan),
+                isDragging: isDraggingOverlay
+            )
+        }
+    }
+
+    private func toggleTile(
+        icon: String,
+        accent: Color,
+        title: String,
+        helpText: String? = nil,
+        isOn: Binding<Bool>,
+        isDragging: Bool
+    ) -> some View {
+        toggleTile(accent: accent, title: title, helpText: helpText, isOn: isOn, isDragging: isDragging) { active in
+            Image(systemName: icon)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(active ? accent : .secondary)
+        }
+    }
+
+    private func toggleTile<IconContent: View>(
+        accent: Color,
+        title: String,
+        helpText: String? = nil,
+        isOn: Binding<Bool>,
+        isDragging: Bool,
+        @ViewBuilder iconView: (Bool) -> IconContent
+    ) -> some View {
+        let active = isOn.wrappedValue
+        return HStack(spacing: 8) {
+            Image(systemName: "line.3.horizontal")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(isDragging ? TarsierPalette.accent : Color.secondary.opacity(0.42))
+                .frame(width: 12)
+
+            ZStack {
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(active ? accent.opacity(0.14) : TarsierPalette.controlSurface)
+                    .frame(width: 26, height: 26)
+                iconView(active)
+            }
+
+            HStack(spacing: 4) {
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                if let helpText {
+                    TarsierHelpPopoverButton(text: helpText, iconSize: 11)
+                }
+            }
+
+            Spacer(minLength: 6)
+
+            Toggle("", isOn: isOn)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(
+            isDragging
+                ? TarsierPalette.cardBackground
+                : (active ? accent.opacity(colorScheme == .dark ? 0.08 : 0.045) : TarsierPalette.subtleSurface),
+            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(
+                    isDragging ? TarsierPalette.accent : (active ? accent.opacity(0.24) : Color.clear),
+                    lineWidth: isDragging ? 1.25 : 0.75
+                )
+        )
+        .contentShape(Rectangle())
+        .onTapGesture {
+            guard draggingItem == nil else { return }
+            isOn.wrappedValue.toggle()
+        }
+    }
+}
+
+private struct PreviewEyeCenterXPreferenceKey: PreferenceKey {
+    static var defaultValue: CGFloat? = nil
+
+    static func reduce(value: inout CGFloat?, nextValue: () -> CGFloat?) {
+        if let next = nextValue() {
+            value = next
+        }
+    }
+}
+
+private final class EyeCenterXBox {
+    var midX: CGFloat?
+}
+
 private struct SettingsMenuBarLivePreview: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var monitor: SystemMonitor
     @ObservedObject var settings: AppSettings
     @StateObject private var eyeAnimator = TarsierEyeAnimator(isInteractivePreview: true)
     @State private var previewPeekTask: Task<Void, Never>?
+    @State private var eyeCenterXBox = EyeCenterXBox()
 
     private var shouldShowPreviewIcon: Bool {
         settings.effectiveShowMenuBarIcon(hasTemperature: true, hasBattery: true, hasFans: true, hasPower: true)
@@ -1134,6 +1464,10 @@ private struct SettingsMenuBarLivePreview: View {
 
     private var isAlertState: Bool {
         MenuBarStatus.isAlert(monitor.cpu)
+    }
+
+    private var isDefaultOrder: Bool {
+        settings.menuBarItemOrder == MenuBarDisplayItem.defaultOrder
     }
 
     private var previewReadings: MenuBarReadings {
@@ -1149,7 +1483,12 @@ private struct SettingsMenuBarLivePreview: View {
             cpu: settings.showMenuBarCPU ? MenuBarMetricFormat.cpu(monitor.cpu.totalUsage) : nil,
             temperature: settings.showMenuBarTemp ? MenuBarTemperatureView(celsius: monitor.cpu.temperatureC ?? 46) : nil,
             memory: settings.showMenuBarMemory ? MenuBarMetricFormat.memory(monitor.memory.usedBytes) : nil,
-            network: settings.showMenuBarNetwork ? MenuBarMetricFormat.network(monitor.network.downBytesPerSec) : nil,
+            network: settings.showMenuBarNetwork
+                ? MenuBarMetricFormat.network(
+                    upBytesPerSec: monitor.network.upBytesPerSec,
+                    downBytesPerSec: monitor.network.downBytesPerSec
+                )
+                : nil,
             battery: settings.showMenuBarBattery ? MenuBarMetricFormat.battery(monitor.battery.isPresent ? monitor.battery.percentage : 100) : nil,
             batterySymbol: settings.showMenuBarBattery
                 ? TarsierSymbols.batterySymbol(
@@ -1158,39 +1497,69 @@ private struct SettingsMenuBarLivePreview: View {
                 )
                 : nil,
             power: settings.showMenuBarPower ? MenuBarMetricFormat.power(monitor.thermal.effectiveSystemPowerWatts ?? 12.4) : nil,
-            fans: settings.showMenuBarFan ? previewFans : []
+            fans: settings.showMenuBarFan ? previewFans : [],
+            itemOrder: settings.menuBarItemOrder
         )
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
+        let readings = previewReadings
+        let leadingItems = readings.leadingMetricItems
+        let trailingItems = readings.trailingMetricItems
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
                 Text(L10n.t("实时预览", "Live Preview"))
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
-                Text(
-                    shouldShowPreviewIcon && settings.animateMenuBarIcon
-                        ? L10n.t("悬停或点击预览体验眼睛交互 · 左键状态栏展开浮窗", "Hover or click preview to test eyes · Left-click status bar for popover")
-                        : L10n.t("点击状态栏图标展开浮窗 · 右键打开快捷菜单", "Left-click for popover · Right-click for quick menu")
-                )
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.tertiary)
+                if !isDefaultOrder {
+                    Button {
+                        withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
+                            settings.resetMenuBarItemOrder()
+                        }
+                    } label: {
+                        Label(L10n.t("恢复默认顺序", "Reset Order"), systemImage: "arrow.counterclockwise")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(TarsierPalette.accent)
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Text(L10n.t("拖拽下方卡片调整顺序", "Drag cards below to reorder"))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.tertiary)
+                }
             }
 
             HStack {
                 Spacer()
                 HStack(spacing: MenuBarLayout.iconToLabelSpacing) {
-                    if shouldShowPreviewIcon {
-                        TarsierMenuBarIcon(pose: eyeAnimator.pose)
+                    if !leadingItems.isEmpty {
+                        MenuBarStatusLabelView(readings: readings, items: leadingItems)
                     }
 
-                    if previewReadings.hasMetrics {
-                        MenuBarStatusLabelView(readings: previewReadings)
+                    if shouldShowPreviewIcon {
+                        TarsierMenuBarIcon(pose: eyeAnimator.pose)
+                            .background(
+                                GeometryReader { geo in
+                                    Color.clear.preference(
+                                        key: PreviewEyeCenterXPreferenceKey.self,
+                                        value: geo.frame(in: .named("menuBarPreviewCapsule")).midX
+                                    )
+                                }
+                            )
+                    }
+
+                    if !trailingItems.isEmpty {
+                        MenuBarStatusLabelView(readings: readings, items: trailingItems)
                     }
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
+                .coordinateSpace(name: "menuBarPreviewCapsule")
+                .onPreferenceChange(PreviewEyeCenterXPreferenceKey.self) { midX in
+                    eyeCenterXBox.midX = midX
+                }
                 .background(
                     TarsierPalette.cardBackground,
                     in: Capsule()
@@ -1203,8 +1572,7 @@ private struct SettingsMenuBarLivePreview: View {
                     guard shouldShowPreviewIcon, settings.animateMenuBarIcon else { return }
                     switch phase {
                     case .active(let location):
-                        // 眼睛位于胶囊左侧内边距 10pt 起，中心 X = 10 + iconWidth / 2
-                        let eyeCenterX = 10.0 + MenuBarLayout.iconSize.width * 0.5
+                        let eyeCenterX = eyeCenterXBox.midX ?? (10.0 + MenuBarLayout.iconSize.width * 0.5)
                         let nx = (location.x - eyeCenterX) / 28.0
                         let ny = (location.y - 12.5) / 13.0
                         eyeAnimator.updateHover(normalizedX: nx, normalizedY: ny)

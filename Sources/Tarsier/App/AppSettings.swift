@@ -3,6 +3,35 @@ import Combine
 import ServiceManagement
 import AppKit
 
+enum MenuBarDisplayItem: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
+    case icon
+    case sparkline
+    case cpu
+    case temp
+    case memory
+    case network
+    case battery
+    case power
+    case fan
+
+    var id: String { rawValue }
+
+    static let defaultOrder: [MenuBarDisplayItem] = allCases
+
+    static func sanitized(_ items: [MenuBarDisplayItem]) -> [MenuBarDisplayItem] {
+        var seen = Set<MenuBarDisplayItem>()
+        var result: [MenuBarDisplayItem] = []
+        for item in items where !seen.contains(item) {
+            seen.insert(item)
+            result.append(item)
+        }
+        for item in defaultOrder where !seen.contains(item) {
+            result.append(item)
+        }
+        return result
+    }
+}
+
 enum AppAppearanceMode: String, CaseIterable, Identifiable {
     case system = "跟随系统"
     case light = "浅色"
@@ -36,6 +65,7 @@ final class AppSettings: ObservableObject {
     @Published var showMenuBarBattery: Bool { didSet { defaults.set(showMenuBarBattery, forKey: "mb_bat") } }
     @Published var showMenuBarPower: Bool { didSet { defaults.set(showMenuBarPower, forKey: "mb_power") } }
     @Published var showMenuBarFan: Bool { didSet { defaults.set(showMenuBarFan, forKey: "mb_fan") } }
+    @Published var menuBarItemOrder: [MenuBarDisplayItem] { didSet { saveMenuBarItemOrder() } }
 
     @Published var appearanceMode: AppAppearanceMode {
         didSet {
@@ -73,6 +103,13 @@ final class AppSettings: ObservableObject {
         didSet { saveRules() }
     }
 
+    @Published var popoverLayout: PopoverLayoutConfig {
+        didSet {
+            savePopoverLayout()
+            NotificationCenter.default.post(name: Self.popoverLayoutDidChangeNotification, object: self)
+        }
+    }
+
     private init() {
         self.showMenuBarIcon = defaults.object(forKey: "mb_icon") as? Bool ?? true
         self.animateMenuBarIcon = defaults.object(forKey: "mb_icon_anim") as? Bool ?? true
@@ -84,6 +121,12 @@ final class AppSettings: ObservableObject {
         self.showMenuBarBattery = defaults.object(forKey: "mb_bat") as? Bool ?? false
         self.showMenuBarPower = defaults.object(forKey: "mb_power") as? Bool ?? false
         self.showMenuBarFan = defaults.object(forKey: "mb_fan") as? Bool ?? true
+        if let rawOrder = defaults.array(forKey: "mb_item_order") as? [String] {
+            let parsed = rawOrder.compactMap(MenuBarDisplayItem.init(rawValue:))
+            self.menuBarItemOrder = MenuBarDisplayItem.sanitized(parsed)
+        } else {
+            self.menuBarItemOrder = MenuBarDisplayItem.defaultOrder
+        }
         if let rawAppearance = defaults.string(forKey: "appearance_mode"),
            let mode = AppAppearanceMode(rawValue: rawAppearance) {
             self.appearanceMode = mode
@@ -110,6 +153,13 @@ final class AppSettings: ObservableObject {
                 AutomationRule(matchPattern: "swift-frontend", action: .efficiencyMode, isEnabled: false),
                 AutomationRule(matchPattern: "mds_stores", action: .lowPriority, isEnabled: false)
             ]
+        }
+
+        if let data = defaults.data(forKey: "popover_layout_v1"),
+           let decoded = try? JSONDecoder().decode(PopoverLayoutConfig.self, from: data) {
+            self.popoverLayout = decoded.sanitized()
+        } else {
+            self.popoverLayout = .defaultConfig
         }
     }
 
@@ -143,6 +193,7 @@ final class AppSettings: ObservableObject {
     }
 
     static let appearanceDidChangeNotification = Notification.Name("TarsierAppearanceDidChange")
+    static let popoverLayoutDidChangeNotification = Notification.Name("TarsierPopoverLayoutDidChange")
 
     /// 解析当前生效的 NSAppearance（供 NSPopover 等不会自动继承 NSApp.appearance 的浮窗同步外观）
     var resolvedNSAppearance: NSAppearance {
@@ -176,9 +227,33 @@ final class AppSettings: ObservableObject {
         NotificationCenter.default.post(name: Self.appearanceDidChangeNotification, object: self)
     }
 
+    func moveMenuBarItem(from sourceIndex: Int, to destinationIndex: Int) {
+        guard menuBarItemOrder.indices.contains(sourceIndex),
+              menuBarItemOrder.indices.contains(destinationIndex),
+              sourceIndex != destinationIndex else { return }
+        var updated = menuBarItemOrder
+        let item = updated.remove(at: sourceIndex)
+        updated.insert(item, at: destinationIndex)
+        menuBarItemOrder = updated
+    }
+
+    func resetMenuBarItemOrder() {
+        menuBarItemOrder = MenuBarDisplayItem.defaultOrder
+    }
+
+    private func saveMenuBarItemOrder() {
+        defaults.set(menuBarItemOrder.map(\.rawValue), forKey: "mb_item_order")
+    }
+
     private func saveRules() {
         if let data = try? JSONEncoder().encode(automationRules) {
             defaults.set(data, forKey: "automation_rules")
+        }
+    }
+
+    private func savePopoverLayout() {
+        if let data = try? JSONEncoder().encode(popoverLayout) {
+            defaults.set(data, forKey: "popover_layout_v1")
         }
     }
 
