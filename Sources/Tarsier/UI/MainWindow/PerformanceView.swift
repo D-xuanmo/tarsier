@@ -1,18 +1,5 @@
 import SwiftUI
 
-private enum CPUChartDisplayMode: String, CaseIterable {
-    case combined = "综合视图"
-    case logicalCores = "逻辑处理器"
-
-    @MainActor
-    var localizedTitle: String {
-        switch self {
-        case .combined: return L10n.t("综合视图", "Overall")
-        case .logicalCores: return L10n.t("逻辑处理器", "Logical Cores")
-        }
-    }
-}
-
 struct PerformanceView: View {
     @ObservedObject var monitor: SystemMonitor
     @AppStorage("performance_range_minutes") private var range: PerformanceRange = .fiveMinutes
@@ -48,9 +35,23 @@ private struct PerformanceContent: View {
     @ObservedObject private var settings = AppSettings.shared
     @ObservedObject private var fanHelper = FanHelperManager.shared
     let charts: PerformanceChartData
+    private enum DiskProcessIOScope: String, CaseIterable {
+        case live
+        case cumulative
+
+        @MainActor
+        var localizedTitle: String {
+            switch self {
+            case .live: return L10n.t("实时速率", "Live I/O")
+            case .cumulative: return L10n.t("累计读写", "Total I/O")
+            }
+        }
+    }
+
     @State private var hoveredTab: PerformanceSubTab? = nil
-    @State private var cpuChartMode: CPUChartDisplayMode = .combined
     @State private var customFanPercent: Double = 50
+    @State private var diskProcessScope: DiskProcessIOScope = .live
+    @State private var busyEjectVolumePath: String? = nil
 
     var body: some View {
         VStack(spacing: 0) {
@@ -243,7 +244,6 @@ private struct PerformanceContent: View {
     private struct CoreChartTile: Identifiable {
         let id: String
         let label: String
-        let badge: String?
         let usageIndex: Int
         let color: Color
     }
@@ -264,7 +264,7 @@ private struct PerformanceContent: View {
         let totalHandles = monitor.processes.reduce(0) { $0 + Int($1.handleCount) }
 
         return VStack(alignment: .leading, spacing: 14) {
-            // 顶部标题与模式切换
+            // 顶部标题与总利用率
             HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 8) {
@@ -285,82 +285,67 @@ private struct PerformanceContent: View {
 
                 Spacer()
 
-                // 视图模式切换：综合视图 / 逻辑处理器每核折线网格
-                TarsierSegmentedControl(
-                    options: CPUChartDisplayMode.allCases,
-                    selection: $cpuChartMode,
-                    title: \.localizedTitle,
-                    size: .compact
-                )
-
                 Text(String(format: "%.1f%%", cpu.totalUsage))
                     .font(.system(size: 28, weight: .bold).monospacedDigit())
                     .foregroundStyle(TarsierPalette.cpu)
                     .frame(minWidth: 78, alignment: .trailing)
             }
 
-            if cpuChartMode == .combined {
-                // 主总体利用率折线图（带网格、刻度、虚线内核态、末端点）
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text(L10n.t("总利用率", "Total Utilization"))
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        HStack(spacing: 14) {
-                            legendItem(color: TarsierPalette.cpu, label: L10n.format("总计 %.1f%%", "Total %.1f%%", cpu.totalUsage))
-                            legendItem(color: TarsierPalette.cpuSystem, label: L10n.format("系统内核 %.1f%%", "System %.1f%%", cpu.systemUsage), dashed: true)
-                        }
-                        .font(.system(size: 11).monospacedDigit())
+            // 主总体利用率折线图（带网格、刻度、虚线内核态、末端点）
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text(L10n.t("总利用率", "Total Utilization"))
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    HStack(spacing: 14) {
+                        legendItem(color: TarsierPalette.cpu, label: L10n.format("总计 %.1f%%", "Total %.1f%%", cpu.totalUsage))
+                        legendItem(color: TarsierPalette.cpuSystem, label: L10n.format("系统内核 %.1f%%", "System %.1f%%", cpu.systemUsage), dashed: true)
                     }
-
-                    SmoothWaveChart(
-                        axis: charts.axis,
-                        primary: charts.values { $0.cpu },
-                        secondary: charts.values { $0.details?.cpuSystem },
-                        primaryColor: TarsierPalette.cpu,
-                        secondaryColor: TarsierPalette.cpuSystem,
-                        maxValue: 100,
-                        showGrid: true,
-                        showVerticalGrid: true,
-                        showBorder: true,
-                        showScaleLabels: true,
-                        secondaryDashed: true,
-                        showEndpointDot: true,
-                        lineWidth: 1.8,
-                        unitLabel: "%",
-                        enableHoverTooltip: true,
-                        primaryLabel: L10n.t("总计", "Total"),
-                        secondaryLabel: L10n.t("内核态", "System")
-                    )
-                    .frame(height: 185)
+                    .font(.system(size: 11).monospacedDigit())
                 }
-                .padding(14)
-                .tarsierGlassCard(cornerRadius: 12)
 
-                // 各性能档位集群实时对比曲线（自动适配 2 档 P/E 与 3 档 S/P/E 等混合架构芯片）
-                if hasHybrid {
-                    HStack(spacing: 12) {
-                        ForEach(cpu.clusters) { cluster in
-                            clusterCurveCard(
-                                title: cluster.kind.localizedClusterTitle(coreCount: cluster.coreCount),
-                                valueText: String(format: "%.1f%%", cluster.averageUsage),
-                                history: charts.values { $0.details?.clusters[cluster.id] },
-                                color: clusterAccentColor(for: cluster.kind)
-                            )
-                        }
+                SmoothWaveChart(
+                    axis: charts.axis,
+                    primary: charts.values { $0.cpu },
+                    secondary: charts.values { $0.details?.cpuSystem },
+                    primaryColor: TarsierPalette.cpu,
+                    secondaryColor: TarsierPalette.cpuSystem,
+                    maxValue: 100,
+                    showGrid: true,
+                    showVerticalGrid: true,
+                    showBorder: true,
+                    showScaleLabels: true,
+                    secondaryDashed: true,
+                    showEndpointDot: true,
+                    lineWidth: 1.8,
+                    unitLabel: "%",
+                    enableHoverTooltip: true,
+                    primaryLabel: L10n.t("总计", "Total"),
+                    secondaryLabel: L10n.t("内核态", "System")
+                )
+                .frame(height: 185)
+            }
+            .padding(14)
+            .tarsierGlassCard(cornerRadius: 12)
+
+            // 各性能档位集群实时对比曲线（自动适配 2 档 P/E 与 3 档 S/P/E 等混合架构芯片）
+            if hasHybrid {
+                HStack(spacing: 12) {
+                    ForEach(cpu.clusters) { cluster in
+                        clusterCurveCard(
+                            title: cluster.kind.localizedClusterTitle(coreCount: cluster.coreCount),
+                            valueText: String(format: "%.1f%%", cluster.averageUsage),
+                            history: charts.values { $0.details?.clusters[cluster.id] },
+                            color: clusterAccentColor(for: cluster.kind)
+                        )
                     }
                 }
+            }
 
-                // 每核心实时折线小图网格（紧凑展示全核折线）
-                if !cpu.coreUsages.isEmpty {
-                    perCoreLineChartsSection(cpu: cpu, largeMode: false)
-                }
-            } else {
-                // 逻辑处理器模式：全屏大号每核折线网格（Argus / 任务管理器风格）
-                if !cpu.coreUsages.isEmpty {
-                    perCoreLineChartsSection(cpu: cpu, largeMode: true)
-                }
+            // 每核心实时折线小图网格（紧凑展示全核折线）
+            if !cpu.coreUsages.isEmpty {
+                perCoreLineChartsSection(cpu: cpu)
             }
 
             // 下方左右分栏：左侧实时指标 KPI + 右侧硬件规格键值表
@@ -501,12 +486,11 @@ private struct PerformanceContent: View {
         .tarsierGlassCard(cornerRadius: 11)
     }
 
-    private func perCoreLineChartsSection(cpu: CPUMetrics, largeMode: Bool) -> some View {
+    private func perCoreLineChartsSection(cpu: CPUMetrics) -> some View {
         let total = cpu.coreUsages.count
         let hasHybrid = cpu.isHybridTopology
-        let colsCount = largeMode ? (total <= 8 ? 2 : (total <= 12 ? 3 : 4)) : (total <= 8 ? 4 : 5)
+        let colsCount = total <= 8 ? 4 : 5
         let columns = Array(repeating: GridItem(.flexible(), spacing: 8), count: colsCount)
-        let chartHeight: CGFloat = largeMode ? 88 : 52
 
         // 统一组装带唯一标识的卡片数组，避免同一 LazyVGrid 内多个 ForEach 使用重复 id: \.self 导致卡片丢失
         let tiles: [CoreChartTile]
@@ -515,13 +499,11 @@ private struct PerformanceContent: View {
             built.reserveCapacity(total)
             for cluster in cpu.clusters {
                 let code = cluster.displayShortCode
-                let badge = cluster.kind.localizedShortBadge
                 let accent = clusterAccentColor(for: cluster.kind)
                 for offset in 0..<cluster.coreCount {
                     built.append(CoreChartTile(
                         id: "\(cluster.id)-core-\(offset)",
                         label: "\(code)\(offset + 1)",
-                        badge: badge,
                         usageIndex: cluster.coreRangeStart + offset,
                         color: accent
                     ))
@@ -533,7 +515,6 @@ private struct PerformanceContent: View {
                 CoreChartTile(
                     id: "cpu-\(idx)",
                     label: "CPU \(idx)",
-                    badge: nil,
                     usageIndex: idx,
                     color: TarsierPalette.cpu
                 )
@@ -542,9 +523,7 @@ private struct PerformanceContent: View {
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text(largeMode
-                     ? L10n.t("所有逻辑处理器实时折线 (\(total) 核)", "All Logical Processors (\(total) Cores)")
-                     : L10n.t("各核心实时折线", "Per-Core Activity"))
+                Text(L10n.t("各核心实时折线", "Per-Core Activity"))
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -566,15 +545,12 @@ private struct PerformanceContent: View {
                     let idx = tile.usageIndex
                     coreLineChartTile(
                         label: tile.label,
-                        badge: tile.badge,
                         usage: idx < cpu.coreUsages.count ? cpu.coreUsages[idx] : 0,
                         history: charts.values { sample in
                             guard let cores = sample.details?.cores, cores.indices.contains(idx) else { return nil }
                             return cores[idx]
                         },
-                        color: tile.color,
-                        chartHeight: chartHeight,
-                        showBadge: largeMode && tile.badge != nil
+                        color: tile.color
                     )
                 }
             }
@@ -585,26 +561,15 @@ private struct PerformanceContent: View {
 
     private func coreLineChartTile(
         label: String,
-        badge: String?,
         usage: Double,
         history: [Double?],
-        color: Color,
-        chartHeight: CGFloat,
-        showBadge: Bool
+        color: Color
     ) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 4) {
                 Text(label)
                     .font(.system(size: 11, weight: .semibold).monospacedDigit())
                     .foregroundStyle(.primary)
-                if showBadge, let badge {
-                    Text(badge)
-                        .font(.system(size: 9, weight: .medium))
-                        .foregroundStyle(color)
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 1)
-                        .background(color.opacity(0.12), in: Capsule())
-                }
                 Spacer(minLength: 2)
                 Text(String(format: "%.0f%%", usage))
                     .font(.system(size: 11, weight: .bold).monospacedDigit())
@@ -617,15 +582,15 @@ private struct PerformanceContent: View {
                 primaryColor: usage >= 85 ? TarsierPalette.disk : color,
                 maxValue: 100,
                 showGrid: true,
-                showVerticalGrid: showBadge,
+                showVerticalGrid: false,
                 showBorder: true,
-                showEndpointDot: showBadge,
-                lineWidth: showBadge ? 1.55 : 1.3,
+                showEndpointDot: false,
+                lineWidth: 1.3,
                 unitLabel: "%",
                 enableHoverTooltip: true,
                 primaryLabel: label
             )
-            .frame(height: chartHeight)
+            .frame(height: 52)
         }
         .padding(8)
         .background(TarsierPalette.subtleSurface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
@@ -848,6 +813,44 @@ private struct PerformanceContent: View {
     private var diskDetail: some View {
         let disk = monitor.disk
         let totalIOPS = disk.readIOPS + disk.writeIOPS
+        let volumes: [DiskVolumeInfo] = disk.volumes.isEmpty
+            ? [
+                DiskVolumeInfo(
+                    name: disk.volumeName,
+                    mountPath: "/",
+                    deviceID: 0,
+                    fileSystemType: disk.fileSystemType,
+                    totalBytes: disk.totalSpaceBytes,
+                    availableBytes: disk.availableSpaceBytes,
+                    importantAvailableBytes: disk.availableSpaceBytes &+ disk.purgeableSpaceBytes,
+                    isRootVolume: true,
+                    isInternal: true,
+                    isRemovable: false,
+                    isEjectable: false,
+                    isReadOnly: false,
+                    isNetworkVolume: false
+                )
+            ]
+            : disk.volumes
+
+        let topDiskProcs: [ProcessItem] = {
+            switch diskProcessScope {
+            case .live:
+                return Array(
+                    monitor.processes
+                        .filter { !$0.isSystemRestricted && ($0.diskReadBytesPerSec + $0.diskWriteBytesPerSec) > 0 }
+                        .sorted { ($0.diskReadBytesPerSec + $0.diskWriteBytesPerSec) > ($1.diskReadBytesPerSec + $1.diskWriteBytesPerSec) }
+                        .prefix(5)
+                )
+            case .cumulative:
+                return Array(
+                    monitor.processes
+                        .filter { !$0.isSystemRestricted && ($0.totalDiskReadBytes &+ $0.totalDiskWriteBytes) > 0 }
+                        .sorted { ($0.totalDiskReadBytes &+ $0.totalDiskWriteBytes) > ($1.totalDiskReadBytes &+ $1.totalDiskWriteBytes) }
+                        .prefix(5)
+                )
+            }
+        }()
 
         return VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .center) {
@@ -859,23 +862,40 @@ private struct PerformanceContent: View {
                             .font(.system(size: 13.5, weight: .medium))
                             .foregroundStyle(.secondary)
                     }
-                    HStack(spacing: 8) {
+                    HStack(spacing: 7) {
                         infoChip(L10n.format("已用 %.1f%%", "Used %.1f%%", disk.spaceUsedPercentage), accent: disk.spaceUsedPercentage > 85 ? TarsierPalette.warning : TarsierPalette.disk)
+                        infoChip(disk.fileSystemType, accent: .secondary)
                         if let temp = disk.smartTemperatureC {
                             infoChip(String(format: "SSD %.0f°C", temp), accent: tempTint(temp))
                         }
-                        if let pct = disk.smartPercentageUsed {
+                        if let health = disk.smart?.remainingHealthPercent {
+                            infoChip(
+                                L10n.t("健康度 \(health)%", "Health \(health)%"),
+                                accent: health < 25 ? TarsierPalette.danger : (health < 75 ? TarsierPalette.warning : TarsierPalette.battery)
+                            )
+                        } else if let pct = disk.smartPercentageUsed {
                             infoChip(L10n.t("SMART 磨损 \(pct)%", "SMART Wear \(pct)%"), accent: pct > 80 ? TarsierPalette.danger : TarsierPalette.battery)
                         }
                     }
                 }
                 Spacer()
-                Text(L10n.t(
-                    "读 \(ByteFormat.speedCompact(disk.readBytesPerSec)) · 写 \(ByteFormat.speedCompact(disk.writeBytesPerSec))",
-                    "R \(ByteFormat.speedCompact(disk.readBytesPerSec)) · W \(ByteFormat.speedCompact(disk.writeBytesPerSec))"
-                ))
+                HStack(spacing: 12) {
+                    Text(L10n.t(
+                        "读 \(ByteFormat.speedCompact(disk.readBytesPerSec)) · 写 \(ByteFormat.speedCompact(disk.writeBytesPerSec))",
+                        "R \(ByteFormat.speedCompact(disk.readBytesPerSec)) · W \(ByteFormat.speedCompact(disk.writeBytesPerSec))"
+                    ))
                     .font(.system(size: 18, weight: .bold).monospacedDigit())
                     .foregroundStyle(TarsierPalette.disk)
+
+                    TarsierActionButton(
+                        L10n.t("存储空间", "Storage"),
+                        systemImage: "internaldrive",
+                        variant: .secondary,
+                        size: .compact
+                    ) {
+                        monitor.selectNav(.storage)
+                    }
+                }
             }
 
             if charts.hasLegacySamples {
@@ -897,143 +917,574 @@ private struct PerformanceContent: View {
                 .tarsierGlassCard(cornerRadius: 12)
             }
 
-            // 磁盘吞吐量折线图
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text(L10n.t("磁盘传输速率 (MB/s)", "Disk Transfer Rate (MB/s)"))
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    HStack(spacing: 14) {
-                        legendItem(color: TarsierPalette.disk, label: L10n.t("读取 \(ByteFormat.speed(disk.readBytesPerSec))", "Read \(ByteFormat.speed(disk.readBytesPerSec))"))
-                        legendItem(color: TarsierPalette.memory, label: L10n.t("写入 \(ByteFormat.speed(disk.writeBytesPerSec))", "Write \(ByteFormat.speed(disk.writeBytesPerSec))"), dashed: true)
-                    }
-                    .font(.system(size: 11).monospacedDigit())
-                }
-
-                SmoothWaveChart(
-                    axis: charts.axis,
-                    primary: charts.values { $0.details?.diskRead },
-                    secondary: charts.values { $0.details?.diskWrite },
-                    primaryColor: TarsierPalette.disk,
-                    secondaryColor: TarsierPalette.memory,
-                    maxValue: 0,
-                    showGrid: true,
-                    showVerticalGrid: true,
-                    showBorder: true,
-                    showScaleLabels: true,
-                    secondaryDashed: true,
-                    showEndpointDot: true,
-                    lineWidth: 1.75,
-                    unitLabel: "MB/s",
-                    enableHoverTooltip: true,
-                    primaryLabel: L10n.t("读取", "Read"),
-                    secondaryLabel: L10n.t("写入", "Write")
-                )
-                .frame(height: 165)
-            }
-            .padding(14)
-            .tarsierGlassCard(cornerRadius: 12)
-
-            // 下方左右两栏独立纵向排列：避免上下两行卡片高度不同产生大块空白间隙
-            HStack(alignment: .top, spacing: 12) {
-                // 左栏：IOPS 折线图 + 实时 I/O 指标
-                VStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text(L10n.t("I/O 吞吐操作 (IOPS)", "I/O Operations (IOPS)"))
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Text(L10n.format("%.0f ops/s · 延迟 %.2f ms", "%.0f ops/s · Latency %.2f ms", totalIOPS, disk.avgLatencyMs))
-                                .font(.system(size: 11).monospacedDigit())
-                                .foregroundStyle(.secondary)
+            // 第一排：磁盘传输速率 + IOPS 折线图并排对照（宽屏 2 列等高，窄屏自动堆叠）
+            AdaptiveCardGridLayout(minCardWidth: 380, spacing: 12) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text(L10n.t("磁盘传输速率 (MB/s)", "Disk Transfer Rate (MB/s)"))
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        HStack(spacing: 12) {
+                            legendItem(color: TarsierPalette.disk, label: L10n.t("读 \(ByteFormat.speed(disk.readBytesPerSec))", "R \(ByteFormat.speed(disk.readBytesPerSec))"))
+                            legendItem(color: TarsierPalette.memory, label: L10n.t("写 \(ByteFormat.speed(disk.writeBytesPerSec))", "W \(ByteFormat.speed(disk.writeBytesPerSec))"), dashed: true)
                         }
-                        SmoothWaveChart(
-                            axis: charts.axis,
-                            primary: charts.values { $0.details?.diskIOPS },
-                            primaryColor: TarsierPalette.cpu,
-                            maxValue: 0,
-                            showGrid: true,
-                            showVerticalGrid: true,
-                            showBorder: true,
-                            showScaleLabels: true,
-                            showEndpointDot: true,
-                            lineWidth: 1.5,
-                            unitLabel: "IOPS",
-                            enableHoverTooltip: true,
-                            primaryLabel: "IOPS"
-                        )
-                        .frame(height: 124)
+                        .font(.system(size: 11).monospacedDigit())
                     }
-                    .padding(14)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .tarsierGlassCard(cornerRadius: 12)
 
-                    VStack(alignment: .leading, spacing: 10) {
+                    SmoothWaveChart(
+                        axis: charts.axis,
+                        primary: charts.values { $0.details?.diskRead },
+                        secondary: charts.values { $0.details?.diskWrite },
+                        primaryColor: TarsierPalette.disk,
+                        secondaryColor: TarsierPalette.memory,
+                        maxValue: 0,
+                        showGrid: true,
+                        showVerticalGrid: true,
+                        showBorder: true,
+                        showScaleLabels: true,
+                        secondaryDashed: true,
+                        showEndpointDot: true,
+                        lineWidth: 1.75,
+                        unitLabel: "MB/s",
+                        enableHoverTooltip: true,
+                        primaryLabel: L10n.t("读取", "Read"),
+                        secondaryLabel: L10n.t("写入", "Write")
+                    )
+                    .frame(height: 150)
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .tarsierGlassCard(cornerRadius: 12)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text(L10n.t("I/O 吞吐操作 (IOPS)", "I/O Operations (IOPS)"))
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text(L10n.format("%.0f ops/s · 延迟 %.2f ms", "%.0f ops/s · %.2f ms", totalIOPS, disk.avgLatencyMs))
+                            .font(.system(size: 11).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+
+                    SmoothWaveChart(
+                        axis: charts.axis,
+                        primary: charts.values { $0.details?.diskIOPS },
+                        primaryColor: TarsierPalette.cpu,
+                        maxValue: 0,
+                        showGrid: true,
+                        showVerticalGrid: true,
+                        showBorder: true,
+                        showScaleLabels: true,
+                        showEndpointDot: true,
+                        lineWidth: 1.5,
+                        unitLabel: "IOPS",
+                        enableHoverTooltip: true,
+                        primaryLabel: "IOPS"
+                    )
+                    .frame(height: 150)
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .tarsierGlassCard(cornerRadius: 12)
+            }
+
+            // 第二排：实时 I/O 指标 | 磁盘读写 Top 5 进程（对称 2 列等高，消除 3 列挤压与 2+1 折行）
+            AdaptiveCardGridLayout(minCardWidth: 340, spacing: 12) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 6) {
                         Text(L10n.t("实时 I/O 指标", "Live I/O Metrics"))
                             .font(.system(size: 12.5, weight: .semibold))
                             .foregroundStyle(.secondary)
-                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
-                            statTile(L10n.t("读取速率", "Read Speed"), ByteFormat.speed(disk.readBytesPerSec), TarsierPalette.disk, help: L10n.t("当前块设备每秒从磁盘读取的数据吞吐量", "Current block-device read throughput per second"))
-                            statTile(L10n.t("写入速率", "Write Speed"), ByteFormat.speed(disk.writeBytesPerSec), TarsierPalette.memory, help: L10n.t("当前块设备每秒写入磁盘的数据吞吐量", "Current block-device write throughput per second"))
-                            statTile(L10n.t("读取 / 写入 IOPS", "Read / Write IOPS"), String(format: "%.0f / %.0f", disk.readIOPS, disk.writeIOPS), TarsierPalette.cpu, help: L10n.t("每秒完成的磁盘读/写 I/O 请求次数", "Disk read/write I/O operations completed per second"))
-                            statTile(L10n.t("平均响应延迟", "Avg Latency"), String(format: "%.2f ms", disk.avgLatencyMs), disk.avgLatencyMs > 10 ? TarsierPalette.warning : TarsierPalette.battery, help: L10n.t("单次磁盘 I/O 请求的平均完成耗时（越低越流畅）", "Average time to complete a single disk I/O operation (lower is better)"))
-                            statTile(L10n.t("本次开机累计读", "Total Read (Boot)"), ByteFormat.memory(disk.totalReadBytes), .primary, help: L10n.t("自本次系统启动以来累计磁盘读取字节数", "Cumulative bytes read from disk since boot"))
-                            statTile(L10n.t("本次开机累计写", "Total Write (Boot)"), ByteFormat.memory(disk.totalWriteBytes), .primary, help: L10n.t("自本次系统启动以来累计磁盘写入字节数", "Cumulative bytes written to disk since boot"))
-                        }
+                        Spacer(minLength: 4)
+                        Text(L10n.t(
+                            "开机操作 \(formatCompactInt(disk.totalReadOps)) / \(formatCompactInt(disk.totalWriteOps))",
+                            "Boot Ops \(formatCompactInt(disk.totalReadOps)) / \(formatCompactInt(disk.totalWriteOps))"
+                        ))
+                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                        .help(L10n.t("自本次系统启动以来累计完成的磁盘读 / 写操作次数", "Cumulative disk read / write I/O operations since boot"))
                     }
-                    .padding(14)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .tarsierGlassCard(cornerRadius: 12)
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+                        statTile(L10n.t("读取速率", "Read Speed"), ByteFormat.speed(disk.readBytesPerSec), TarsierPalette.disk, help: L10n.t("当前块设备每秒从磁盘读取的数据吞吐量", "Current block-device read throughput per second"))
+                        statTile(L10n.t("写入速率", "Write Speed"), ByteFormat.speed(disk.writeBytesPerSec), TarsierPalette.memory, help: L10n.t("当前块设备每秒写入磁盘的数据吞吐量", "Current block-device write throughput per second"))
+                        statTile(L10n.t("读 / 写 IOPS", "R / W IOPS"), String(format: "%.0f / %.0f", disk.readIOPS, disk.writeIOPS), TarsierPalette.cpu, help: L10n.t("每秒完成的磁盘读/写 I/O 请求次数", "Disk read/write I/O operations completed per second"))
+                        statTile(L10n.t("平均延迟", "Avg Latency"), String(format: "%.2f ms", disk.avgLatencyMs), disk.avgLatencyMs > 10 ? TarsierPalette.warning : TarsierPalette.battery, help: L10n.t("单次磁盘 I/O 请求的平均完成耗时（越低越流畅）", "Average time to complete a single disk I/O operation (lower is better)"))
+                        statTile(L10n.t("开机累计读", "Total Read"), ByteFormat.memory(disk.totalReadBytes), .primary, help: L10n.t("自本次系统启动以来累计磁盘读取字节数", "Cumulative bytes read from disk since boot"))
+                        statTile(L10n.t("开机累计写", "Total Write"), ByteFormat.memory(disk.totalWriteBytes), .primary, help: L10n.t("自本次系统启动以来累计磁盘写入字节数", "Cumulative bytes written to disk since boot"))
+                    }
+                    Spacer(minLength: 0)
                 }
-                .frame(maxWidth: .infinity)
+                .padding(14)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .tarsierGlassCard(cornerRadius: 12)
 
-                // 右栏：卷空间使用 + 驱动器与 SMART 信息
-                VStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 9) {
-                        HStack {
-                            Text(L10n.t("卷空间使用", "Volume Capacity"))
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Text(String(format: "%.1f%%", disk.spaceUsedPercentage))
-                                .font(.system(size: 12, weight: .bold).monospacedDigit())
-                                .foregroundStyle(TarsierPalette.disk)
-                        }
-                        segmentedCompositionBar(segments: [
-                            (Double(disk.usedSpaceBytes), TarsierPalette.disk),
-                            (Double(disk.availableSpaceBytes), Color.primary.opacity(0.08))
-                        ])
-                        .frame(height: 12)
-
-                        specRow(L10n.t("卷名称", "Volume"), disk.volumeName)
-                        specRow(L10n.t("已用空间", "Used"), ByteFormat.memory(disk.usedSpaceBytes))
-                        specRow(L10n.t("可用空间", "Available"), ByteFormat.memory(disk.availableSpaceBytes))
-                        specRow(L10n.t("总容量", "Total"), ByteFormat.memory(disk.totalSpaceBytes))
-                    }
-                    .padding(14)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .tarsierGlassCard(cornerRadius: 12)
-
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(L10n.t("驱动器与 SMART 信息", "Drive & SMART Info"))
+                // 磁盘读写 Top 5 进程（支持实时速率 / 累计读写切换）
+                VStack(alignment: .leading, spacing: 9) {
+                    HStack(spacing: 6) {
+                        Text(L10n.t("磁盘读写 Top 5", "Top 5 Disk I/O"))
                             .font(.system(size: 12.5, weight: .semibold))
                             .foregroundStyle(.secondary)
-                        specRow(L10n.t("控制器 / 型号", "Controller / Model"), disk.localizedSmartStatus)
-                        specRow(L10n.t("文件系统", "File System"), "APFS (NVMe)")
-                        specRow(L10n.t("SSD 温度", "SSD Temp"), disk.smartTemperatureC.map { String(format: "%.0f°C", $0) } ?? "--")
-                        specRow(L10n.t("SMART 寿命已用", "SMART Wear"), disk.smartPercentageUsed.map { "\($0)%" } ?? L10n.t("良好", "Healthy"))
-                        specRow(L10n.t("累计通电时长", "Power-On Hours"), disk.smartPowerOnHours.map { L10n.t("\($0) 小时", "\($0) hrs") } ?? "--")
-                        specRow(L10n.t("开机读 / 写操作数", "Read / Write Ops"), "\(formatCompactInt(disk.totalReadOps)) / \(formatCompactInt(disk.totalWriteOps))")
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        TarsierSegmentedControl(
+                            options: DiskProcessIOScope.allCases,
+                            selection: $diskProcessScope,
+                            title: \.localizedTitle,
+                            size: .compact
+                        )
                     }
-                    .padding(14)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .tarsierGlassCard(cornerRadius: 12)
+
+                    if topDiskProcs.isEmpty {
+                        Text(
+                            diskProcessScope == .live
+                                ? L10n.t("当前无显著实时读写，可切换「累计读写」查看历史大户", "No active disk I/O right now — switch to Total I/O to view cumulative leaders")
+                                : L10n.t("暂无可读的进程累计磁盘读写数据", "No cumulative process disk I/O data available")
+                        )
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .padding(.vertical, 10)
+                    } else {
+                        ForEach(topDiskProcs) { proc in
+                            HStack(spacing: 6) {
+                                Image(nsImage: monitor.icon(for: proc.bundlePath, executablePath: proc.executablePath))
+                                    .resizable()
+                                    .frame(width: 15, height: 15)
+                                Text(proc.name)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                Spacer(minLength: 4)
+                                if diskProcessScope == .live {
+                                    HStack(spacing: 6) {
+                                        Text(L10n.t("读 \(ByteFormat.speedCompact(proc.diskReadBytesPerSec))", "R \(ByteFormat.speedCompact(proc.diskReadBytesPerSec))"))
+                                            .foregroundStyle(proc.diskReadBytesPerSec > 1024 ? TarsierPalette.disk : .secondary)
+                                        Text(L10n.t("写 \(ByteFormat.speedCompact(proc.diskWriteBytesPerSec))", "W \(ByteFormat.speedCompact(proc.diskWriteBytesPerSec))"))
+                                            .foregroundStyle(proc.diskWriteBytesPerSec > 1024 ? TarsierPalette.memory : .secondary)
+                                    }
+                                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                } else {
+                                    HStack(spacing: 6) {
+                                        Text(L10n.t("读 \(ByteFormat.memoryCompact(proc.totalDiskReadBytes))", "R \(ByteFormat.memoryCompact(proc.totalDiskReadBytes))"))
+                                            .foregroundStyle(TarsierPalette.disk)
+                                        Text(L10n.t("写 \(ByteFormat.memoryCompact(proc.totalDiskWriteBytes))", "W \(ByteFormat.memoryCompact(proc.totalDiskWriteBytes))"))
+                                            .foregroundStyle(TarsierPalette.memory)
+                                    }
+                                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                }
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 6)
+                            .background(TarsierPalette.subtleSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .help("\(proc.name) · PID \(proc.pid) · R \(ByteFormat.memory(proc.totalDiskReadBytes)) / W \(ByteFormat.memory(proc.totalDiskWriteBytes))")
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                monitor.selectedPid = proc.pid
+                                monitor.selectNav(.processes)
+                            }
+                        }
+                    }
+                    Spacer(minLength: 0)
                 }
-                .frame(width: 310)
+                .padding(14)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .tarsierGlassCard(cornerRadius: 12)
+            }
+
+            // 第三排：SSD 硬件健康与 SMART（全宽双层结构：核心健康 KPI + 紧凑硬件状态带）
+            diskSMARTHealthCard(disk: disk)
+
+            // 第四排：挂载卷速览（紧凑单行条：容量概览 + 外接卷推出 + 一键跳转存储空间分析）
+            mountedVolumesStripCard(volumes: volumes)
+        }
+    }
+
+    @ViewBuilder
+    private func diskSMARTHealthCard(disk: DiskMetrics) -> some View {
+        let smart = disk.smart
+        let modelDisplay: String = {
+            if let smart, !smart.modelName.isEmpty {
+                return smart.modelName
+            }
+            return disk.localizedSmartStatus
+        }()
+
+        let healthAccent: Color = {
+            guard let smart else { return TarsierPalette.battery }
+            switch smart.overallHealthLevel {
+            case .healthy: return TarsierPalette.battery
+            case .caution: return TarsierPalette.warning
+            case .critical: return TarsierPalette.danger
+            }
+        }()
+
+        let healthPillText: String = {
+            guard let smart else {
+                return disk.smartStatus.isEmpty ? disk.fileSystemType : "\(disk.fileSystemType) · NVMe"
+            }
+            if !smart.isSelfTestPassed {
+                return L10n.t("SMART 异常", "SMART Warning")
+            }
+            switch smart.overallHealthLevel {
+            case .healthy: return L10n.t("PASSED · 正常", "PASSED · Healthy")
+            case .caution: return L10n.t("PASSED · 留意", "PASSED · Caution")
+            case .critical: return L10n.t("健康告警", "Health Alert")
+            }
+        }()
+
+        let usedPct = smart?.percentageUsed ?? disk.smartPercentageUsed
+        let remainingHealth = smart?.remainingHealthPercent ?? usedPct.map { max(0, min(100, 100 - $0)) }
+        let healthBarColor: Color = {
+            guard let remainingHealth else { return TarsierPalette.battery }
+            if remainingHealth < 25 { return TarsierPalette.danger }
+            if remainingHealth < 75 { return TarsierPalette.warning }
+            return TarsierPalette.battery
+        }()
+        let powerOnHours = smart?.powerOnHours ?? disk.smartPowerOnHours.map { UInt64(max(0, $0)) }
+        let spareText = smart?.availableSparePercent.map { L10n.t("备用块 \($0)%", "Spare \($0)%") }
+        let spareHealthy = smart?.isSpareHealthy ?? true
+
+        VStack(alignment: .leading, spacing: 11) {
+            // 顶栏：标题 + 硬盘型号/固件 + 综合状态徽标
+            HStack(spacing: 8) {
+                Text(L10n.t("SSD 健康与 SMART", "SSD Health & SMART"))
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                if !modelDisplay.isEmpty {
+                    Text(verbatim: modelDisplay)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                }
+                if let fw = smart?.firmwareRevision, !fw.isEmpty {
+                    Text(L10n.t("固件 \(fw)", "FW \(fw)"))
+                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                }
+                Spacer(minLength: 8)
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(healthAccent)
+                        .frame(width: 6.5, height: 6.5)
+                    Text(verbatim: healthPillText)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(healthAccent)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(healthAccent.opacity(0.12), in: Capsule())
+            }
+
+            // 上层：4 个核心焦点 KPI 卡
+            LazyVGrid(
+                columns: [GridItem(.adaptive(minimum: 158), spacing: 8)],
+                spacing: 8
+            ) {
+                // 1. 剩余健康度（带进度条与磨损副标）
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(L10n.t("剩余健康度", "Health Remaining"))
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 4)
+                        if let usedPct {
+                            Text(L10n.t("已用 \(usedPct)%", "Wear \(usedPct)%"))
+                                .font(.system(size: 10, weight: .medium).monospacedDigit())
+                                .foregroundStyle(usedPct >= 90 ? TarsierPalette.danger : (usedPct >= 75 ? TarsierPalette.warning : .secondary))
+                        }
+                    }
+                    Text(verbatim: remainingHealth.map { "\($0)%" } ?? "--")
+                        .font(.system(size: 16, weight: .bold).monospacedDigit())
+                        .foregroundStyle(remainingHealth != nil ? healthBarColor : .secondary)
+                    GeometryReader { geo in
+                        let fraction = CGFloat(remainingHealth ?? 0) / 100.0
+                        ZStack(alignment: .leading) {
+                            Capsule()
+                                .fill(Color.primary.opacity(0.08))
+                            if remainingHealth != nil {
+                                Capsule()
+                                    .fill(healthBarColor)
+                                    .frame(width: max(4, geo.size.width * min(1, max(0, fraction))))
+                            }
+                        }
+                    }
+                    .frame(height: 4.5)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 9)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .background(TarsierPalette.subtleSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .help(L10n.t("基于 NVMe Percentage Used 估算的 SSD 剩余耐久度（100% − 寿命已消耗）", "Estimated SSD endurance remaining derived from NVMe Percentage Used (100% − Wear)"))
+
+                // 2. 生涯累计写入 (TBW)
+                smartHighlightTile(
+                    title: L10n.t("生涯累计写入", "Lifetime Written"),
+                    value: smart?.dataUnitsWrittenBytes.map { ByteFormat.storageDecimal($0) } ?? "--",
+                    subtitle: L10n.t("出厂至今 TBW", "Total Bytes Written"),
+                    tint: smart?.dataUnitsWrittenBytes != nil ? TarsierPalette.memory : .secondary,
+                    help: L10n.t("硬盘出厂至今累计写入总数据量（NVMe Data Units Written × 512 KB）", "Total bytes written over the lifetime of the SSD (NVMe Data Units Written × 512 KB)")
+                )
+
+                // 3. 生涯累计读取 (TBR)
+                smartHighlightTile(
+                    title: L10n.t("生涯累计读取", "Lifetime Read"),
+                    value: smart?.dataUnitsReadBytes.map { ByteFormat.storageDecimal($0) } ?? "--",
+                    subtitle: L10n.t("出厂至今 TBR", "Total Bytes Read"),
+                    tint: smart?.dataUnitsReadBytes != nil ? TarsierPalette.disk : .secondary,
+                    help: L10n.t("硬盘出厂至今累计读取总数据量（NVMe Data Units Read × 512 KB）", "Total bytes read over the lifetime of the SSD (NVMe Data Units Read × 512 KB)")
+                )
+
+                // 4. SSD 温度 + 可用备用块
+                smartHighlightTile(
+                    title: L10n.t("SSD 温度", "SSD Temp"),
+                    value: disk.smartTemperatureC.map { String(format: "%.0f°C", $0) } ?? "--",
+                    subtitle: spareText ?? L10n.t("可用备用块 --", "Spare --"),
+                    tint: tempTint(disk.smartTemperatureC),
+                    subtitleTint: spareHealthy ? .secondary : TarsierPalette.danger,
+                    help: smart?.availableSpareThresholdPercent.map {
+                        L10n.t("NVMe 综合温度传感器与可用备用块比例（备用块告警阈值 \($0)%）", "NVMe composite temperature and available spare capacity (spare threshold \($0)%)")
+                    } ?? L10n.t("NVMe 综合温度传感器（缺失时回退至 SMC NAND 温度）", "NVMe composite temperature (falls back to SMC NAND sensor when unavailable)")
+                )
+            }
+
+            Rectangle()
+                .fill(TarsierPalette.hairline)
+                .frame(height: 1)
+
+            // 下层：紧凑硬件计数与状态带（与上层 4 列自然对齐，零重复）
+            LazyVGrid(
+                columns: [GridItem(.adaptive(minimum: 158), spacing: 8)],
+                spacing: 6
+            ) {
+                smartDetailChip(
+                    label: L10n.t("SMART 自检", "Self-Test"),
+                    value: smart.map {
+                        $0.isSelfTestPassed
+                            ? L10n.t("PASSED · 正常", "PASSED")
+                            : String(format: L10n.t("异常 (0x%02X)", "WARN (0x%02X)"), $0.criticalWarning)
+                    } ?? L10n.t("良好", "Healthy"),
+                    tint: smart.map { $0.isSelfTestPassed ? TarsierPalette.battery : TarsierPalette.danger } ?? TarsierPalette.battery,
+                    help: L10n.t("NVMe Critical Warning 与介质错误综合自检状态", "NVMe Critical Warning and media integrity self-assessment")
+                )
+
+                smartDetailChip(
+                    label: L10n.t("累计通电", "Power-On"),
+                    value: powerOnHours.map { L10n.t("\($0.formatted(.number)) 小时", "\($0.formatted(.number)) hrs") } ?? "--",
+                    tint: .primary,
+                    help: L10n.t("硬盘出厂至今累计通电运行小时数", "Total cumulative power-on hours over the drive's lifetime")
+                )
+
+                smartDetailChip(
+                    label: L10n.t("通电次数", "Power Cycles"),
+                    value: smart?.powerCycles.map { L10n.t("\($0.formatted(.number)) 次", "\($0.formatted(.number))") } ?? "--",
+                    tint: .primary,
+                    help: L10n.t("硬盘出厂至今经历的通电启动周期次数", "Total number of power cycles over the drive's lifetime")
+                )
+
+                let unsafeCount = smart?.unsafeShutdowns
+                smartDetailChip(
+                    label: L10n.t("异常断电", "Unsafe Off"),
+                    value: unsafeCount.map {
+                        $0 >= 10
+                            ? L10n.t("\($0.formatted(.number)) 次 · 留意", "\($0.formatted(.number)) · Caution")
+                            : L10n.t("\($0.formatted(.number)) 次", "\($0.formatted(.number))")
+                    } ?? "--",
+                    tint: unsafeCount.map { $0 >= 10 ? TarsierPalette.warning : ($0 == 0 ? TarsierPalette.battery : .primary) } ?? .secondary,
+                    help: L10n.t("未收到正常关机通知即断电的次数（强制长按电源键、内核崩溃或突然断电）", "Shutdowns without prior power-off notification (hard resets, kernel panics, or sudden power loss)")
+                )
+
+                if let mediaErrors = smart?.mediaErrors, mediaErrors > 0 {
+                    smartDetailChip(
+                        label: L10n.t("介质错误", "Media Errors"),
+                        value: mediaErrors.formatted(.number),
+                        tint: TarsierPalette.danger,
+                        help: L10n.t("检测到不可恢复的介质或数据完整性错误，建议立即备份重要数据", "Unrecovered media or data integrity errors detected — back up important data immediately")
+                    )
+                }
             }
         }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .tarsierGlassCard(cornerRadius: 12)
+    }
+
+    @ViewBuilder
+    private func smartHighlightTile(
+        title: String,
+        value: String,
+        subtitle: String,
+        tint: Color,
+        subtitleTint: Color = .secondary,
+        help: String? = nil
+    ) -> some View {
+        let card = VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Text(verbatim: value)
+                .font(.system(size: 16, weight: .bold).monospacedDigit())
+                .foregroundStyle(tint)
+                .lineLimit(1)
+                .minimumScaleFactor(0.78)
+            Text(subtitle)
+                .font(.system(size: 10))
+                .foregroundStyle(subtitleTint)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(TarsierPalette.subtleSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+        if let help, !help.isEmpty {
+            card.help(help)
+        } else {
+            card
+        }
+    }
+
+    @ViewBuilder
+    private func smartDetailChip(label: String, value: String, tint: Color, help: String? = nil) -> some View {
+        let row = HStack(spacing: 6) {
+            Text(label)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            Text(verbatim: value)
+                .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                .foregroundStyle(tint)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4.5)
+        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+        if let help, !help.isEmpty {
+            row.help(help)
+        } else {
+            row
+        }
+    }
+
+    @ViewBuilder
+    private func mountedVolumesStripCard(volumes: [DiskVolumeInfo]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(L10n.t("挂载卷", "Mounted Volumes"))
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(L10n.t("\(volumes.count) 个卷", "\(volumes.count) \(volumes.count == 1 ? "Volume" : "Volumes")"))
+                    .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                    .foregroundStyle(.tertiary)
+            }
+
+            VStack(spacing: 6) {
+                ForEach(volumes) { vol in
+                    compactVolumeStripRow(vol)
+                }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .tarsierGlassCard(cornerRadius: 12)
+    }
+
+    private func compactVolumeStripRow(_ volume: DiskVolumeInfo) -> some View {
+        let isHigh = volume.usedPercentage >= 85
+        let isBusyEject = busyEjectVolumePath == volume.mountPath
+
+        return HStack(spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: volume.isRootVolume ? "internaldrive.fill" : (volume.isNetworkVolume ? "externaldrive.connected.to.line.below" : "externaldrive.fill"))
+                    .font(.system(size: 12))
+                    .foregroundStyle(isHigh ? TarsierPalette.warning : TarsierPalette.disk)
+                Text(volume.name)
+                    .font(.system(size: 12, weight: .semibold))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Text(volume.fileSystemType)
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Color.primary.opacity(0.06), in: Capsule())
+            }
+            .frame(minWidth: 130, alignment: .leading)
+
+            segmentedCompositionBar(segments: [
+                (Double(volume.usedBytes), isHigh ? TarsierPalette.warning : TarsierPalette.disk),
+                (Double(volume.purgeableBytes), TarsierPalette.thermal.opacity(0.75)),
+                (Double(volume.availableBytes), Color.primary.opacity(0.08))
+            ])
+            .frame(height: 7)
+            .frame(maxWidth: .infinity)
+            .help(L10n.t(
+                "已用 \(ByteFormat.memory(volume.usedBytes)) · 可清除 \(ByteFormat.memory(volume.purgeableBytes)) · 立即可用 \(ByteFormat.memory(volume.availableBytes))",
+                "Used \(ByteFormat.memory(volume.usedBytes)) · Purgeable \(ByteFormat.memory(volume.purgeableBytes)) · Free \(ByteFormat.memory(volume.availableBytes))"
+            ))
+
+            HStack(spacing: 6) {
+                Text(String(format: "%.1f%%", volume.usedPercentage))
+                    .font(.system(size: 11.5, weight: .bold).monospacedDigit())
+                    .foregroundStyle(isHigh ? TarsierPalette.warning : TarsierPalette.disk)
+                Text("\(ByteFormat.memory(volume.usedBytes)) / \(ByteFormat.memory(volume.totalBytes))")
+                    .font(.system(size: 11).monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+
+            HStack(spacing: 6) {
+                if volume.canEject {
+                    TarsierActionButton(
+                        L10n.t("推出", "Eject"),
+                        systemImage: "eject",
+                        variant: .secondary,
+                        size: .compact
+                    ) {
+                        let outcome = monitor.ejectDiskVolume(volume)
+                        if case .busyOrLocked = outcome {
+                            busyEjectVolumePath = volume.mountPath
+                        } else {
+                            busyEjectVolumePath = nil
+                        }
+                    }
+                }
+
+                if isBusyEject {
+                    TarsierActionButton(
+                        L10n.t("查占用", "Check Locks"),
+                        systemImage: "lock.doc",
+                        variant: .destructive,
+                        size: .compact
+                    ) {
+                        busyEjectVolumePath = nil
+                        monitor.openFileLocksForPath(volume.mountPath)
+                    }
+                }
+
+                TarsierActionButton(
+                    L10n.t("分析", "Analyze"),
+                    systemImage: "folder.badge.gearshape",
+                    variant: .secondary,
+                    size: .compact
+                ) {
+                    monitor.openStorageAnalysis(for: volume.mountPath, displayName: volume.name, autoStartScan: true)
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(TarsierPalette.subtleSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
     // MARK: - 4. Network Detail
@@ -1352,7 +1803,7 @@ private struct PerformanceContent: View {
                         if let power = gpu.powerWatts {
                             statTile(L10n.t("GPU 功耗", "GPU Power"), EnergyFormat.watts(power), TarsierPalette.battery, help: L10n.t("通过 IOReport 采样的 GPU 实时动态功耗", "Real-time GPU dynamic power via IOReport"))
                         }
-                        if let freq = gpu.frequencyMHz {
+                        if gpu.frequencyMHz != nil {
                             statTile(L10n.t("当前主频", "Current Clock"), freqDisplayText, TarsierPalette.thermal, help: L10n.t("根据 GPU P-State 驻留时间加权计算的活跃频率（全空闲时为 0 MHz）", "Active GPU clock weighted by P-State residency (0 MHz when clock-gated idle)"))
                         }
                         if gpu.allocatedPBBytes > 0 {

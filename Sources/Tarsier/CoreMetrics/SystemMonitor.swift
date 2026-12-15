@@ -8,9 +8,12 @@ enum MainNavTab: String, CaseIterable, Identifiable {
     case performance = "性能"
     case connections = "端口"
     case fileLocks = "文件占用"
+    case storage = "存储空间"
+    case uninstaller = "应用卸载"
     case history = "历史分析"
     case startup = "启动项与服务"
     case rules = "自动化规则"
+    case toolbox = "实用工具"
     case settings = "设置"
 
     var id: String { rawValue }
@@ -22,9 +25,12 @@ enum MainNavTab: String, CaseIterable, Identifiable {
         case .performance: return L10n.t("性能", "Performance")
         case .connections: return L10n.t("端口", "Ports")
         case .fileLocks: return L10n.t("文件占用", "File Locks")
+        case .storage: return L10n.t("存储空间", "Storage")
+        case .uninstaller: return L10n.t("应用卸载", "Uninstaller")
         case .history: return L10n.t("历史分析", "History Analysis")
         case .startup: return L10n.t("启动项与服务", "Startup Items")
         case .rules: return L10n.t("自动化规则", "Automation")
+        case .toolbox: return L10n.t("实用工具", "Toolbox")
         case .settings: return L10n.t("设置", "Settings")
         }
     }
@@ -35,9 +41,12 @@ enum MainNavTab: String, CaseIterable, Identifiable {
         case .performance: return "waveform.path.ecg"
         case .connections: return "network"
         case .fileLocks: return "lock.doc"
+        case .storage: return "internaldrive"
+        case .uninstaller: return "app.badge"
         case .history: return "clock.arrow.circlepath"
         case .startup: return "power"
         case .rules: return TarsierSymbols.automationRule
+        case .toolbox: return "wrench.and.screwdriver"
         case .settings: return "gearshape"
         }
     }
@@ -112,6 +121,42 @@ final class SystemMonitor: ObservableObject {
     @MainActor
     final class StartupState: ObservableObject {
         @Published var startupItems: [StartupItem] = []
+    }
+
+    /// 「存储空间」大面板独立低频子状态：
+    /// 脱离每秒监控刷新循环，并支持主窗口关闭后延迟释放大目录树缓存。
+    @MainActor
+    final class StorageState: ObservableObject {
+        @Published var volumes: [DiskVolumeInfo] = []
+        @Published var scanTargetPath: String = ""
+        @Published var currentPath: String = ""
+        @Published var isScanning: Bool = false
+        @Published var isRescanningSubtree: Bool = false
+        @Published var progress: DiskScanProgress? = nil
+        @Published var result: DiskScanResult? = nil
+        @Published var treeRevision: Int = 0
+        @Published var lastLockedErrorPath: String? = nil
+        @Published var lastActionError: String? = nil
+        // M4 空间清理子状态
+        @Published var cleanupResult: StorageCleanupScanResult? = nil
+        @Published var isScanningCleanup: Bool = false
+        @Published var isExecutingCleanup: Bool = false
+        @Published var lastCleanupReport: StorageCleanupExecutionReport? = nil
+    }
+
+    /// 「应用卸载」独立低频子状态：
+    /// 隔离高频系统采样，支持 App 列表、关联残留计划与孤儿残留扫描。
+    @MainActor
+    final class UninstallerState: ObservableObject {
+        @Published var apps: [InstalledAppInfo] = []
+        @Published var isLoadingApps: Bool = false
+        @Published var selectedAppPath: String? = nil
+        @Published var currentPlan: AppUninstallPlan? = nil
+        @Published var isLoadingPlan: Bool = false
+        @Published var orphanGroups: [OrphanRemnantGroup] = []
+        @Published var isScanningOrphans: Bool = false
+        @Published var isExecutingUninstall: Bool = false
+        @Published var lastReport: UninstallExecutionReport? = nil
     }
 
     /// 电池页「应用耗电排行」独立低频子状态：
@@ -213,6 +258,8 @@ final class SystemMonitor: ObservableObject {
     let connectionsState = ConnectionsState()
     let fileLocksState = FileLocksState()
     let startupState = StartupState()
+    let storageState = StorageState()
+    let uninstallerState = UninstallerState()
     let appEnergyState = AppEnergyState()
     let terminationState = TerminationState()
 
@@ -295,13 +342,32 @@ final class SystemMonitor: ObservableObject {
 
     // Collectors (accessed exclusively on workerQueue)
     private let workerQueue = DispatchQueue(label: "com.tarsier.metrics.worker", qos: .utility)
+    private let storageScanQueue = DispatchQueue(label: "com.tarsier.storage.scan", qos: .utility)
     private let iconLoaderQueue = DispatchQueue(label: "com.tarsier.icon.loader", qos: .userInitiated)
-    private let cpuMemCollector = CPUAndMemoryCollector()
-    private let processCollector = ProcessCollector()
-    private let netDiskCollector = NetworkAndDiskCollector()
-    private let sensorCollector = HardwareSensorsCollector()
-    private let portLockScanner = PortAndFileLockScanner()
+    /// 采集器与规则执行记录的可变状态只在 workerQueue 读写。
+    private final class SamplingState: @unchecked Sendable {
+        let cpuMemCollector = CPUAndMemoryCollector()
+        let processCollector = ProcessCollector()
+        let netDiskCollector = NetworkAndDiskCollector()
+        let sensorCollector = HardwareSensorsCollector()
+        let portLockScanner = PortAndFileLockScanner()
+        var appliedRuleKeys: Set<String> = []
+    }
+    private let samplingState = SamplingState()
+    private nonisolated var sampling: SamplingState {
+        dispatchPrecondition(condition: .onQueue(workerQueue))
+        return samplingState
+    }
     private let startupManager = StartupManager()
+    private let diskScanEngine = DiskScanEngine()
+    private let uninstallerService = AppUninstallerService()
+    private var appSizeTask: Task<Void, Never>?
+    private var uninstallPlanTask: Task<Void, Never>?
+    private var pendingAppPath: String?
+    private let storageCleanupService = StorageCleanupService()
+    private var activeStorageScanToken: DiskScanEngine.CancellationToken? = nil
+    private var activeStorageScanID: UUID? = nil
+    private var storageCacheEvictionTask: Task<Void, Never>? = nil
     let historyStore: HistoryStore
     let advisor = EfficiencyAdvisor()
 
@@ -346,9 +412,7 @@ final class SystemMonitor: ObservableObject {
 
     private var timer: Timer?
     private var isSampling: Bool = false
-    private var didCaptureInitialRunningApps: Bool = false
     private var pendingRefresh: (connections: Bool, forceAll: Bool)?
-    private var appliedRuleKeys: Set<String> = []
     private var iconCache: [String: NSImage] = [:]
     private var iconCacheOrder: [String] = []
     private var pendingIconCallbacks: [String: [@MainActor (NSImage) -> Void]] = [:]
@@ -394,18 +458,50 @@ final class SystemMonitor: ObservableObject {
         isMainWindowVisible = visible
         if timer != nil { scheduleTimer() }
         if visible {
+            storageCacheEvictionTask?.cancel()
+            storageCacheEvictionTask = nil
             sampleNow(includeConnections: activeNav == .connections, forceAll: true)
+            if activeNav == .storage {
+                refreshStorageVolumes()
+                ensureDefaultStorageTargetSelected()
+            }
+        } else {
+            // 主窗口关闭后延迟 5 分钟自动释放大目录树缓存，保持后台常驻轻量化
+            storageCacheEvictionTask?.cancel()
+            storageCacheEvictionTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 300_000_000_000)
+                guard !Task.isCancelled, let self, !self.isMainWindowVisible else { return }
+                self.storageCacheEvictionTask = nil
+                self.releaseHiddenStorageIfExpired()
+            }
         }
+    }
+
+    private func releaseHiddenStorageIfExpired() {
+        guard !isMainWindowVisible, storageCacheEvictionTask == nil, activeStorageScanID == nil else { return }
+        let previous = storageState.result
+        storageState.result = nil
+        storageState.progress = nil
+        // 大目录树的最后一次释放移出主线程。
+        if let previous { storageScanQueue.async { withExtendedLifetime(previous) {} } }
     }
 
     func setPopoverVisible(_ visible: Bool) {
         guard isPopoverVisible != visible else { return }
         isPopoverVisible = visible
         if timer != nil { scheduleTimer() }
+        let layout = AppSettings.shared.popoverLayout
         if !visible {
-            popoverTab = .procs
+            popoverTab = layout.enabledGroupTabs.first ?? .procs
         } else {
-            sampleNow(includeConnections: popoverTab == .ports, forceAll: true)
+            let includePorts = layout.needsPortsRefresh(activeGroupTab: popoverTab)
+            sampleNow(includeConnections: includePorts, forceAll: true)
+            if layout.contains(.toolHideDesktopIcons) || layout.contains(.toolShowHiddenFiles) {
+                SystemToolManager.shared.refreshFinderTweaks()
+            }
+            if layout.contains(.toolSystemProxyReset) {
+                SystemToolManager.shared.refreshProxySnapshots()
+            }
         }
     }
 
@@ -427,6 +523,10 @@ final class SystemMonitor: ObservableObject {
             if isMainWindowVisible { refreshConnectionsNow() }
         case .startup:
             if startupItems.isEmpty { refreshStartupItems() }
+        case .storage:
+            refreshStorageVolumes()
+        case .uninstaller:
+            if uninstallerState.apps.isEmpty { refreshInstalledApps() }
         default:
             break
         }
@@ -475,12 +575,13 @@ final class SystemMonitor: ObservableObject {
         let anyVisible = mainVisible || popVisible
         let nav = activeNav
         let perfTab = activePerfTab
+        let popoverLayout = settings.popoverLayout
         let processPage = mainVisible && nav == .processes
-        let viewingProcesses = (popVisible && popoverTab == .procs) || processPage
+        let viewingProcesses = (popVisible && (popoverLayout.contains(.procList) || (popoverLayout.contains(.tabGroup) && popoverTab == .procs))) || processPage
         let viewingBatteryPerf = mainVisible && nav == .performance && perfTab == .battery
         let viewingThermalPerf = mainVisible && nav == .performance && perfTab == .thermal
         let viewingPerfOrProcs = popVisible || (mainVisible && (nav == .processes || nav == .performance))
-        let viewingPorts = (mainVisible && nav == .connections) || (popVisible && popoverTab == .ports)
+        let viewingPorts = (mainVisible && nav == .connections) || (popVisible && popoverLayout.needsPortsRefresh(activeGroupTab: popoverTab))
         let wantPower = settings.showMenuBarPower
         let wantCPUHeat = anyVisible || settings.showMenuBarTemp || settings.effectiveShowMenuBarIcon(
             hasTemperature: cpu.temperatureC != nil,
@@ -489,20 +590,13 @@ final class SystemMonitor: ObservableObject {
             hasPower: thermal.effectiveSystemPowerWatts != nil
         )
         let wantFans = settings.showMenuBarFan
-        let wantTemp = wantCPUHeat || wantFans || wantPower || forceAll || thermal.hasManualFanMode
+        let wantTemp = wantCPUHeat || wantFans || wantPower || forceAll || thermal.needsFanControlCheck
         let wantNet = viewingPerfOrProcs || (mainVisible && nav == .settings) || settings.showMenuBarNetwork || forceAll
-        let wantBattery = popVisible || (mainVisible && nav == .performance) || settings.showMenuBarBattery || forceAll
+        let wantBattery = popVisible || (mainVisible && (nav == .performance || nav == .toolbox)) || settings.showMenuBarBattery || SystemToolManager.shared.isChargeLimitEnabled || forceAll
         let currentSelectedPid = processPage ? selectedPid : nil
         let needsInitialProcesses = processes.isEmpty
         let existingEnergyEmpty = appEnergyState.isEmpty
         let isFirstSample = !hasCompletedInitialSample
-        let initialRunningApps: [Int32: ProcessCollector.RunningAppInfo]?
-        if !didCaptureInitialRunningApps {
-            didCaptureInitialRunningApps = true
-            initialRunningApps = ProcessCollector.snapshotRunningApps()
-        } else {
-            initialRunningApps = nil
-        }
 
         let qos: DispatchQoS = (isFirstSample || anyVisible || forceAll) ? .userInitiated : .utility
         workerQueue.async(qos: qos) { [weak self] in
@@ -526,22 +620,22 @@ final class SystemMonitor: ObservableObject {
             let publishProcesses = viewingProcesses || forceAll || needsInitialProcesses || (anyVisible && shouldRecordHistory)
 
             // 1. 始终采集的轻量核心指标（CPU + 内存，< 0.1ms）
-            var cpuSnap = self.cpuMemCollector.collectCPU()
-            let memSnap = self.cpuMemCollector.collectMemory()
+            var cpuSnap = self.sampling.cpuMemCollector.collectCPU()
+            let memSnap = self.sampling.cpuMemCollector.collectMemory()
 
             // 首次冷启动快速发布：先采集极速指标（网络 / 磁盘 / 电池，< 10ms），不等 SMC 探测与全机进程扫描即可先行点亮界面
             var earlyNetSnap: NetworkMetrics? = nil
             var earlyDiskSnap: DiskMetrics? = nil
             var earlyBatSnap: BatteryMetrics? = nil
             if isFirstSample {
-                if shouldScanNet { earlyNetSnap = self.netDiskCollector.collectNetwork() }
+                if shouldScanNet { earlyNetSnap = self.sampling.netDiskCollector.collectNetwork() }
                 if shouldScanDisk {
-                    let d = self.netDiskCollector.collectDisk()
+                    let d = self.sampling.netDiskCollector.collectDisk()
                     self.lastDiskSnap = d
                     earlyDiskSnap = d
                 }
                 if shouldScanBattery {
-                    let b = self.sensorCollector.collectBattery()
+                    let b = self.sampling.sensorCollector.collectBattery()
                     self.lastBatterySnap = b
                     self.lastBatterySampleTime = now
                     earlyBatSnap = b
@@ -558,7 +652,10 @@ final class SystemMonitor: ObservableObject {
                     self.memory = quickMem
                     if let quickNet { self.network = quickNet }
                     if let quickDisk { self.disk = quickDisk }
-                    if let quickBat { self.battery = quickBat }
+                    if let quickBat {
+                        self.battery = quickBat
+                        SystemToolManager.shared.updateBatteryTelemetry(quickBat)
+                    }
                     self.onMenuBarUpdate?()
                 }
             }
@@ -566,9 +663,9 @@ final class SystemMonitor: ObservableObject {
             // 2. 菜单栏只读取所需传感器。历史、窗口、手动风扇和强制刷新使用完整读数。
             var sampledThermal: ThermalMetrics?
             if shouldScanTemp {
-                let full = anyVisible || shouldRecordHistory || forceAll || self.lastThermalSnap.hasManualFanMode
+                let full = anyVisible || shouldRecordHistory || forceAll || self.lastThermalSnap.needsFanControlCheck
                 let scope: HardwareSensorsCollector.ThermalScope = full ? .full : .menuBar(cpu: wantCPUHeat, fans: wantFans, power: wantPower)
-                let reading = self.sensorCollector.collectTemperatures(scope: scope)
+                let reading = self.sampling.sensorCollector.collectTemperatures(scope: scope)
                 sampledThermal = reading
                 if full {
                     self.lastThermalSnap = reading
@@ -587,12 +684,12 @@ final class SystemMonitor: ObservableObject {
             cpuSnap.temperatureC = self.lastThermalSnap.cpuTemperatureC
 
             // 3. 按需采集网络（首采已在快速阶段采集时直接复用）
-            let netSnap: NetworkMetrics? = earlyNetSnap ?? (shouldScanNet ? self.netDiskCollector.collectNetwork() : nil)
+            let netSnap: NetworkMetrics? = earlyNetSnap ?? (shouldScanNet ? self.sampling.netDiskCollector.collectNetwork() : nil)
 
             // 4. 按需采集磁盘（仅窗口可见或写历史时；首采复用快速阶段快照并补齐 SMC 温度）
             var diskSnap: DiskMetrics? = nil
             if shouldScanDisk {
-                var d = earlyDiskSnap ?? self.netDiskCollector.collectDisk()
+                var d = earlyDiskSnap ?? self.sampling.netDiskCollector.collectDisk()
                 if d.smartTemperatureC == nil {
                     d.smartTemperatureC = self.lastThermalSnap.nandTemperatureC
                 }
@@ -603,7 +700,7 @@ final class SystemMonitor: ObservableObject {
             // 5. 按需采集 GPU（仅窗口可见或写历史时）
             var gpuSnap: GPUMetrics? = nil
             if shouldScanGPU {
-                var g = self.sensorCollector.collectGPU()
+                var g = self.sampling.sensorCollector.collectGPU()
                 g.temperatureC = self.lastThermalSnap.gpuTemperatureC
                 g.zoneTemperatures = self.lastThermalSnap.gpuZoneTemperatures
                 gpuSnap = g
@@ -612,7 +709,7 @@ final class SystemMonitor: ObservableObject {
             // 6. 按需采集电池（每 5 秒；首采复用快速阶段快照并补齐 SMC 温度）
             var batSnap: BatteryMetrics? = nil
             if shouldScanBattery {
-                var b = earlyBatSnap ?? self.sensorCollector.collectBattery()
+                var b = earlyBatSnap ?? self.sampling.sensorCollector.collectBattery()
                 if b.temperatureC == nil {
                     b.temperatureC = self.lastThermalSnap.batteryTemperatureC
                 }
@@ -647,10 +744,7 @@ final class SystemMonitor: ObservableObject {
             var triggeredRuleIDs: [UUID] = []
 
             if shouldScanProcesses {
-                let collected = self.processCollector.collectProcesses(
-                    includeInspectorDetails: publishProcesses,
-                    initialRunningApps: initialRunningApps
-                )
+                let collected = self.sampling.processCollector.collectProcesses(includeInspectorDetails: publishProcesses)
                 procList = collected
                 if publishProcesses {
                     groups = Self.buildAppGroups(from: collected)
@@ -667,7 +761,7 @@ final class SystemMonitor: ObservableObject {
                     for p in collected {
                         for rule in rules {
                             let key = "\(rule.id.uuidString)-\(p.pid)"
-                            if self.appliedRuleKeys.contains(key) { continue }
+                            if self.sampling.appliedRuleKeys.contains(key) { continue }
                             let pattern = rule.matchPattern.lowercased()
                             guard !pattern.isEmpty else { continue }
                             if p.name.lowercased().contains(pattern) || p.executablePath.lowercased().contains(pattern) {
@@ -681,7 +775,7 @@ final class SystemMonitor: ObservableObject {
                                     ok = ProcessCollector.setNiceValue(pid: p.pid, nice: -5)
                                 }
                                 if ok {
-                                    self.appliedRuleKeys.insert(key)
+                                    self.sampling.appliedRuleKeys.insert(key)
                                     triggeredRuleIDs.append(rule.id)
                                 }
                             }
@@ -693,7 +787,7 @@ final class SystemMonitor: ObservableObject {
             // 8. 仅当用户正在看端口页面或手动刷新时，才扫描全机 Socket 端口
             var portScan: PortScanResult?
             if shouldScanConnections, let procList {
-                portScan = self.portLockScanner.scanConnections(processes: procList)
+                portScan = self.sampling.portLockScanner.scanConnections(processes: procList)
                 self.lastConnectionsScanTime = now
             }
 
@@ -702,7 +796,7 @@ final class SystemMonitor: ObservableObject {
             if let selPid = currentSelectedPid,
                (forceAll || self.lastSelectedPidPortScanTime == 0 || (now - self.lastSelectedPidPortScanTime) >= 2.0) {
                 let procName = procList?.first(where: { $0.pid == selPid })?.name ?? "PID \(selPid)"
-                selectedPorts = self.portLockScanner.scanConnections(forPid: selPid, processName: procName)
+                selectedPorts = self.sampling.portLockScanner.scanConnections(forPid: selPid, processName: procName)
                 self.lastSelectedPidPortScanTime = now
             }
 
@@ -738,6 +832,7 @@ final class SystemMonitor: ObservableObject {
                 if let gpuSnap { self.gpu = gpuSnap }
                 if let batSnap {
                     self.battery = batSnap
+                    SystemToolManager.shared.updateBatteryTelemetry(batSnap)
                     if self.timer != nil { self.scheduleTimer() }
                 }
                 self.thermal = thermalSnap
@@ -793,7 +888,10 @@ final class SystemMonitor: ObservableObject {
                 }
                 if let pending = self.pendingRefresh {
                     self.pendingRefresh = nil
-                    self.sampleNow(includeConnections: pending.connections, forceAll: pending.forceAll)
+                    let needsConnections = pending.connections && portScan == nil
+                    if needsConnections || pending.forceAll {
+                        self.sampleNow(includeConnections: needsConnections, forceAll: pending.forceAll)
+                    }
                 }
             }
         }
@@ -804,7 +902,7 @@ final class SystemMonitor: ObservableObject {
         let procName = processes.first(where: { $0.pid == pid })?.name ?? "PID \(pid)"
         workerQueue.async { [weak self] in
             guard let self else { return }
-            let found = self.portLockScanner.scanConnections(forPid: pid, processName: procName)
+            let found = self.sampling.portLockScanner.scanConnections(forPid: pid, processName: procName)
             self.lastSelectedPidPortScanTime = Date().timeIntervalSinceReferenceDate
             Task { @MainActor in
                 if self.selectedPid == pid {
@@ -837,6 +935,631 @@ final class SystemMonitor: ObservableObject {
 
     // MARK: - Actions
 
+    func openFileLocksForPath(_ path: String) {
+        selectNav(.fileLocks)
+        scanFileLocks(for: path)
+    }
+
+    // MARK: - App Uninstaller Actions
+
+    func openAppUninstaller(forBundlePath path: String) {
+        let norm = StorageActionService.normalizedPath(path)
+        if let existing = uninstallerState.apps.first(where: { $0.bundlePath == norm }) {
+            selectAppForUninstall(existing)
+        } else {
+            pendingAppPath = norm
+            refreshInstalledApps()
+        }
+        selectNav(.uninstaller)
+    }
+
+    func refreshInstalledApps() {
+        guard !uninstallerState.isLoadingApps, !uninstallerState.isExecutingUninstall else { return }
+        appSizeTask?.cancel()
+        uninstallPlanTask?.cancel()
+        uninstallerState.isLoadingApps = true
+        uninstallerState.isLoadingPlan = false
+        uninstallerState.currentPlan = nil
+        Task.detached(priority: .userInitiated) { [weak self, uninstallerService] in
+            let apps = uninstallerService.discoverInstalledApps()
+            await self?.publishInstalledApps(apps)
+        }
+    }
+
+    private func publishInstalledApps(_ apps: [InstalledAppInfo]) {
+        uninstallerState.apps = apps
+        uninstallerState.isLoadingApps = false
+        let target = pendingAppPath ?? uninstallerState.selectedAppPath
+        let explicitSelection = pendingAppPath != nil
+        pendingAppPath = nil
+        if let target, let matched = apps.first(where: { $0.bundlePath == target }) {
+            selectAppForUninstall(matched)
+        } else if !explicitSelection, let first = apps.first {
+            selectAppForUninstall(first)
+        } else {
+            uninstallerState.selectedAppPath = nil
+            uninstallerState.currentPlan = nil
+            if explicitSelection {
+                showToast(L10n.t("未找到指定应用，请检查路径", "The selected application was not found"))
+            }
+        }
+        let selectedPath = uninstallerState.selectedAppPath
+        appSizeTask = Task.detached(priority: .utility) { [weak self] in
+            let paths = apps.map(\.bundlePath)
+            for path in paths.filter({ $0 == selectedPath }) + paths.filter({ $0 != selectedPath }) {
+                guard !Task.isCancelled else { return }
+                let size = AppUninstallerService.calculateAllocatedSize(atPath: path)
+                await self?.publishAppSize(size, path: path)
+            }
+        }
+    }
+
+    private func publishAppSize(_ size: UInt64, path: String) {
+        guard !Task.isCancelled, let i = uninstallerState.apps.firstIndex(where: { $0.bundlePath == path }) else { return }
+        var app = uninstallerState.apps[i]
+        app.bundleSizeBytes = size
+        app.hasMeasuredSize = true
+        uninstallerState.apps[i] = app
+        if var plan = uninstallerState.currentPlan, plan.app.bundlePath == path {
+            plan.updateAppSize(from: app)
+            uninstallerState.currentPlan = plan
+        }
+    }
+
+    func selectAppForUninstall(_ app: InstalledAppInfo) {
+        guard !uninstallerState.isExecutingUninstall else { return }
+        if uninstallerState.isLoadingApps {
+            pendingAppPath = app.bundlePath
+            return
+        }
+        uninstallPlanTask?.cancel()
+        if uninstallerState.selectedAppPath != app.bundlePath { uninstallerState.lastReport = nil }
+        uninstallerState.selectedAppPath = app.bundlePath
+        uninstallerState.currentPlan = nil
+        uninstallerState.isLoadingPlan = true
+        let apps = uninstallerState.apps
+        let cachedStartups = startupItems
+        uninstallPlanTask = Task.detached(priority: .userInitiated) { [weak self, uninstallerService] in
+            let startups = cachedStartups.isEmpty ? StartupManager().scanStartupItems() : cachedStartups
+            guard !Task.isCancelled else { return }
+            let plan = uninstallerService.buildUninstallPlan(
+                for: app, installedApps: apps,
+                processes: ProcessCollector().collectProcesses(includeInspectorDetails: false),
+                startupItems: startups
+            )
+            guard !Task.isCancelled else { return }
+            await self?.publishUninstallPlan(plan, startups: startups)
+        }
+    }
+
+    private func publishUninstallPlan(_ result: AppUninstallPlan, startups: [StartupItem]) {
+        guard !Task.isCancelled, uninstallerState.selectedAppPath == result.app.bundlePath else { return }
+        var plan = result
+        if let app = uninstallerState.apps.first(where: { $0.bundlePath == plan.app.bundlePath }) {
+            plan.updateAppSize(from: app)
+        }
+        uninstallerState.currentPlan = plan
+        uninstallerState.isLoadingPlan = false
+        if startupItems.isEmpty && !startups.isEmpty { startupItems = startups }
+    }
+
+    func toggleUninstallRemnantSelection(path: String) {
+        guard var plan = uninstallerState.currentPlan else { return }
+        guard let idx = plan.remnants.firstIndex(where: { $0.path == path }) else { return }
+        plan.remnants[idx].isSelected.toggle()
+        uninstallerState.currentPlan = plan
+    }
+
+    func setAllUninstallRemnantsSelected(_ selected: Bool) {
+        guard var plan = uninstallerState.currentPlan else { return }
+        for idx in plan.remnants.indices {
+            if selected && plan.remnants[idx].needsReview {
+                continue
+            }
+            plan.remnants[idx].isSelected = selected
+        }
+        uninstallerState.currentPlan = plan
+    }
+
+    func executeUninstallCurrentPlan(quitRunningProcesses: Bool = true) {
+        guard let plan = uninstallerState.currentPlan, plan.app.canUninstall, plan.app.hasMeasuredSize,
+              plan.app.bundlePath == uninstallerState.selectedAppPath, !uninstallerState.isLoadingApps else { return }
+        guard !uninstallerState.isExecutingUninstall else { return }
+
+        let selectedItems = plan.remnants.filter(\.isSelected)
+        guard !selectedItems.isEmpty else { return }
+
+        uninstallerState.isExecutingUninstall = true
+        uninstallerState.lastReport = nil
+
+        let mountPaths = (storageState.volumes.isEmpty ? disk.volumes : storageState.volumes).map(\.mountPath)
+        storageScanQueue.async { [weak self] in
+            guard let self else { return }
+            func stop(_ zh: String, _ en: String) {
+                Task { @MainActor in
+                    let reason = L10n.t(zh, en)
+                    self.uninstallerState.isExecutingUninstall = false
+                    self.uninstallerState.lastReport = UninstallExecutionReport(
+                        removedCount: 0, freedBytes: 0, lockedPaths: [], failedItems: [(plan.app.bundlePath, reason)]
+                    )
+                    self.showToast(L10n.t("卸载已停止，请刷新后重试", "Uninstall stopped. Refresh and retry.") + " · " + reason)
+                }
+            }
+            guard let current = self.uninstallerService.inspectAppBundle(at: plan.app.bundlePath),
+                  current.canUninstall, current.bundleIdentifier == plan.app.bundleIdentifier,
+                  current.lastModifiedDate == plan.app.lastModifiedDate else {
+                return stop("应用已变更", "Application changed")
+            }
+            func running() -> [ProcessCollector.ProcessIdentity]? {
+                let processes = ProcessCollector().collectProcesses(includeInspectorDetails: false)
+                guard !processes.isEmpty else { return nil }
+                return AppUninstallerService.runningProcesses(for: plan.app, in: processes)
+            }
+            guard let live = running(), AppUninstallerService.canQuit(live, confirmed: plan.runningProcesses),
+                  live.isEmpty || quitRunningProcesses else { return stop("关联进程已变更", "Running processes changed") }
+            for process in live {
+                guard ProcessCollector.isProcessAlive(pid: process.pid, expectedStartTimeKey: process.startTimeKey) else { continue }
+                if let app = NSRunningApplication(processIdentifier: process.pid) {
+                    guard ProcessCollector.isProcessAlive(pid: process.pid, expectedStartTimeKey: process.startTimeKey),
+                          app.terminate() else { return stop("应用拒绝退出", "Quit request refused") }
+                } else if Darwin.kill(process.pid, SIGTERM) != 0 && errno != ESRCH {
+                    let reason = String(cString: strerror(errno))
+                    return stop(reason, reason)
+                }
+            }
+            if !live.isEmpty {
+                let deadline = Date().addingTimeInterval(1.2)
+                while !ProcessCollector.liveSurvivors(from: live).isEmpty {
+                    guard Date() < deadline else { return stop("应用仍在运行", "Application still running") }
+                    Thread.sleep(forTimeInterval: 0.08)
+                }
+            }
+            let selectedPathSet = Set(selectedItems.map(\.path))
+            for item in plan.relatedStartupItems where item.scope == .userAgent && item.isEnabled {
+                if selectedPathSet.contains(StorageActionService.normalizedPath(item.plistPath)) {
+                    let result = self.startupManager.setUserAgentEnabled(item: item, enabled: false)
+                    guard case .stopped = result else { return stop("无法停用 \(item.label)", "Could not stop \(item.label)") }
+                }
+            }
+            guard running()?.isEmpty == true else { return stop("无法确认应用已退出", "Could not confirm application exit") }
+
+            // 3. 统一经 StorageActionService 安全移至废纸篓
+            var removedCount = 0
+            var freedBytes: UInt64 = 0
+            var lockedPaths: [String] = []
+            var failedItems: [(path: String, reason: String)] = []
+
+            for item in selectedItems {
+                let outcome = StorageActionService.moveToTrash(path: item.path, volumeMountPaths: mountPaths)
+                switch outcome {
+                case .succeeded:
+                    removedCount += 1
+                    freedBytes &+= item.sizeBytes
+                case .busyOrLocked(let p, let msg):
+                    lockedPaths.append(p)
+                    failedItems.append((p, msg))
+                case .protectedPath(_, let en):
+                    failedItems.append((item.path, en))
+                case .permissionDenied(let p, let msg):
+                    failedItems.append((p, msg))
+                case .notFound:
+                    failedItems.append((item.path, "Item no longer exists"))
+                case .failed(let msg):
+                    failedItems.append((item.path, msg))
+                }
+            }
+
+            let report = UninstallExecutionReport(
+                removedCount: removedCount,
+                freedBytes: freedBytes,
+                lockedPaths: lockedPaths,
+                failedItems: failedItems
+            )
+
+            Task { @MainActor in
+                self.uninstallerState.isExecutingUninstall = false
+                self.uninstallerState.lastReport = report
+                if failedItems.isEmpty {
+                    self.showToast(L10n.t(
+                        "已将「\(plan.app.name)」及 \(removedCount) 项移至废纸篓（释放 \(ByteFormat.memory(freedBytes))）",
+                        "Moved \"\(plan.app.name)\" (\(removedCount) items, \(ByteFormat.memory(freedBytes))) to Trash"
+                    ))
+                } else {
+                    self.showToast(L10n.t(
+                        "已移除 \(removedCount) 项，另有 \(failedItems.count) 项未能移至废纸篓",
+                        "Removed \(removedCount) items; \(failedItems.count) could not be moved to Trash"
+                    ))
+                }
+                if failedItems.isEmpty { self.uninstallerState.selectedAppPath = nil }
+                self.refreshInstalledApps()
+                self.refreshStartupItems()
+                self.refreshStorageVolumes()
+            }
+        }
+    }
+
+    func scanOrphanAppRemnants() {
+        guard !uninstallerState.isScanningOrphans else { return }
+        uninstallerState.isScanningOrphans = true
+        let knownApps = uninstallerState.apps
+        let currentProcs = processes
+        let cachedStartups = startupItems
+
+        storageScanQueue.async { [weak self] in
+            guard let self else { return }
+            let apps = knownApps.isEmpty ? self.uninstallerService.discoverInstalledApps() : knownApps
+            let startups = cachedStartups.isEmpty ? self.startupManager.scanStartupItems() : cachedStartups
+            let orphans = self.uninstallerService.scanOrphanRemnants(
+                installedApps: apps,
+                processes: currentProcs,
+                startupItems: startups
+            )
+            Task { @MainActor in
+                if self.uninstallerState.apps.isEmpty && !self.uninstallerState.isLoadingApps {
+                    self.publishInstalledApps(apps)
+                }
+                if self.startupItems.isEmpty && !startups.isEmpty {
+                    self.startupItems = startups
+                }
+                self.uninstallerState.orphanGroups = orphans
+                self.uninstallerState.isScanningOrphans = false
+                self.showToast(L10n.t(
+                    "孤儿残留扫描完成：发现 \(orphans.count) 组疑似已卸载应用数据",
+                    "Orphan scan complete: found \(orphans.count) leftover app groups"
+                ))
+            }
+        }
+    }
+
+    func trashOrphanGroup(_ group: OrphanRemnantGroup) {
+        let mountPaths = (storageState.volumes.isEmpty ? disk.volumes : storageState.volumes).map(\.mountPath)
+        var removedCount = 0
+        var freedBytes: UInt64 = 0
+        var failedCount = 0
+
+        for item in group.items {
+            let outcome = StorageActionService.moveToTrash(path: item.path, volumeMountPaths: mountPaths)
+            if outcome.isSuccess {
+                removedCount += 1
+                freedBytes &+= item.sizeBytes
+            } else {
+                failedCount += 1
+            }
+        }
+
+        if failedCount == 0 {
+            uninstallerState.orphanGroups.removeAll { $0.id == group.id }
+            showToast(L10n.t(
+                "已清理「\(group.displayName)」残留（\(removedCount) 项 · \(ByteFormat.memory(freedBytes))）",
+                "Cleaned \"\(group.displayName)\" leftovers (\(removedCount) items · \(ByteFormat.memory(freedBytes)))"
+            ))
+        } else {
+            showToast(L10n.t(
+                "已移除 \(removedCount) 项，另有 \(failedCount) 项需要更高权限或正被占用",
+                "Removed \(removedCount) items; \(failedCount) require permission or are in use"
+            ))
+            scanOrphanAppRemnants()
+        }
+        refreshStorageVolumes()
+    }
+
+    // MARK: - Storage Analysis & Volume Actions
+
+    func refreshStorageVolumes() {
+        SystemPermissionCenter.shared.refresh(.fullDiskAccess)
+        workerQueue.async { [weak self] in
+            guard let self else { return }
+            let volumes = self.sampling.netDiskCollector.refreshVolumesNow()
+            Task { @MainActor in
+                self.storageState.volumes = volumes
+                if !volumes.isEmpty {
+                    self.disk.volumes = volumes
+                }
+            }
+        }
+    }
+
+    /// 返回默认的磁盘扫描目标（优先系统根卷，其次首个挂载卷，兜底 `/`）
+    func defaultStorageScanTarget() -> (path: String, displayName: String) {
+        let volumes = storageState.volumes.isEmpty ? disk.volumes : storageState.volumes
+        if let root = volumes.first(where: \.isRootVolume) ?? volumes.first {
+            return (root.mountPath, root.name)
+        }
+        let fallbackName = disk.volumeName.isEmpty ? "Macintosh HD" : disk.volumeName
+        return ("/", fallbackName)
+    }
+
+    /// 进入存储空间时预选默认系统盘，但不自动发起磁盘扫描（等用户点击「开始扫描」再执行）
+    func ensureDefaultStorageTargetSelected() {
+        if storageState.scanTargetPath.isEmpty {
+            storageState.scanTargetPath = defaultStorageScanTarget().path
+        }
+    }
+
+    /// 切换待扫描目标路径（仅更新选中态，等待用户点击扫描）
+    func selectStorageScanTarget(path rawPath: String) {
+        let normPath = StorageActionService.normalizedPath(rawPath)
+        guard !normPath.isEmpty else { return }
+        storageState.scanTargetPath = normPath
+    }
+
+    func openStorageAnalysis(for path: String, displayName: String? = nil, autoStartScan: Bool = true) {
+        selectNav(.storage)
+        let norm = StorageActionService.normalizedPath(path)
+        if autoStartScan {
+            startStorageScan(path: norm, displayName: displayName)
+        } else {
+            storageState.scanTargetPath = norm
+            refreshStorageVolumes()
+        }
+    }
+
+    func startStorageScan(path rawPath: String, displayName: String? = nil) {
+        let normPath = StorageActionService.normalizedPath(rawPath)
+        guard !normPath.isEmpty else { return }
+
+        // 取消前一次尚未结束的扫描
+        activeStorageScanToken?.cancel()
+        let token = DiskScanEngine.CancellationToken()
+        let scanID = UUID()
+        activeStorageScanToken = token
+        activeStorageScanID = scanID
+
+        storageState.scanTargetPath = normPath
+        storageState.isScanning = true
+        storageState.isRescanningSubtree = false
+        storageState.lastLockedErrorPath = nil
+        storageState.lastActionError = nil
+        SystemPermissionCenter.shared.refresh(.fullDiskAccess)
+        storageState.progress = DiskScanProgress(
+            rootPath: normPath,
+            scannedBytes: 0,
+            scannedFiles: 0,
+            scannedDirectories: 0,
+            skippedProtectedDirs: 0,
+            currentPath: normPath,
+            elapsedSeconds: 0
+        )
+
+        let resolvedName: String? = displayName
+            ?? storageState.volumes.first(where: { $0.mountPath == normPath })?.name
+
+        storageScanQueue.async { [weak self] in
+            guard let self else { return }
+            let result = self.diskScanEngine.scan(
+                rootPath: normPath,
+                displayName: resolvedName,
+                token: token
+            ) { [weak self] progress in
+                Task { @MainActor in
+                    guard let self, self.activeStorageScanID == scanID else { return }
+                    self.storageState.progress = progress
+                }
+            }
+
+            Task { @MainActor in
+                guard self.activeStorageScanID == scanID else { return }
+                self.activeStorageScanToken = nil
+                self.activeStorageScanID = nil
+                defer { self.releaseHiddenStorageIfExpired() }
+                self.storageState.isScanning = false
+                self.storageState.progress = nil
+
+                if result.wasCancelled {
+                    self.showToast(L10n.t("已取消空间扫描", "Storage scan cancelled"))
+                } else {
+                    self.storageState.result = result
+                    self.storageState.currentPath = result.rootPath
+                    self.storageState.treeRevision &+= 1
+                    self.refreshStorageVolumes()
+                }
+            }
+        }
+    }
+
+    /// 局部刷新当前浏览目录：若已在某子目录内，只重扫该子目录并增量更新内存树
+    func rescanCurrentStorageDirectory() {
+        guard !storageState.isScanning, !storageState.isRescanningSubtree else { return }
+        guard let existingResult = storageState.result else {
+            if !storageState.scanTargetPath.isEmpty {
+                startStorageScan(path: storageState.scanTargetPath)
+            }
+            return
+        }
+
+        let targetPath = storageState.currentPath.isEmpty ? existingResult.rootPath : storageState.currentPath
+        if targetPath == existingResult.rootPath {
+            startStorageScan(path: targetPath)
+            return
+        }
+
+        let token = DiskScanEngine.CancellationToken()
+        let scanID = UUID()
+        activeStorageScanToken = token
+        activeStorageScanID = scanID
+        storageState.isRescanningSubtree = true
+        storageState.lastLockedErrorPath = nil
+        storageState.lastActionError = nil
+
+        storageScanQueue.async { [weak self] in
+            guard let self else { return }
+            let subResult = self.diskScanEngine.scan(rootPath: targetPath, token: token)
+            Task { @MainActor in
+                guard self.activeStorageScanID == scanID else { return }
+                self.activeStorageScanToken = nil
+                self.activeStorageScanID = nil
+                defer { self.releaseHiddenStorageIfExpired() }
+                self.storageState.isRescanningSubtree = false
+                guard !subResult.wasCancelled, let currentResult = self.storageState.result else { return }
+
+                currentResult.index.replaceSubtree(atPath: targetPath, with: subResult.index)
+                if let rootSummary = currentResult.index.summary(atPath: currentResult.rootPath) {
+                    var updated = currentResult
+                    updated.totalAllocatedBytes = rootSummary.allocatedBytes
+                    updated.totalFiles = rootSummary.fileCount
+                    updated.totalDirectories = rootSummary.directoryCount
+                    updated.completedAt = Date()
+                    self.storageState.result = updated
+                }
+                self.storageState.treeRevision &+= 1
+                self.refreshStorageVolumes()
+                self.showToast(L10n.t("已刷新当前目录", "Current directory refreshed"))
+            }
+        }
+    }
+
+    func cancelStorageScan() {
+        activeStorageScanToken?.cancel()
+        if storageState.isScanning || storageState.isRescanningSubtree {
+            storageState.isScanning = false
+            storageState.isRescanningSubtree = false
+            storageState.progress = nil
+        }
+    }
+
+    func trashStorageItem(at path: String) {
+        let mountPaths = (storageState.volumes.isEmpty ? disk.volumes : storageState.volumes).map(\.mountPath)
+        let outcome = StorageActionService.moveToTrash(path: path, volumeMountPaths: mountPaths)
+        switch outcome {
+        case .succeeded:
+            storageState.lastLockedErrorPath = nil
+            storageState.lastActionError = nil
+            if var currentResult = storageState.result {
+                currentResult.index.removeNode(atPath: path)
+                if let rootSummary = currentResult.index.summary(atPath: currentResult.rootPath) {
+                    currentResult.totalAllocatedBytes = rootSummary.allocatedBytes
+                    currentResult.totalFiles = rootSummary.fileCount
+                    currentResult.totalDirectories = rootSummary.directoryCount
+                }
+                storageState.result = currentResult
+                // 若被删除的是当前正停留的目录本身，自动回到上级目录
+                if StorageActionService.normalizedPath(path) == StorageActionService.normalizedPath(storageState.currentPath) {
+                    let parent = (storageState.currentPath as NSString).deletingLastPathComponent
+                    storageState.currentPath = parent.isEmpty ? currentResult.rootPath : parent
+                }
+                storageState.treeRevision &+= 1
+            }
+            refreshStorageVolumes()
+            showToast(outcome.localizedMessage)
+        case .busyOrLocked(let lockedPath, _):
+            storageState.lastLockedErrorPath = lockedPath
+            storageState.lastActionError = outcome.localizedMessage
+            showToast(outcome.localizedMessage)
+        case .protectedPath, .permissionDenied, .notFound, .failed:
+            storageState.lastLockedErrorPath = nil
+            storageState.lastActionError = outcome.localizedMessage
+            showToast(outcome.localizedMessage)
+        }
+    }
+
+    // MARK: - Storage Cleanup Actions (M4)
+
+    func scanStorageCleanup() {
+        guard !storageState.isScanningCleanup, !storageState.isExecutingCleanup else { return }
+        storageState.isScanningCleanup = true
+        storageState.lastCleanupReport = nil
+        SystemPermissionCenter.shared.refresh(.fullDiskAccess)
+
+        storageScanQueue.async { [weak self] in
+            guard let self else { return }
+            let result = self.storageCleanupService.scan()
+            Task { @MainActor in
+                self.storageState.cleanupResult = result
+                self.storageState.isScanningCleanup = false
+                self.showToast(L10n.t(
+                    "空间清理扫描完成：发现 \(result.targets.count) 项，可回收 \(ByteFormat.memory(result.totalReclaimableBytes))",
+                    "Cleanup scan complete: \(result.targets.count) items (\(ByteFormat.memory(result.totalReclaimableBytes)))"
+                ))
+            }
+        }
+    }
+
+    func toggleCleanupTargetSelection(path: String) {
+        guard var result = storageState.cleanupResult else { return }
+        result.toggleSelection(path: path)
+        storageState.cleanupResult = result
+    }
+
+    func selectSafeCleanupTargetsOnly() {
+        guard var result = storageState.cleanupResult else { return }
+        for idx in result.targets.indices {
+            result.targets[idx].isSelected = (result.targets[idx].riskLevel == .safe)
+        }
+        storageState.cleanupResult = result
+    }
+
+    func clearCleanupTargetSelection() {
+        guard var result = storageState.cleanupResult else { return }
+        for idx in result.targets.indices {
+            result.targets[idx].isSelected = false
+        }
+        storageState.cleanupResult = result
+    }
+
+    func executeStorageCleanup() {
+        guard let current = storageState.cleanupResult, !storageState.isExecutingCleanup, !storageState.isScanningCleanup else { return }
+        let selected = current.targets.filter(\.isSelected)
+        guard !selected.isEmpty else { return }
+
+        storageState.isExecutingCleanup = true
+        storageState.lastCleanupReport = nil
+        storageState.lastLockedErrorPath = nil
+        let mountPaths = (storageState.volumes.isEmpty ? disk.volumes : storageState.volumes).map(\.mountPath)
+
+        storageScanQueue.async { [weak self] in
+            guard let self else { return }
+            let report = self.storageCleanupService.execute(
+                selectedTargets: selected,
+                volumeMountPaths: mountPaths
+            )
+            let refreshed = self.storageCleanupService.scan()
+            Task { @MainActor in
+                self.storageState.isExecutingCleanup = false
+                self.storageState.lastCleanupReport = report
+                self.storageState.cleanupResult = refreshed
+                if let firstLocked = report.lockedPaths.first {
+                    self.storageState.lastLockedErrorPath = firstLocked
+                }
+                self.refreshStorageVolumes()
+
+                if !report.failedTargets.isEmpty {
+                    self.showToast(L10n.t(
+                        "\(report.failedTargets.count) 项未清理，请检查权限或重新确认扫描结果",
+                        "\(report.failedTargets.count) failed. Check permissions or review the refreshed scan."
+                    ))
+                } else if report.permanentlyFreedBytes > 0 {
+                    self.showToast(L10n.t(
+                        "已清空废纸篓，释放 \(ByteFormat.memory(report.permanentlyFreedBytes))",
+                        "Emptied Trash and freed \(ByteFormat.memory(report.permanentlyFreedBytes))"
+                    ))
+                } else if report.movedToTrashBytes > 0 {
+                    self.showToast(L10n.t(
+                        "已将 \(ByteFormat.memory(report.movedToTrashBytes)) 清理项移至废纸篓（清空废纸篓可立即释放容量）",
+                        "Moved \(ByteFormat.memory(report.movedToTrashBytes)) to Trash (empty Trash to reclaim space immediately)"
+                    ))
+                }
+            }
+        }
+    }
+
+    @discardableResult
+    func ejectDiskVolume(_ volume: DiskVolumeInfo) -> StorageActionOutcome {
+        let outcome = StorageActionService.ejectVolume(at: volume.mountPath)
+        switch outcome {
+        case .succeeded:
+            refreshStorageVolumes()
+            showToast(outcome.localizedMessage)
+        case .busyOrLocked:
+            showToast(L10n.t(
+                "卷「\(volume.name)」正被进程占用，可前往「文件占用」排查",
+                "Volume \"\(volume.name)\" is in use — inspect with File Locks"
+            ))
+        default:
+            showToast(outcome.localizedMessage)
+        }
+        return outcome
+    }
+
     func scanFileLocks(for path: String) {
         fileLockTargetPath = path
         isScanningFileLocks = true
@@ -844,8 +1567,8 @@ final class SystemMonitor: ObservableObject {
         workerQueue.async { [weak self] in
             guard let self else { return }
             // 每次文件占用扫描都实时采集最新进程列表，避免停留在文件占用页时遗漏新启动的进程
-            let freshProcs = self.processCollector.collectProcesses(includeInspectorDetails: false)
-            let scanResult = self.portLockScanner.scanFileLocks(targetPath: path, processes: freshProcs)
+            let freshProcs = self.sampling.processCollector.collectProcesses(includeInspectorDetails: false)
+            let scanResult = self.sampling.portLockScanner.scanFileLocks(targetPath: path, processes: freshProcs)
             Task { @MainActor in
                 self.fileLocks = scanResult.locks
                 self.fileLocksState.scanDiagnostics = scanResult.diagnostics
@@ -866,16 +1589,7 @@ final class SystemMonitor: ObservableObject {
     }
 
     func refreshConnectionsNow() {
-        workerQueue.async { [weak self] in
-            guard let self else { return }
-            // 进程页隐藏期间不会持续发布 processes，手动刷新必须重新枚举。
-            let procs = self.processCollector.collectProcesses(includeInspectorDetails: false)
-            let scan = self.portLockScanner.scanConnections(processes: procs)
-            self.lastConnectionsScanTime = Date().timeIntervalSinceReferenceDate
-            Task { @MainActor in
-                self.connectionsState.scan = scan
-            }
-        }
+        sampleNow(includeConnections: true)
     }
 
     func refreshStartupItems() {
@@ -1669,7 +2383,7 @@ final class SystemMonitor: ObservableObject {
         workerQueue.async { [weak self] in
             guard let self else { return }
             // 先推进一次基线采样，确保所有当前存活进程都已登记进 seenEnergyPids
-            let baseline = self.processCollector.collectProcesses(includeInspectorDetails: false)
+            let baseline = self.sampling.processCollector.collectProcesses(includeInspectorDetails: false)
             self.appEnergyTotalNj.removeAll()
             self.appEnergySmoothedWatts.removeAll()
             self.appEnergyMeta.removeAll()

@@ -17,6 +17,8 @@ struct MainShellView: View {
                 monitor: monitor,
                 navigation: monitor.navigation,
                 connectionsState: monitor.connectionsState,
+                storageState: monitor.storageState,
+                toolManager: SystemToolManager.shared,
                 settings: settings,
                 updateManager: AppUpdateManager.shared
             )
@@ -42,13 +44,21 @@ struct MainShellView: View {
                 .ignoresSafeArea()
 
             VStack(spacing: 0) {
-                // 统一顶栏（与左侧交通灯等高对齐）
+                // 统一顶栏（与左侧交通灯等高对齐，右侧承接全局活跃状态胶囊）
                 HStack(spacing: 10) {
                     Text(navigation.activeNav.localizedTitle)
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(.primary)
 
                     Spacer()
+
+                    GlobalTopBarStatusCluster(
+                        storageState: monitor.storageState,
+                        toolManager: SystemToolManager.shared,
+                        activeNav: navigation.activeNav,
+                        onOpenStorage: { monitor.selectNav(.storage) },
+                        onOpenToolbox: { monitor.selectNav(.toolbox) }
+                    )
                 }
                 .padding(.horizontal, 16)
                 .frame(height: 40)
@@ -67,12 +77,18 @@ struct MainShellView: View {
                         ConnectionsView(monitor: monitor)
                     case .fileLocks:
                         FileLocksView(monitor: monitor)
+                    case .storage:
+                        StorageView(monitor: monitor)
+                    case .uninstaller:
+                        AppUninstallerView(monitor: monitor)
                     case .history:
                         HistoryView(monitor: monitor)
                     case .startup:
                         StartupView(monitor: monitor)
                     case .rules:
                         RulesView(monitor: monitor, settings: settings)
+                    case .toolbox:
+                        ToolboxView(monitor: monitor, toolManager: SystemToolManager.shared)
                     case .settings:
                         SettingsView(monitor: monitor, settings: settings)
                     }
@@ -105,6 +121,8 @@ private struct MainSidebarRailView: View {
     @ObservedObject var monitor: SystemMonitor
     @ObservedObject var navigation: SystemMonitor.NavigationState
     @ObservedObject var connectionsState: SystemMonitor.ConnectionsState
+    @ObservedObject var storageState: SystemMonitor.StorageState
+    @ObservedObject var toolManager: SystemToolManager
     @ObservedObject var settings: AppSettings
     @ObservedObject var updateManager: AppUpdateManager
 
@@ -119,8 +137,8 @@ private struct MainSidebarRailView: View {
     private var navSections: [NavSection] {
         [
             NavSection(id: "monitor", title: L10n.t("核心监控", "MONITOR"), tabs: [.processes, .performance, .history]),
-            NavSection(id: "inspect", title: L10n.t("系统排查", "DIAGNOSTICS"), tabs: [.connections, .fileLocks, .startup, .rules]),
-            NavSection(id: "prefs", title: L10n.t("偏好", "PREFERENCES"), tabs: [.settings])
+            NavSection(id: "inspect", title: L10n.t("系统排查", "DIAGNOSTICS"), tabs: [.connections, .fileLocks]),
+            NavSection(id: "manage", title: L10n.t("治理与工具", "MANAGE & TOOLS"), tabs: [.storage, .uninstaller, .startup, .rules, .toolbox])
         ]
     }
 
@@ -181,6 +199,16 @@ private struct MainSidebarRailView: View {
             Rectangle()
                 .fill(TarsierPalette.hairline)
                 .frame(height: 1)
+
+            // 固定底部「设置」入口（省去独立偏好分组，保持侧边栏清爽均衡）
+            sidebarRow(for: .settings)
+                .padding(.top, 8)
+                .padding(.bottom, 6)
+
+            Rectangle()
+                .fill(TarsierPalette.hairline.opacity(0.65))
+                .frame(height: 1)
+                .padding(.horizontal, 14)
 
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
@@ -342,9 +370,12 @@ private struct MainSidebarRailView: View {
         case .performance: return TarsierPalette.memory
         case .connections: return TarsierPalette.connections
         case .fileLocks: return TarsierPalette.disk
+        case .storage: return TarsierPalette.disk
+        case .uninstaller: return TarsierPalette.danger
         case .history: return TarsierPalette.network
         case .startup: return TarsierPalette.battery
         case .rules: return TarsierPalette.gpu
+        case .toolbox: return TarsierPalette.thermal
         case .settings: return Color.secondary
         }
     }
@@ -357,9 +388,20 @@ private struct MainSidebarRailView: View {
             return monitor.cpu.temperatureC.map { String(format: "%.0f°C", $0) }
         case .connections:
             return connectionsState.listenPortCount > 0 ? "\(connectionsState.listenPortCount)" : nil
+        case .storage:
+            if storageState.isScanning {
+                return L10n.t("扫描中", "Scanning")
+            }
+            if let root = storageState.volumes.first(where: \.isRootVolume), root.usedPercentage >= 85 {
+                return String(format: "%.0f%%", root.usedPercentage)
+            }
+            return nil
         case .rules:
             let active = settings.automationRules.filter(\.isEnabled).count
             return active > 0 ? "\(active)" : nil
+        case .toolbox:
+            let active = toolManager.activeStatefulCount
+            return active > 0 ? L10n.t("\(active) 运行中", "\(active) Active") : nil
         case .settings:
             switch updateManager.status {
             case .downloading:
@@ -376,5 +418,153 @@ private struct MainSidebarRailView: View {
         default:
             return nil
         }
+    }
+}
+
+/// 顶栏全局活跃状态胶囊集群（独立订阅低频任务态：存储扫描、清洁键盘锁、防休眠、演示模式）
+private struct GlobalTopBarStatusCluster: View {
+    @ObservedObject var storageState: SystemMonitor.StorageState
+    @ObservedObject var toolManager: SystemToolManager
+    let activeNav: MainNavTab
+    let onOpenStorage: () -> Void
+    let onOpenToolbox: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if toolManager.isKeyboardLocked {
+                Button {
+                    toolManager.stopKeyboardLock()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "keyboard.badge.ellipsis")
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text(keyboardPillTitle)
+                            .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 10.5))
+                            .opacity(0.8)
+                    }
+                    .foregroundStyle(TarsierPalette.disk)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(TarsierPalette.disk.opacity(0.14), in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(TarsierPalette.disk.opacity(0.35), lineWidth: 0.75)
+                    )
+                }
+                .buttonStyle(.plain)
+                .help(L10n.t("点击立即解除清洁键盘锁", "Click to disable Keyboard Cleaning Lock"))
+            }
+
+            if toolManager.isKeepAwakeActive {
+                HStack(spacing: 5) {
+                    Button(action: onOpenToolbox) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "cup.and.saucer.fill")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text(keepAwakePillTitle)
+                                .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                        }
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        toolManager.stopKeepAwake()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 10.5))
+                            .opacity(0.75)
+                    }
+                    .buttonStyle(.plain)
+                    .help(L10n.t("停止防休眠", "Stop Keep Awake"))
+                }
+                .foregroundStyle(TarsierPalette.battery)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(TarsierPalette.battery.opacity(0.13), in: Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(TarsierPalette.battery.opacity(0.32), lineWidth: 0.75)
+                )
+            }
+
+            if toolManager.isDesktopIconsHidden {
+                Button {
+                    toolManager.toggleDesktopIconsHidden()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "eye.slash.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text(L10n.t("桌面已隐藏 · 恢复", "Desktop Hidden · Restore"))
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    .foregroundStyle(TarsierPalette.thermal)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(TarsierPalette.thermal.opacity(0.13), in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(TarsierPalette.thermal.opacity(0.30), lineWidth: 0.75)
+                    )
+                }
+                .buttonStyle(.plain)
+                .help(L10n.t("点击恢复显示桌面图标", "Click to restore desktop icons"))
+            }
+
+            if storageState.isScanning && activeNav != .storage {
+                Button(action: onOpenStorage) {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.mini)
+                        if let progress = storageState.progress {
+                            Text(L10n.t(
+                                "存储扫描中 · \(ByteFormat.memory(progress.scannedBytes))",
+                                "Scanning · \(ByteFormat.memory(progress.scannedBytes))"
+                            ))
+                            .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(TarsierPalette.disk)
+                        } else {
+                            Text(L10n.t("存储扫描中", "Scanning Storage"))
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(TarsierPalette.disk)
+                        }
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(TarsierPalette.disk.opacity(0.12), in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(TarsierPalette.disk.opacity(0.28), lineWidth: 0.75)
+                    )
+                }
+                .buttonStyle(.plain)
+                .help(L10n.t("点击查看存储空间扫描进度", "Click to view Storage scan progress"))
+            }
+        }
+    }
+
+    private var keyboardPillTitle: String {
+        if let rem = toolManager.keyboardRemainingSeconds {
+            return L10n.t("键盘已锁 \(formatShortTimer(rem))", "Keys Locked \(formatShortTimer(rem))")
+        }
+        return L10n.t("键盘已锁 · 解锁", "Keys Locked · Unlock")
+    }
+
+    private var keepAwakePillTitle: String {
+        if let rem = toolManager.keepAwakeRemainingSeconds {
+            return L10n.t("防休眠 \(formatShortTimer(rem))", "Awake \(formatShortTimer(rem))")
+        }
+        return L10n.t("防休眠", "Keep Awake")
+    }
+
+    private func formatShortTimer(_ totalSeconds: Int) -> String {
+        let h = totalSeconds / 3600
+        let m = (totalSeconds % 3600) / 60
+        let s = totalSeconds % 60
+        if h > 0 {
+            return String(format: "%d:%02d:%02d", h, m, s)
+        }
+        return String(format: "%d:%02d", m, s)
     }
 }
