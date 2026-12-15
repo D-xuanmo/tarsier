@@ -42,7 +42,7 @@ enum StartupActionResult: Sendable {
     }
 }
 
-final class StartupManager {
+final class StartupManager: Sendable {
 
     func scanStartupItems() -> [StartupItem] {
         let fm = FileManager.default
