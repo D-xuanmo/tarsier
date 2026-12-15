@@ -46,6 +46,8 @@ final class TarsierAppDelegate: NSObject, NSApplicationDelegate {
         }
         monitor.advisor.feedback = { [weak monitor] message in monitor?.showToast(message) }
         monitor.advisor.refresh = { [weak monitor] in monitor?.sampleNow(forceAll: true) }
+        SystemToolManager.shared.onToast = { [weak monitor] message in monitor?.showToast(message) }
+        SystemToolManager.shared.bootstrapChargeLimit()
         // 首次启动时等待首帧完整采样就绪后再展开浮窗（并保留短超时兜底），避免弹出全 0 空白界面
         monitor.onInitialSampleComplete = { [weak self] in
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
@@ -78,10 +80,13 @@ final class TarsierAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        // 安装更新之前已经确认过温控。安装过程中仅接受更新器发起的重启。
+        // 安装更新或权限重启之前已经确认过温控，避免重复弹出确认框。
         let updater = AppUpdateManager.shared
         if updater.isInstalling {
             return updater.isRelaunching ? .terminateNow : .terminateCancel
+        }
+        if SystemPermissionCenter.shared.isRelaunching {
+            return .terminateNow
         }
         return Self.confirmFanControlBeforeQuit()
     }
@@ -154,6 +159,8 @@ final class TarsierAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        PermissionDragGuideWindowController.shared.close()
+        SystemToolManager.shared.cleanupOnAppTerminate()
         SystemMonitor.shared.advisor.stop()
         SystemMonitor.shared.stop()
     }
