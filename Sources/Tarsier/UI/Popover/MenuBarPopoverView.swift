@@ -360,6 +360,7 @@ struct MenuBarPopoverView: View {
                         Spacer(minLength: 0)
                     }
                 }
+                .fixedSize(horizontal: false, vertical: true)
             }
         }
     }

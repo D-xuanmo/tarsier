@@ -492,31 +492,31 @@ private struct PopoverEditorCanvasPreview: View {
                 .frame(height: 150)
                 .padding(12)
             } else {
-                ZStack(alignment: .topLeading) {
-                    VStack(alignment: .leading, spacing: PopoverLayoutConfig.gridSpacing) {
-                        ForEach(rows) { row in
-                            HStack(alignment: .top, spacing: PopoverLayoutConfig.gridSpacing) {
-                                ForEach(row.items) { rowItem in
-                                    let width = PopoverBentoGridMath.itemWidth(
-                                        span: rowItem.renderSpan,
-                                        totalWidth: innerWidth
-                                    )
-                                    editableCardContainer(rowItem: rowItem)
-                                        .frame(width: width)
-                                }
-                                if row.remainingColumns > 0 {
-                                    let remWidth = PopoverBentoGridMath.itemWidth(
-                                        span: row.remainingColumns,
-                                        totalWidth: innerWidth
-                                    )
-                                    emptyRemainingSlot(columns: row.remainingColumns)
-                                        .frame(width: remWidth)
-                                }
+                VStack(alignment: .leading, spacing: PopoverLayoutConfig.gridSpacing) {
+                    ForEach(rows) { row in
+                        HStack(alignment: .top, spacing: PopoverLayoutConfig.gridSpacing) {
+                            ForEach(row.items) { rowItem in
+                                let width = PopoverBentoGridMath.itemWidth(
+                                    span: rowItem.renderSpan,
+                                    totalWidth: innerWidth
+                                )
+                                editableCardContainer(rowItem: rowItem)
+                                    .frame(width: width)
+                            }
+                            if row.remainingColumns > 0 {
+                                let remWidth = PopoverBentoGridMath.itemWidth(
+                                    span: row.remainingColumns,
+                                    totalWidth: innerWidth
+                                )
+                                emptyRemainingSlot(columns: row.remainingColumns)
+                                    .frame(width: remWidth)
                             }
                         }
+                        .fixedSize(horizontal: false, vertical: true)
                     }
-                    .padding(PopoverLayoutConfig.canvasHorizontalPadding)
-
+                }
+                .padding(PopoverLayoutConfig.canvasHorizontalPadding)
+                .overlay(alignment: .topLeading) {
                     if let dragging = draggingKind, dragCardSize.width > 0 {
                         let dragSpan = activeLayout.widgets.first(where: { $0.kind == dragging })?.span ?? dragging.defaultSpan
                         editorCardBody(kind: dragging, span: dragSpan)
@@ -577,99 +577,97 @@ private struct PopoverEditorCanvasPreview: View {
         let isResizing = resizingKind == kind
         let isHovered = hoveredKind == kind && draggingKind == nil && resizingKind == nil
 
-        return ZStack(alignment: .topTrailing) {
-            editorCardBody(kind: kind, span: span)
-                .allowsHitTesting(false)
-                .opacity(isPlaceholder ? 0.22 : 1.0)
-                .overlay(
+        return editorCardBody(kind: kind, span: span)
+            .allowsHitTesting(false)
+            .opacity(isPlaceholder ? 0.22 : 1.0)
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(
+                        isResizing
+                            ? TarsierPalette.accent
+                            : (isHovered ? TarsierPalette.accent.opacity(0.55) : Color.clear),
+                        lineWidth: isResizing ? 1.5 : 1.0
+                    )
+            )
+            .overlay {
+                if isPlaceholder {
                     RoundedRectangle(cornerRadius: 11, style: .continuous)
                         .strokeBorder(
-                            isResizing
-                                ? TarsierPalette.accent
-                                : (isHovered ? TarsierPalette.accent.opacity(0.55) : Color.clear),
-                            lineWidth: isResizing ? 1.5 : 1.0
+                            TarsierPalette.accent.opacity(0.68),
+                            style: StrokeStyle(lineWidth: 1.25, dash: [5, 3])
                         )
-                )
-                .overlay {
-                    if isPlaceholder {
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .strokeBorder(
-                                TarsierPalette.accent.opacity(0.68),
-                                style: StrokeStyle(lineWidth: 1.25, dash: [5, 3])
-                            )
-                    }
                 }
+            }
+            .overlay(alignment: .trailing) {
+                if kind.isResizable && !isPlaceholder {
+                    rightEdgeResizeHandle(kind: kind, currentSpan: span, visible: isHovered || isResizing)
+                }
+            }
+            .overlay(alignment: .topTrailing) {
+                if isHovered || isResizing {
+                    HStack(spacing: 3) {
+                        if kind.isResizable {
+                            Button {
+                                withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) {
+                                    settings.popoverLayout.cycleSpan(for: kind)
+                                }
+                            } label: {
+                                Text(kind.localizedSpanTag(for: span))
+                                    .font(.system(size: 9.5, weight: .semibold).monospacedDigit())
+                                    .foregroundStyle(isResizing ? Color.white : TarsierPalette.accent)
+                                    .padding(.horizontal, 5.5)
+                                    .padding(.vertical, 2)
+                                    .background(
+                                        isResizing ? TarsierPalette.accentSolid : TarsierPalette.cardBackground,
+                                        in: Capsule()
+                                    )
+                                    .overlay(
+                                        Capsule().strokeBorder(TarsierPalette.accent.opacity(0.4), lineWidth: 0.75)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .help(L10n.t("点击切换宽度，或拖动右侧边缘调整", "Click to cycle width or drag right edge"))
+                        }
 
-            if isHovered || isResizing {
-                HStack(spacing: 3) {
-                    if kind.isResizable {
                         Button {
                             withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) {
-                                settings.popoverLayout.cycleSpan(for: kind)
+                                settings.popoverLayout.removeWidget(kind)
                             }
                         } label: {
-                            Text(kind.localizedSpanTag(for: span))
-                                .font(.system(size: 9.5, weight: .semibold).monospacedDigit())
-                                .foregroundStyle(isResizing ? Color.white : TarsierPalette.accent)
-                                .padding(.horizontal, 5.5)
-                                .padding(.vertical, 2)
-                                .background(
-                                    isResizing ? TarsierPalette.accentSolid : TarsierPalette.cardBackground,
-                                    in: Capsule()
-                                )
+                            Image(systemName: "xmark")
+                                .font(.system(size: 8.5, weight: .bold))
+                                .foregroundStyle(TarsierPalette.danger)
+                                .frame(width: 17, height: 17)
+                                .background(TarsierPalette.cardBackground, in: Circle())
                                 .overlay(
-                                    Capsule().strokeBorder(TarsierPalette.accent.opacity(0.4), lineWidth: 0.75)
+                                    Circle().strokeBorder(TarsierPalette.dangerPillBorder, lineWidth: 0.75)
                                 )
                         }
                         .buttonStyle(.plain)
-                        .help(L10n.t("点击切换宽度，或拖动右侧边缘调整", "Click to cycle width or drag right edge"))
+                        .help(L10n.t("移出画布", "Remove from popover"))
                     }
-
-                    Button {
-                        withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) {
-                            settings.popoverLayout.removeWidget(kind)
-                        }
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 8.5, weight: .bold))
-                            .foregroundStyle(TarsierPalette.danger)
-                            .frame(width: 17, height: 17)
-                            .background(TarsierPalette.cardBackground, in: Circle())
-                            .overlay(
-                                Circle().strokeBorder(TarsierPalette.dangerPillBorder, lineWidth: 0.75)
-                            )
-                    }
-                    .buttonStyle(.plain)
-                    .help(L10n.t("移出画布", "Remove from popover"))
+                    .padding(4)
+                    .shadow(color: .black.opacity(0.14), radius: 3, y: 1)
                 }
-                .padding(4)
-                .shadow(color: .black.opacity(0.14), radius: 3, y: 1)
-                .zIndex(5)
             }
-
-            if kind.isResizable && !isPlaceholder {
-                rightEdgeResizeHandle(kind: kind, currentSpan: span, visible: isHovered || isResizing)
-                    .zIndex(6)
+            .background(
+                GeometryReader { geo in
+                    Color.clear.preference(
+                        key: PopoverEditorFramePreferenceKey.self,
+                        value: [kind: geo.frame(in: .named("popoverBentoEditor"))]
+                    )
+                }
+            )
+            .zIndex(isResizing ? 30 : 1)
+            .contentShape(Rectangle())
+            .onHover { hovering in
+                guard draggingKind == nil && resizingKind == nil else { return }
+                if hovering {
+                    hoveredKind = kind
+                } else if hoveredKind == kind {
+                    hoveredKind = nil
+                }
             }
-        }
-        .background(
-            GeometryReader { geo in
-                Color.clear.preference(
-                    key: PopoverEditorFramePreferenceKey.self,
-                    value: [kind: geo.frame(in: .named("popoverBentoEditor"))]
-                )
-            }
-        )
-        .zIndex(isResizing ? 30 : 1)
-        .contentShape(Rectangle())
-        .onHover { hovering in
-            guard draggingKind == nil && resizingKind == nil else { return }
-            if hovering {
-                hoveredKind = kind
-            } else if hoveredKind == kind {
-                hoveredKind = nil
-            }
-        }
     }
 
     private var canvasReorderDragGesture: some Gesture {
@@ -727,63 +725,60 @@ private struct PopoverEditorCanvasPreview: View {
     }
 
     private func rightEdgeResizeHandle(kind: PopoverWidgetKind, currentSpan: Int, visible: Bool) -> some View {
-        HStack {
-            Spacer(minLength: 0)
-            ZStack {
-                Color.clear.frame(width: 12)
-                Capsule()
-                    .fill(resizingKind == kind ? TarsierPalette.accent : TarsierPalette.accent.opacity(visible ? 0.72 : 0.0))
-                    .frame(width: 3, height: 22)
-            }
-            .frame(maxHeight: .infinity)
-            .contentShape(Rectangle())
-            .onHover { hovering in
-                if hovering && !isResizeCursorPushed {
-                    NSCursor.resizeLeftRight.push()
-                    isResizeCursorPushed = true
-                } else if !hovering && isResizeCursorPushed && resizingKind == nil {
-                    NSCursor.pop()
-                    isResizeCursorPushed = false
-                }
-            }
-            .onTapGesture(count: 2) {
-                withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) {
-                    settings.popoverLayout.cycleSpan(for: kind)
-                }
-            }
-            .highPriorityGesture(
-                DragGesture(minimumDistance: 2, coordinateSpace: .named("popoverBentoEditor"))
-                    .onChanged { value in
-                        if resizingKind == nil {
-                            draftLayout = settings.popoverLayout
-                            resizingKind = kind
-                            resizingCardMinX = frameBox.rects[kind]?.minX ?? PopoverLayoutConfig.canvasHorizontalPadding
-                        }
-                        guard resizingKind == kind else { return }
-                        let colStep = innerWidth / CGFloat(PopoverLayoutConfig.gridColumnCount)
-                        let desiredWidth = max(20, value.location.x - resizingCardMinX)
-                        let targetCols = Double(desiredWidth / colStep)
-                        let snapped = kind.nearestAllowedSpan(to: targetCols)
-                        let activeSpan = draftLayout.widgets.first(where: { $0.kind == kind })?.span ?? currentSpan
-                        if snapped != activeSpan {
-                            withAnimation(.interactiveSpring(response: 0.20, dampingFraction: 0.86)) {
-                                draftLayout.setSpan(snapped, for: kind)
-                            }
-                        }
-                    }
-                    .onEnded { _ in
-                        let committed = draftLayout
-                        resizingKind = nil
-                        if isResizeCursorPushed {
-                            NSCursor.pop()
-                            isResizeCursorPushed = false
-                        }
-                        if committed != settings.popoverLayout {
-                            settings.popoverLayout = committed
-                        }
-                    }
-            )
+        ZStack {
+            Color.clear.frame(width: 12)
+            Capsule()
+                .fill(resizingKind == kind ? TarsierPalette.accent : TarsierPalette.accent.opacity(visible ? 0.72 : 0.0))
+                .frame(width: 3, height: 22)
         }
+        .frame(maxHeight: .infinity)
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            if hovering && !isResizeCursorPushed {
+                NSCursor.resizeLeftRight.push()
+                isResizeCursorPushed = true
+            } else if !hovering && isResizeCursorPushed && resizingKind == nil {
+                NSCursor.pop()
+                isResizeCursorPushed = false
+            }
+        }
+        .onTapGesture(count: 2) {
+            withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) {
+                settings.popoverLayout.cycleSpan(for: kind)
+            }
+        }
+        .highPriorityGesture(
+            DragGesture(minimumDistance: 2, coordinateSpace: .named("popoverBentoEditor"))
+                .onChanged { value in
+                    if resizingKind == nil {
+                        draftLayout = settings.popoverLayout
+                        resizingKind = kind
+                        resizingCardMinX = frameBox.rects[kind]?.minX ?? PopoverLayoutConfig.canvasHorizontalPadding
+                    }
+                    guard resizingKind == kind else { return }
+                    let colStep = innerWidth / CGFloat(PopoverLayoutConfig.gridColumnCount)
+                    let desiredWidth = max(20, value.location.x - resizingCardMinX)
+                    let targetCols = Double(desiredWidth / colStep)
+                    let snapped = kind.nearestAllowedSpan(to: targetCols)
+                    let activeSpan = draftLayout.widgets.first(where: { $0.kind == kind })?.span ?? currentSpan
+                    if snapped != activeSpan {
+                        withAnimation(.interactiveSpring(response: 0.20, dampingFraction: 0.86)) {
+                            draftLayout.setSpan(snapped, for: kind)
+                        }
+                    }
+                }
+                .onEnded { _ in
+                    let committed = draftLayout
+                    resizingKind = nil
+                    if isResizeCursorPushed {
+                        NSCursor.pop()
+                        isResizeCursorPushed = false
+                    }
+                    if committed != settings.popoverLayout {
+                        settings.popoverLayout = committed
+                    }
+                }
+        )
     }
 
     // MARK: - 轻量高保真编辑器卡片渲染（零 Canvas 动画 / 零高频订阅）
