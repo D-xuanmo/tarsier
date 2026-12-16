@@ -233,4 +233,35 @@ struct SystemToolsTests {
         let timed = SystemToolCommandRunner.run("/bin/sleep", arguments: ["1"], timeout: 0.05)
         #expect(timed.exitCode == -2)
     }
+
+    @Test func keyLockHelperFreezePolicyPreservesCDHashAcrossMainAppUpdates() throws {
+        // 未安装或二进制缺失时需要释放
+        #expect(KeyLockProtocol.shouldInstallOrUpgradeHelper(installedVersion: nil, bundledVersion: "1", installedBinaryExists: false))
+        #expect(KeyLockProtocol.shouldInstallOrUpgradeHelper(installedVersion: "1", bundledVersion: "1", installedBinaryExists: false))
+        // 同版本已安装时严格不覆盖（保留 CDHash 与 macOS TCC 授权）
+        #expect(!KeyLockProtocol.shouldInstallOrUpgradeHelper(installedVersion: "1", bundledVersion: "1", installedBinaryExists: true))
+        #expect(!KeyLockProtocol.shouldInstallOrUpgradeHelper(installedVersion: "2", bundledVersion: "1", installedBinaryExists: true))
+        // 仅当独立助手版本明确递增时才升级替换
+        #expect(KeyLockProtocol.shouldInstallOrUpgradeHelper(installedVersion: "1", bundledVersion: "2", installedBinaryExists: true))
+
+        // 命令与状态载荷 JSON 往返一致
+        let cmd = KeyLockCommandPayload(action: .lock, durationSeconds: 60, languageCode: "zh", appearance: "dark", requestID: "req-1", timestamp: 1234)
+        let decodedCmd = try JSONDecoder().decode(KeyLockCommandPayload.self, from: JSONEncoder().encode(cmd))
+        #expect(decodedCmd == cmd)
+
+        let state = KeyLockStatePayload(
+            isLocked: true,
+            blockedKeyCount: 5,
+            expiresAtEpoch: 9999,
+            accessibilityGranted: true,
+            inputMonitoringGranted: false,
+            helperPID: 4321,
+            helperVersion: "1",
+            lastRequestID: "req-1",
+            lastError: nil,
+            updatedAtEpoch: 1235
+        )
+        let decodedState = try JSONDecoder().decode(KeyLockStatePayload.self, from: JSONEncoder().encode(state))
+        #expect(decodedState == state)
+    }
 }

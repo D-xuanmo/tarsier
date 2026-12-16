@@ -708,8 +708,8 @@ struct ToolboxView: View {
                         .foregroundStyle(TarsierPalette.warning)
 
                     Text(L10n.t(
-                        "需要辅助功能权限（若已打开仍无效，请先点重置或在设置中点「−」移除后重新「+」添加）",
-                        "Needs Accessibility (if already ON after rebuild, reset or remove with '−' and re-add)"
+                        "需为「Tarsier 键盘锁」授权辅助功能（仅需授权一次，后续更新 Tarsier 主程序无需重新授权）",
+                        "Grant Accessibility to Tarsier KeyLock once — preserved across future Tarsier updates"
                     ))
                     .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)

@@ -76,6 +76,10 @@ final class SystemToolManager: ObservableObject {
         keyboardLockService.onStateChange = { [weak self] in
             self?.syncKeyboardLockState()
         }
+        keyboardLockService.onAsyncOutcome = { [weak self] outcome in
+            self?.syncKeyboardLockState()
+            self?.handleOutcome(outcome, for: .keyboardLock)
+        }
         chargeLimitService.onStateChange = { [weak self] in
             self?.syncChargeLimitState()
         }
@@ -207,9 +211,10 @@ final class SystemToolManager: ObservableObject {
             return
         }
 
-        let outcome = keyboardLockService.start(duration: keyboardLockDuration)
-        syncKeyboardLockState()
-        handleOutcome(outcome, for: .keyboardLock)
+        if let outcome = keyboardLockService.start(duration: keyboardLockDuration) {
+            syncKeyboardLockState()
+            handleOutcome(outcome, for: .keyboardLock)
+        }
     }
 
     func stopKeyboardLock() {

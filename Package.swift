@@ -8,7 +8,8 @@ let package = Package(
     ],
     products: [
         .executable(name: "Tarsier", targets: ["Tarsier"]),
-        .executable(name: "TarsierFanHelper", targets: ["TarsierFanHelper"])
+        .executable(name: "TarsierFanHelper", targets: ["TarsierFanHelper"]),
+        .executable(name: "TarsierKeyLock", targets: ["TarsierKeyLock"])
     ],
     targets: [
         .target(
@@ -24,6 +25,16 @@ let package = Package(
             path: "Sources/TarsierFanHelper",
             linkerSettings: [
                 .linkedFramework("IOKit")
+            ]
+        ),
+        .executableTarget(
+            name: "TarsierKeyLock",
+            dependencies: ["TarsierFanCore"],
+            path: "Sources/TarsierKeyLock",
+            linkerSettings: [
+                .linkedFramework("AppKit"),
+                .linkedFramework("SwiftUI"),
+                .linkedFramework("ApplicationServices")
             ]
         ),
         .target(

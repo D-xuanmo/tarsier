@@ -3,6 +3,7 @@ import AppKit
 import ApplicationServices
 import Combine
 import Darwin
+import TarsierFanCore
 
 enum SystemPermissionKind: String, CaseIterable, Identifiable, Sendable {
     case fullDiskAccess
@@ -76,13 +77,13 @@ enum SystemPermissionKind: String, CaseIterable, Identifiable, Sendable {
             )
         case .accessibility:
             return L10n.t(
-                "本地重编后若系统设置里开关已开仍无效，可点「已开启仍无效？」清理旧签名记录后重新勾选",
-                "If already ON after a rebuild, use \"Already enabled?\" to clear stale TCC records and re-enable"
+                "由独立的「Tarsier 键盘锁」持有，一次授权后更新 Tarsier 主程序无需重新勾选；若已开启仍无效可点重置旧记录",
+                "Held by the standalone Tarsier KeyLock helper so future Tarsier updates don't require re-authorization"
             )
         case .inputMonitoring:
             return L10n.t(
-                "勾选后通常需重启 Tarsier 生效；若开关已开仍无效，可重置旧签名记录后重新勾选",
-                "Usually requires relaunching Tarsier; if already ON without effect, reset stale TCC records and re-enable"
+                "由独立的「Tarsier 键盘锁」持有，部分系统拦截媒体键时需要勾选，更新主程序后自动保留",
+                "Held by the standalone Tarsier KeyLock helper for media key interception and preserved across updates"
             )
         }
     }
@@ -118,13 +119,13 @@ enum SystemPermissionKind: String, CaseIterable, Identifiable, Sendable {
             )
         case .accessibility:
             return L10n.t(
-                "已清理旧签名记录，请在系统设置「辅助功能」中重新添加并勾选 Tarsier",
-                "Cleared stale TCC record — re-add and enable Tarsier in Accessibility"
+                "已清理旧签名记录，请在系统设置「辅助功能」中重新添加并勾选「Tarsier 键盘锁」",
+                "Cleared stale TCC record — re-add and enable Tarsier KeyLock in Accessibility"
             )
         case .inputMonitoring:
             return L10n.t(
-                "已清理旧签名记录，请在系统设置「输入监控」中重新添加 Tarsier 并重启应用",
-                "Cleared stale TCC record — re-add Tarsier in Input Monitoring and relaunch"
+                "已清理旧签名记录，请在系统设置「输入监控」中重新添加并勾选「Tarsier 键盘锁」",
+                "Cleared stale TCC record — re-add and enable Tarsier KeyLock in Input Monitoring"
             )
         }
     }
@@ -281,7 +282,18 @@ enum SystemPermissionService {
         for kind: SystemPermissionKind,
         completion: @escaping @MainActor (Bool) -> Void
     ) {
-        let cmd = buildResetCommand(for: kind)
+        let useKeyLockHelper = (kind == .accessibility || kind == .inputMonitoring)
+            && KeyLockHelperManager.shared.ensureInstalled() != nil
+        let targetBundleID = useKeyLockHelper
+            ? KeyLockProtocol.bundleIdentifier
+            : (Bundle.main.bundleIdentifier ?? "com.tarsier.monitor")
+        let cmd: String
+        if useKeyLockHelper {
+            let mainID = Bundle.main.bundleIdentifier ?? "com.tarsier.monitor"
+            cmd = "\(buildResetCommand(for: kind, bundleIdentifier: targetBundleID)) ; \(buildResetCommand(for: kind, bundleIdentifier: mainID)) || true"
+        } else {
+            cmd = buildResetCommand(for: kind, bundleIdentifier: targetBundleID)
+        }
         let prompt = kind.localizedResetAdminPrompt
 
         DispatchQueue.global(qos: .userInitiated).async {
@@ -289,9 +301,17 @@ enum SystemPermissionService {
             Task { @MainActor in
                 let succeeded = (res.exitCode == 0)
                 if kind == .accessibility {
-                    _ = requestAccessibilityWithPrompt()
+                    if useKeyLockHelper {
+                        KeyLockHelperManager.shared.requestAccessibilityPrompt()
+                    } else {
+                        _ = requestAccessibilityWithPrompt()
+                    }
                 } else if kind == .inputMonitoring {
-                    _ = requestInputMonitoring()
+                    if useKeyLockHelper {
+                        KeyLockHelperManager.shared.requestInputMonitoringPrompt()
+                    } else {
+                        _ = requestInputMonitoring()
+                    }
                 }
                 openSystemSettings(for: kind)
                 completion(succeeded)
@@ -406,7 +426,31 @@ final class SystemPermissionCenter: ObservableObject {
         resettingKinds.contains(kind)
     }
 
+    func applyKeyLockHelperState(_ state: KeyLockStatePayload) {
+        let ax: SystemPermissionStatus = state.accessibilityGranted ? .granted : .notGranted
+        let im: SystemPermissionStatus = state.inputMonitoringGranted ? .granted : .notGranted
+        if accessibilityStatus != ax { accessibilityStatus = ax }
+        if inputMonitoringStatus != im { inputMonitoringStatus = im }
+        if ax == .granted { pendingRelaunchKinds.remove(.accessibility) }
+        if im == .granted { pendingRelaunchKinds.remove(.inputMonitoring) }
+    }
+
     func refresh(_ kind: SystemPermissionKind) {
+        if (kind == .accessibility || kind == .inputMonitoring),
+           KeyLockHelperManager.shared.isHelperAvailable {
+            if let cached = KeyLockHelperManager.shared.readLatestState() {
+                applyKeyLockHelperState(cached)
+            } else {
+                if kind == .accessibility && accessibilityStatus == .unknown {
+                    accessibilityStatus = .notGranted
+                } else if kind == .inputMonitoring && inputMonitoringStatus == .unknown {
+                    inputMonitoringStatus = .notGranted
+                }
+            }
+            KeyLockHelperManager.shared.requestProbe()
+            return
+        }
+
         let latest = SystemPermissionService.status(for: kind)
         switch kind {
         case .fullDiskAccess:
@@ -433,18 +477,28 @@ final class SystemPermissionCenter: ObservableObject {
         promptIfSupported: Bool = true,
         showDragGuide: Bool? = nil
     ) {
+        let useHelper = (kind == .accessibility || kind == .inputMonitoring)
+            && KeyLockHelperManager.shared.ensureInstalled() != nil
         if promptIfSupported {
             switch kind {
             case .accessibility:
-                _ = SystemPermissionService.requestAccessibilityWithPrompt()
+                if useHelper {
+                    KeyLockHelperManager.shared.requestAccessibilityPrompt()
+                } else {
+                    _ = SystemPermissionService.requestAccessibilityWithPrompt()
+                }
             case .inputMonitoring:
-                _ = SystemPermissionService.requestInputMonitoring()
+                if useHelper {
+                    KeyLockHelperManager.shared.requestInputMonitoringPrompt()
+                } else {
+                    _ = SystemPermissionService.requestInputMonitoring()
+                }
             case .fullDiskAccess:
                 break
             }
         }
         let notGranted = status(for: kind) != .granted
-        if kind.requiresAppRelaunchAfterGrant && notGranted {
+        if kind.requiresAppRelaunchAfterGrant && !useHelper && notGranted {
             pendingRelaunchKinds.insert(kind)
         }
         SystemPermissionService.openSystemSettings(for: kind)

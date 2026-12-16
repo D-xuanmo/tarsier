@@ -103,7 +103,7 @@ open build/Tarsier.app
 ## 权限与隐私
 
 - **本地数据**。监控读数和历史保存在本机，无遥测上传。深度诊断按需运行，报告不上传，诊断明细不写入历史库。自动更新检查会访问 GitHub Releases，可在设置中关闭。
-- **按功能授权**。读取部分受保护目录需要完全磁盘访问权限。清洁键盘锁需要辅助功能权限，部分系统还需要输入监控。
+- **按功能授权**。读取部分受保护目录需要完全磁盘访问权限。升级后首次使用清洁键盘锁，请为「Tarsier 键盘锁」开启辅助功能，并按系统提示开启输入监控。后续主程序更新时，若键盘锁组件版本不变，通常无需重复授权。
 - **启动项与服务**。可启停用户级启动项，以及 `/Library/LaunchAgents` 和 `/Library/LaunchDaemons` 中的第三方服务。启停系统级守护服务需管理员授权。停止服务时，Tarsier 还会请求 macOS 禁止其自动重启。要恢复服务，请点击「启动」。
 - **系统特权助手**。管理员授权后，`launchd` 按需启动助手。第 7 版校验 macOS 账户和授权时应用的代码签名哈希，授权范围包括风扇调速、SMC 限充、刷新 DNS、重启音频和蓝牙服务，以及关闭系统代理。
 - **更新和移除助手**。更换应用构建或账户后，在「设置 → 系统特权免密助手」选择「更新助手」重新授权，或选择「撤销并移除」。仅更新应用不会撤销旧助手的授权。**删除 Tarsier 前请先移除助手。**
@@ -168,6 +168,7 @@ open build/Tarsier.app
 | [UI](Sources/Tarsier/UI) | SwiftUI 与 AppKit 主窗口、浮窗和可视化组件 |
 | [CoreMetrics](Sources/Tarsier/CoreMetrics) | 通过 Mach、libproc 和 IOKit 采集数据，管理存储扫描、卸载、启动项与 SQLite 历史 |
 | [SystemTools](Sources/Tarsier/CoreMetrics/SystemTools) | 电源、网络、系统服务及访达工具 |
+| [TarsierKeyLock](Sources/TarsierKeyLock) | 独立运行清洁键盘锁，负责权限检查、按键拦截和解锁 |
 | [CNVMeSMART](Sources/CNVMeSMART) | 使用 C 和 IOKit 读取 NVMe SMART 数据 |
 | [TarsierFanCore](Sources/TarsierFanCore) 和 [TarsierFanHelper](Sources/TarsierFanHelper) | 本地授权通信、SMC 控制和按需执行的特权维护操作 |
 | [测试](Tests/TarsierTests) 和 [发布流程](.github/workflows/release.yml) | 回归测试及通用版 DMG、ZIP 和校验清单的构建 |

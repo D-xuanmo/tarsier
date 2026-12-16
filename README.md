@@ -103,7 +103,7 @@ The [build script](scripts/build-app.sh) defaults to `release` for the current a
 ## Permissions and privacy
 
 - **Local data.** Metrics and history stay on your Mac. Tarsier uploads no telemetry. Deep Diagnosis runs on demand, keeps reports local and leaves its details out of the history database. You can disable automatic GitHub Releases update checks in Settings.
-- **Feature permissions.** Scanning some protected folders requires Full Disk Access. Keyboard Lock needs Accessibility and, on some macOS versions, Input Monitoring.
+- **Feature permissions.** Scanning some protected folders requires Full Disk Access. When you first use Keyboard Lock after upgrading, grant Accessibility to **Tarsier KeyLock** and, if prompted, Input Monitoring. App updates reuse the installed helper while its version stays the same, so you generally only need to grant access once.
 - **Startup Items.** You can start or stop user agents and third-party services in `/Library/LaunchAgents` and `/Library/LaunchDaemons`. System daemons require administrator approval. Stopping a service also requests that macOS disable automatic restarts. Use **Start** to re-enable it.
 - **Privileged helper.** After administrator approval, `launchd` starts the helper on demand. Version 7 verifies both the macOS account and the authorized build’s code signature hash. It supports fan control, SMC charge limits, flushing DNS, restarting audio and Bluetooth services, and disabling system proxies.
 - **Updating or removing the helper.** After changing builds or accounts, go to **Settings → Privileged Helper** and choose **Update** to reauthorize or **Revoke & Remove**. Updating the app alone leaves previous helper permissions in place. **Remove the helper before deleting Tarsier.**
@@ -168,6 +168,7 @@ The [build script](scripts/build-app.sh) defaults to `release` for the current a
 | [UI](Sources/Tarsier/UI) | SwiftUI and AppKit views, floating panel and charts |
 | [CoreMetrics](Sources/Tarsier/CoreMetrics) | Mach, libproc and IOKit collectors, storage scans, uninstall plans, startup items and SQLite history |
 | [SystemTools](Sources/Tarsier/CoreMetrics/SystemTools) | Power, networking, system services and Finder tools |
+| [TarsierKeyLock](Sources/TarsierKeyLock) | Standalone keyboard lock, permission checks and unlock controls |
 | [CNVMeSMART](Sources/CNVMeSMART) | C and IOKit access to NVMe SMART data |
 | [TarsierFanCore](Sources/TarsierFanCore) and [TarsierFanHelper](Sources/TarsierFanHelper) | Local authorization and communication, SMC control and on-demand privileged maintenance |
 | [Tests](Tests/TarsierTests) and [release workflow](.github/workflows/release.yml) | Regression tests, universal DMG and ZIP builds, and checksums |

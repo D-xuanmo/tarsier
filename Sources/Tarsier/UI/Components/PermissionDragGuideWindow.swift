@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import SwiftUI
+import TarsierFanCore
 
 /// 权限引导浮窗坐标计算纯函数（抽离便于单元测试，兼容多显示器与 CoreGraphics/AppKit 坐标系换算）
 enum PermissionDragGuideLayout {
@@ -72,7 +73,11 @@ final class PermissionDragGuideWindowController {
         @Published var statusNote: String? = nil
 
         var appBundleURL: URL {
-            Bundle.main.bundleURL.standardizedFileURL
+            if (kind == .accessibility || kind == .inputMonitoring),
+               let helperURL = KeyLockHelperManager.shared.ensureInstalled() {
+                return helperURL.standardizedFileURL
+            }
+            return Bundle.main.bundleURL.standardizedFileURL
         }
 
         var isAppBundle: Bool {
@@ -80,7 +85,11 @@ final class PermissionDragGuideWindowController {
         }
 
         var appDisplayName: String {
-            (Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+            if (kind == .accessibility || kind == .inputMonitoring),
+               KeyLockHelperManager.shared.isHelperAvailable {
+                return L10n.t(KeyLockProtocol.displayNameZh, KeyLockProtocol.displayNameEn)
+            }
+            return (Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
                 ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String)
                 ?? "Tarsier"
         }
@@ -171,6 +180,9 @@ final class PermissionDragGuideWindowController {
                 if !operation.isEmpty {
                     self.model.hasCompletedDrop = true
                     self.model.statusNote = nil
+                    if self.model.kind == .accessibility || self.model.kind == .inputMonitoring {
+                        KeyLockHelperManager.shared.requestProbe(force: true)
+                    }
                     SystemPermissionCenter.shared.refresh(self.model.kind)
                 }
             },

@@ -61,6 +61,16 @@ if [[ ! -f "${HELPER_BIN_PATH}" ]]; then
     HELPER_BIN_PATH="$(find "${ROOT_DIR}/.build" -type f -name "${HELPER_NAME}" -perm +111 | head -n 1 || true)"
 fi
 
+KEYLOCK_NAME="TarsierKeyLock"
+KEYLOCK_APP_BUNDLE="${APP_BUNDLE}/Contents/Helpers/${KEYLOCK_NAME}.app"
+KEYLOCK_BIN_PATH="${BIN_DIR}/${KEYLOCK_NAME}"
+if [[ ! -f "${KEYLOCK_BIN_PATH}" ]]; then
+    KEYLOCK_BIN_PATH="${ROOT_DIR}/.build/${BUILD_CONFIG}/${KEYLOCK_NAME}"
+fi
+if [[ ! -f "${KEYLOCK_BIN_PATH}" ]]; then
+    KEYLOCK_BIN_PATH="$(find "${ROOT_DIR}/.build" -type f -name "${KEYLOCK_NAME}" -perm +111 | head -n 1 || true)"
+fi
+
 echo "==> Assembling ${APP_BUNDLE}..."
 rm -rf "${APP_BUNDLE}"
 mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Helpers" "${APP_BUNDLE}/Contents/Resources"
@@ -71,6 +81,17 @@ if [[ -n "${HELPER_BIN_PATH}" && -f "${HELPER_BIN_PATH}" ]]; then
     chmod 755 "${APP_BUNDLE}/Contents/Helpers/${HELPER_NAME}"
 else
     echo "Warning: ${HELPER_NAME} binary not found; falling back to one-shot fan control." >&2
+fi
+if [[ -n "${KEYLOCK_BIN_PATH}" && -f "${KEYLOCK_BIN_PATH}" ]]; then
+    mkdir -p "${KEYLOCK_APP_BUNDLE}/Contents/MacOS" "${KEYLOCK_APP_BUNDLE}/Contents/Resources"
+    cp "${KEYLOCK_BIN_PATH}" "${KEYLOCK_APP_BUNDLE}/Contents/MacOS/${KEYLOCK_NAME}"
+    chmod 755 "${KEYLOCK_APP_BUNDLE}/Contents/MacOS/${KEYLOCK_NAME}"
+    cp "${ROOT_DIR}/Resources/KeyLock-Info.plist" "${KEYLOCK_APP_BUNDLE}/Contents/Info.plist"
+    if [[ -f "${ROOT_DIR}/Resources/AppIcon.icns" ]]; then
+        cp "${ROOT_DIR}/Resources/AppIcon.icns" "${KEYLOCK_APP_BUNDLE}/Contents/Resources/AppIcon.icns"
+    fi
+else
+    echo "Warning: ${KEYLOCK_NAME} binary not found; keyboard lock will use in-process fallback." >&2
 fi
 cp "${ROOT_DIR}/Resources/Info.plist" "${APP_BUNDLE}/Contents/Info.plist"
 
@@ -91,6 +112,9 @@ fi
 SIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
 if [[ -f "$APP_BUNDLE/Contents/Helpers/$HELPER_NAME" ]]; then
     codesign --force --options runtime --sign "$SIGN_IDENTITY" "$APP_BUNDLE/Contents/Helpers/$HELPER_NAME"
+fi
+if [[ -d "${KEYLOCK_APP_BUNDLE}" ]]; then
+    codesign --force --options runtime --sign "$SIGN_IDENTITY" "${KEYLOCK_APP_BUNDLE}"
 fi
 codesign --force --options runtime --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
 codesign --verify --deep --strict "$APP_BUNDLE"
