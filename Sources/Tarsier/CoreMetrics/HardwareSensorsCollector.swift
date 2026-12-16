@@ -654,10 +654,10 @@ final class HardwareSensorsCollector {
             guard let current = readSMCNumeric(fan.actualKey, validRange: 0.0...15000.0) else { return nil }
             let mode = fan.modeKey.flatMap { readSMCNumeric($0, validRange: 0.0...255.0) }
             let controlMode: FanSensorMetrics.ControlMode
-            switch SMCFanWriter.manualMode(index: fan.index, mode: mode, mask: forceMask) {
-            case true: controlMode = .manual
-            case false: controlMode = .automatic
-            case nil: controlMode = fan.modeKey == nil && activeFanForceMaskKey == nil ? .unavailable : .unknown
+            if let manual = SMCFanWriter.manualMode(index: fan.index, mode: mode, mask: forceMask) {
+                controlMode = manual ? .manual : .automatic
+            } else {
+                controlMode = fan.modeKey == nil && activeFanForceMaskKey == nil ? .unavailable : .unknown
             }
             return FanSensorMetrics(
                 index: fan.index,
