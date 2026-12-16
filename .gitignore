@@ -48,3 +48,7 @@ xcuserdata/
 # Local design assets
 /design/
 /prototype.html
+
+# Keep the website and unused screenshots local. Tracked README images still update normally.
+# Add new images referenced by a README with git add -f -- <image-path>.
+/docs/
