@@ -96,7 +96,7 @@ private struct PopoverEditorSnapshot {
             diskSpeedText: ByteFormat.speed(monitor.disk.readBytesPerSec + monitor.disk.writeBytesPerSec),
             diskReadText: L10n.t("读", "R") + " \(ByteFormat.speedCompact(monitor.disk.readBytesPerSec))",
             diskWriteText: L10n.t("写", "W") + " \(ByteFormat.speedCompact(monitor.disk.writeBytesPerSec))",
-            diskFreeText: L10n.t("可用 \(ByteFormat.memoryCompact(monitor.disk.availableSpaceBytes))", "\(ByteFormat.memoryCompact(monitor.disk.availableSpaceBytes)) free"),
+            diskFreeText: L10n.t("可用 \(ByteFormat.storageDecimalCompact(monitor.disk.effectiveAvailableSpaceBytes))", "\(ByteFormat.storageDecimalCompact(monitor.disk.effectiveAvailableSpaceBytes)) free"),
             gpuPct: monitor.gpu.utilizationPercent,
             gpuVRAMText: L10n.t("显存 \(ByteFormat.memoryCompact(monitor.gpu.inUseMemoryBytes))", "VRAM \(ByteFormat.memoryCompact(monitor.gpu.inUseMemoryBytes))"),
             batteryPresent: monitor.battery.isPresent,

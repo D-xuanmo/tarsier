@@ -23,9 +23,15 @@ struct DiskVolumeInfo: Identifiable, Sendable, Equatable {
         importantAvailableBytes > availableBytes ? (importantAvailableBytes - availableBytes) : 0
     }
 
+    /// 访达口径可用空间（含 APFS 可清除空间：`立即可用 + 可清除`）
+    var displayAvailableBytes: UInt64 {
+        let effectiveAvail = max(availableBytes, importantAvailableBytes)
+        return totalBytes > 0 ? min(totalBytes, effectiveAvail) : effectiveAvail
+    }
+
     /// 实际已用空间（与访达 / 关于本机口径对齐：总容量 - 含可清除在内的可用容量）
     var usedBytes: UInt64 {
-        let effectiveAvail = max(availableBytes, importantAvailableBytes)
+        let effectiveAvail = displayAvailableBytes
         return totalBytes > effectiveAvail ? (totalBytes - effectiveAvail) : 0
     }
 
@@ -60,8 +66,43 @@ struct DiskVolumeInfo: Identifiable, Sendable, Equatable {
 final class DiskVolumeCollector {
     private let importantLock = NSLock()
     private var cachedImportantByPath: [String: UInt64] = [:]
+    private var lastAvailableByPath: [String: UInt64] = [:]
     private var inFlightPaths: Set<String> = []
+    private var pendingForceRefreshPaths: Set<String> = []
     private var lastImportantFetchByPath: [String: TimeInterval] = [:]
+    private var importantCapacityCallback: (() -> Void)?
+
+    /// 外部删文件导致 `availableBytes` 变动超过该阈值（10 MB）时，绕过 30s 缓存立刻重算 APFS 可清除空间
+    static let importantRefreshDeltaThresholdBytes: UInt64 = 10_000_000
+    static let importantRefreshIntervalSeconds: TimeInterval = 30.0
+
+    private let importantCapacityReader: (String) -> Int64?
+    private let refreshQueue: DispatchQueue
+
+    init(
+        refreshQueue: DispatchQueue = DispatchQueue.global(qos: .utility),
+        importantCapacityReader: ((String) -> Int64?)? = nil
+    ) {
+        self.refreshQueue = refreshQueue
+        self.importantCapacityReader = importantCapacityReader ?? { path in
+            let url = URL(fileURLWithPath: path)
+            return (try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
+                .volumeAvailableCapacityForImportantUsage
+        }
+    }
+
+    var onImportantCapacityUpdated: (() -> Void)? {
+        get {
+            importantLock.lock()
+            defer { importantLock.unlock() }
+            return importantCapacityCallback
+        }
+        set {
+            importantLock.lock()
+            importantCapacityCallback = newValue
+            importantLock.unlock()
+        }
+    }
 
     private let keys: [URLResourceKey] = [
         .volumeNameKey,
@@ -74,7 +115,10 @@ final class DiskVolumeCollector {
         .volumeIsLocalKey
     ]
 
-    func collectVolumes(now: TimeInterval = Date().timeIntervalSinceReferenceDate) -> [DiskVolumeInfo] {
+    func collectVolumes(
+        now: TimeInterval = Date().timeIntervalSinceReferenceDate,
+        forceRefreshImportant: Bool = false
+    ) -> [DiskVolumeInfo] {
         var urls = FileManager.default.mountedVolumeURLs(
             includingResourceValuesForKeys: keys,
             options: [.skipHiddenVolumes]
@@ -91,7 +135,12 @@ final class DiskVolumeCollector {
         for url in urls {
             let path = url.standardizedFileURL.path
             guard seenPaths.insert(path).inserted else { continue }
-            guard let info = readVolumeInfo(at: url, normalizedPath: path, now: now) else { continue }
+            guard let info = readVolumeInfo(
+                at: url,
+                normalizedPath: path,
+                now: now,
+                forceRefreshImportant: forceRefreshImportant
+            ) else { continue }
             volumes.append(info)
         }
 
@@ -106,7 +155,12 @@ final class DiskVolumeCollector {
         return volumes
     }
 
-    private func readVolumeInfo(at url: URL, normalizedPath: String, now: TimeInterval) -> DiskVolumeInfo? {
+    private func readVolumeInfo(
+        at url: URL,
+        normalizedPath: String,
+        now: TimeInterval,
+        forceRefreshImportant: Bool
+    ) -> DiskVolumeInfo? {
         var st = stat()
         let deviceID: dev_t = (stat(normalizedPath, &st) == 0) ? st.st_dev : 0
 
@@ -151,7 +205,12 @@ final class DiskVolumeCollector {
 
         // 仅对本地可写 APFS/根卷异步查询 ImportantUsage（APFS Purgeable 空间），避免网络卷卡顿
         if isLocal && !isReadOnly {
-            refreshImportantCapacityAsync(for: normalizedPath, now: now)
+            let availDeltaTriggered = recordAvailableAndCheckDelta(for: normalizedPath, availableBytes: effectiveAvail)
+            refreshImportantCapacityAsync(
+                for: normalizedPath,
+                now: now,
+                force: forceRefreshImportant || availDeltaTriggered
+            )
         }
         let cachedImportant = readCachedImportantCapacity(for: normalizedPath)
         let effectiveImportant = max(effectiveAvail, cachedImportant ?? effectiveAvail)
@@ -173,35 +232,64 @@ final class DiskVolumeCollector {
         )
     }
 
-    private func readCachedImportantCapacity(for path: String) -> UInt64? {
+    /// 记录当前 `availableBytes`，若较上次变动达到阈值则返回 `true`，触发 APFS 可清除空间重算
+    func recordAvailableAndCheckDelta(for path: String, availableBytes: UInt64) -> Bool {
+        importantLock.lock()
+        defer { importantLock.unlock() }
+        defer { lastAvailableByPath[path] = availableBytes }
+        guard let previous = lastAvailableByPath[path] else { return false }
+        let delta = availableBytes >= previous ? (availableBytes - previous) : (previous - availableBytes)
+        return delta >= Self.importantRefreshDeltaThresholdBytes
+    }
+
+    func readCachedImportantCapacity(for path: String) -> UInt64? {
         importantLock.lock()
         defer { importantLock.unlock() }
         return cachedImportantByPath[path]
     }
 
-    private func refreshImportantCapacityAsync(for path: String, now: TimeInterval) {
+    func refreshImportantCapacityAsync(for path: String, now: TimeInterval, force: Bool = false) {
         importantLock.lock()
         let lastFetch = lastImportantFetchByPath[path] ?? 0
-        let shouldFetch = !inFlightPaths.contains(path) && (lastFetch == 0 || (now - lastFetch) >= 30.0)
+        if inFlightPaths.contains(path) {
+            if force {
+                pendingForceRefreshPaths.insert(path)
+            }
+            importantLock.unlock()
+            return
+        }
+        let shouldFetch = force || lastFetch == 0 || (now - lastFetch) >= Self.importantRefreshIntervalSeconds
         if shouldFetch {
             inFlightPaths.insert(path)
         }
         importantLock.unlock()
         guard shouldFetch else { return }
 
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let url = URL(fileURLWithPath: path)
-            let important = (try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
-                .volumeAvailableCapacityForImportantUsage
+        let reader = self.importantCapacityReader
+        refreshQueue.async { [weak self] in
+            let important = reader(path)
             let finishedAt = Date().timeIntervalSinceReferenceDate
             guard let self else { return }
             self.importantLock.lock()
-            if let important, important > 0 {
-                self.cachedImportantByPath[path] = UInt64(important)
+            let previous = self.cachedImportantByPath[path]
+            var didChange = false
+            if let important, important >= 0 {
+                let updated = UInt64(important)
+                self.cachedImportantByPath[path] = updated
+                didChange = (previous != updated)
             }
             self.lastImportantFetchByPath[path] = finishedAt
             self.inFlightPaths.remove(path)
+            let needsFollowUp = self.pendingForceRefreshPaths.remove(path) != nil
+            let callback = self.importantCapacityCallback
             self.importantLock.unlock()
+
+            if didChange || force {
+                callback?()
+            }
+            if needsFollowUp {
+                self.refreshImportantCapacityAsync(for: path, now: finishedAt, force: true)
+            }
         }
     }
 

@@ -192,7 +192,7 @@ struct ProcessesView: View {
                     "R \(ByteFormat.speedCompact(monitor.disk.readBytesPerSec)) · W \(ByteFormat.speedCompact(monitor.disk.writeBytesPerSec))"
                 ),
                 footerRight: monitor.disk.smartTemperatureC.map { String(format: "%.0f°C", $0) }
-                    ?? L10n.t("余\(ByteFormat.memoryCompact(monitor.disk.availableSpaceBytes))", "\(ByteFormat.memoryCompact(monitor.disk.availableSpaceBytes)) free"),
+                    ?? L10n.t("余\(ByteFormat.storageDecimalCompact(monitor.disk.effectiveAvailableSpaceBytes))", "\(ByteFormat.storageDecimalCompact(monitor.disk.effectiveAvailableSpaceBytes)) free"),
                 footerRightColor: monitor.disk.smartTemperatureC != nil ? temperatureColor(monitor.disk.smartTemperatureC) : .secondary
             ) {
                 SmoothWaveChart(

@@ -261,8 +261,8 @@ struct StorageView: View {
                     ? L10n.t("\n\n废纸篓内的文件将永久删除且无法还原。本次不处理其他清理项。", "\n\nTrash will be permanently emptied. No other items will be moved.")
                     : L10n.t("\n\n所有已选缓存与旧文件仅会安全移至废纸篓，随时可还原。", "\n\nSelected caches and old installers will be moved safely to Trash.")
                 Text(L10n.t(
-                    "已勾选 \(count) 项，预计处理 \(ByteFormat.memory(cleanup.selectedBytes))。\(trashWarning)",
-                    "Selected \(count) items totaling \(ByteFormat.memory(cleanup.selectedBytes)).\(trashWarning)"
+                    "已勾选 \(count) 项，预计处理 \(ByteFormat.storageDecimal(cleanup.selectedBytes))。\(trashWarning)",
+                    "Selected \(count) items totaling \(ByteFormat.storageDecimal(cleanup.selectedBytes)).\(trashWarning)"
                 ))
             }
         }
@@ -285,8 +285,8 @@ struct StorageView: View {
         } message: {
             if let target = pendingTrashTarget {
                 Text(L10n.t(
-                    "将把「\(target.name)」（\(ByteFormat.memory(target.sizeBytes))）移至废纸篓，可随时在废纸篓中还原。\n\n路径：\(target.path)",
-                    "\"\(target.name)\" (\(ByteFormat.memory(target.sizeBytes))) will be moved to the Trash.\n\nPath: \(target.path)"
+                    "将把「\(target.name)」（\(ByteFormat.storageDecimal(target.sizeBytes))）移至废纸篓，可随时在废纸篓中还原。\n\n路径：\(target.path)",
+                    "\"\(target.name)\" (\(ByteFormat.storageDecimal(target.sizeBytes))) will be moved to the Trash.\n\nPath: \(target.path)"
                 ))
             }
         }
@@ -388,7 +388,7 @@ struct StorageView: View {
                         }
                     } label: {
                         Label(
-                            "\(vol.name) (\(ByteFormat.memory(vol.usedBytes)))",
+                            "\(vol.name) (\(ByteFormat.storageDecimal(vol.usedBytes)))",
                             systemImage: selectedTargetPath == vol.mountPath ? "checkmark" : (vol.isRootVolume ? "internaldrive" : "externaldrive")
                         )
                     }
@@ -499,7 +499,7 @@ struct StorageView: View {
                 }
                 Spacer()
                 if let p {
-                    Text(ByteFormat.memory(p.scannedBytes))
+                    Text(ByteFormat.storageDecimal(p.scannedBytes))
                         .font(.system(size: 20, weight: .bold).monospacedDigit())
                         .foregroundStyle(TarsierPalette.disk)
                 }
@@ -572,18 +572,18 @@ struct StorageView: View {
                         VStack(spacing: 7) {
                             HStack(spacing: 6) {
                                 Text(L10n.t(
-                                    "已用 \(ByteFormat.memory(vol.usedBytes)) / \(ByteFormat.memory(vol.totalBytes))",
-                                    "Used \(ByteFormat.memory(vol.usedBytes)) / \(ByteFormat.memory(vol.totalBytes))"
+                                    "已用 \(ByteFormat.storageDecimal(vol.usedBytes)) / \(ByteFormat.storageDecimal(vol.totalBytes))",
+                                    "Used \(ByteFormat.storageDecimal(vol.usedBytes)) / \(ByteFormat.storageDecimal(vol.totalBytes))"
                                 ))
                                 .foregroundStyle(isHigh ? TarsierPalette.warning : .secondary)
                                 Text("·")
                                     .foregroundStyle(.tertiary)
-                                Text(L10n.t("可用 \(ByteFormat.memory(vol.availableBytes))", "Free \(ByteFormat.memory(vol.availableBytes))"))
+                                Text(L10n.t("可用 \(ByteFormat.storageDecimal(vol.displayAvailableBytes))", "Available \(ByteFormat.storageDecimal(vol.displayAvailableBytes))"))
                                     .foregroundStyle(.secondary)
-                                if vol.purgeableBytes > 10_485_760 {
+                                if vol.purgeableBytes > 10_000_000 {
                                     Text("·")
                                         .foregroundStyle(.tertiary)
-                                    Text(L10n.t("可清除 \(ByteFormat.memory(vol.purgeableBytes))", "Purgeable \(ByteFormat.memory(vol.purgeableBytes))"))
+                                    Text(L10n.t("含可清除 \(ByteFormat.storageDecimal(vol.purgeableBytes))", "Incl. \(ByteFormat.storageDecimal(vol.purgeableBytes)) purgeable"))
                                         .foregroundStyle(TarsierPalette.thermal)
                                 }
                                 if vol.canEject {
@@ -604,8 +604,8 @@ struct StorageView: View {
                             volumeSegmentedBar(vol)
                                 .frame(width: 280, height: 6)
                                 .help(L10n.t(
-                                    "已用 \(ByteFormat.memory(vol.usedBytes)) · APFS 可清除 \(ByteFormat.memory(vol.purgeableBytes)) · 立即可用 \(ByteFormat.memory(vol.availableBytes))",
-                                    "Used \(ByteFormat.memory(vol.usedBytes)) · Purgeable \(ByteFormat.memory(vol.purgeableBytes)) · Free \(ByteFormat.memory(vol.availableBytes))"
+                                    "已用 \(ByteFormat.storageDecimal(vol.usedBytes)) · 可用 \(ByteFormat.storageDecimal(vol.displayAvailableBytes))（立即可用 \(ByteFormat.storageDecimal(vol.availableBytes)) · APFS 可清除 \(ByteFormat.storageDecimal(vol.purgeableBytes))）",
+                                    "Used \(ByteFormat.storageDecimal(vol.usedBytes)) · Available \(ByteFormat.storageDecimal(vol.displayAvailableBytes)) (Free \(ByteFormat.storageDecimal(vol.availableBytes)) · Purgeable \(ByteFormat.storageDecimal(vol.purgeableBytes)))"
                                 ))
                         }
                     } else {
@@ -953,7 +953,7 @@ struct StorageView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                Text(ByteFormat.memory(snapshot.currentBytes))
+                Text(ByteFormat.storageDecimal(snapshot.currentBytes))
                     .font(.system(size: 15, weight: .bold).monospacedDigit())
                     .foregroundStyle(TarsierPalette.disk)
 
@@ -1182,8 +1182,8 @@ struct StorageView: View {
                         .font(.system(size: 10.5))
                         .foregroundStyle(.tertiary)
                     Text(L10n.t(
-                        "折叠 \(formatCount(cur.omittedSmallFileCount)) 个极小文件（\(ByteFormat.memory(cur.omittedSmallFileBytes))）",
-                        "\(formatCount(cur.omittedSmallFileCount)) tiny files (\(ByteFormat.memory(cur.omittedSmallFileBytes))) collapsed"
+                        "折叠 \(formatCount(cur.omittedSmallFileCount)) 个极小文件（\(ByteFormat.storageDecimal(cur.omittedSmallFileBytes))）",
+                        "\(formatCount(cur.omittedSmallFileCount)) tiny files (\(ByteFormat.storageDecimal(cur.omittedSmallFileBytes))) collapsed"
                     ))
                     .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
@@ -1484,8 +1484,8 @@ struct StorageView: View {
                 Spacer()
 
                 Text(L10n.t(
-                    "\(sorted.count) 个文件 · 共 \(ByteFormat.memory(totalLargeBytes))",
-                    "\(sorted.count) files · \(ByteFormat.memory(totalLargeBytes))"
+                    "\(sorted.count) 个文件 · 共 \(ByteFormat.storageDecimal(totalLargeBytes))",
+                    "\(sorted.count) files · \(ByteFormat.storageDecimal(totalLargeBytes))"
                 ))
                 .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
                 .foregroundStyle(TarsierPalette.disk)
@@ -1593,7 +1593,7 @@ struct StorageView: View {
                 .foregroundStyle(.secondary)
                 .frame(width: 82, alignment: .trailing)
 
-            Text(ByteFormat.memory(file.allocatedBytes))
+            Text(ByteFormat.storageDecimal(file.allocatedBytes))
                 .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
                 .foregroundStyle(sizeColor)
                 .frame(width: 82, alignment: .trailing)
@@ -1703,17 +1703,17 @@ struct StorageView: View {
 
     private func cleanupSummaryHeaderCard(_ cleanup: StorageCleanupScanResult) -> some View {
         let actionTitle: String = cleanup.hasPermanentTrashSelected
-            ? L10n.t("清空废纸篓（\(ByteFormat.memory(cleanup.selectedBytes))）", "Empty Trash (\(ByteFormat.memory(cleanup.selectedBytes)))")
-            : L10n.t("移至废纸篓（\(ByteFormat.memory(cleanup.selectedBytes))）", "Move to Trash (\(ByteFormat.memory(cleanup.selectedBytes)))")
+            ? L10n.t("清空废纸篓（\(ByteFormat.storageDecimal(cleanup.selectedBytes))）", "Empty Trash (\(ByteFormat.storageDecimal(cleanup.selectedBytes)))")
+            : L10n.t("移至废纸篓（\(ByteFormat.storageDecimal(cleanup.selectedBytes))）", "Move to Trash (\(ByteFormat.storageDecimal(cleanup.selectedBytes)))")
 
         return HStack(spacing: 14) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Text(ByteFormat.memory(cleanup.totalReclaimableBytes))
+                Text(ByteFormat.storageDecimal(cleanup.totalReclaimableBytes))
                     .font(.system(size: 22, weight: .bold).monospacedDigit())
                     .foregroundStyle(TarsierPalette.disk)
                 Text(L10n.t(
-                    "共 \(cleanup.targets.count) 项 · 其中安全可清 \(ByteFormat.memory(cleanup.safeReclaimableBytes))",
-                    "\(cleanup.targets.count) items · \(ByteFormat.memory(cleanup.safeReclaimableBytes)) safe"
+                    "共 \(cleanup.targets.count) 项 · 其中安全可清 \(ByteFormat.storageDecimal(cleanup.safeReclaimableBytes))",
+                    "\(cleanup.targets.count) items · \(ByteFormat.storageDecimal(cleanup.safeReclaimableBytes)) safe"
                 ))
                 .font(.system(size: 12).monospacedDigit())
                 .foregroundStyle(.secondary)
@@ -1769,8 +1769,8 @@ struct StorageView: View {
                 .foregroundStyle(report.failedTargets.isEmpty ? TarsierPalette.success : TarsierPalette.warning)
 
             Text(report.failedTargets.isEmpty ? L10n.t(
-                "清理完成：处理 \(report.cleanedTargetCount) 项 · 移至废纸篓 \(ByteFormat.memory(report.movedToTrashBytes)) · 永久释放 \(ByteFormat.memory(report.permanentlyFreedBytes))",
-                "Cleanup done: \(report.cleanedTargetCount) items · Trashed \(ByteFormat.memory(report.movedToTrashBytes)) · Freed \(ByteFormat.memory(report.permanentlyFreedBytes))"
+                "清理完成：处理 \(report.cleanedTargetCount) 项 · 移至废纸篓 \(ByteFormat.storageDecimal(report.movedToTrashBytes)) · 永久释放 \(ByteFormat.storageDecimal(report.permanentlyFreedBytes))",
+                "Cleanup done: \(report.cleanedTargetCount) items · Trashed \(ByteFormat.storageDecimal(report.movedToTrashBytes)) · Freed \(ByteFormat.storageDecimal(report.permanentlyFreedBytes))"
             ) : L10n.t(
                 "完成 \(report.cleanedTargetCount) 项，\(report.failedTargets.count) 项失败，请检查权限或重新确认扫描结果",
                 "\(report.cleanedTargetCount) completed, \(report.failedTargets.count) failed. Review the refreshed scan and permissions."
@@ -1806,7 +1806,7 @@ struct StorageView: View {
                     .font(.system(size: 10.5, weight: .medium).monospacedDigit())
                     .foregroundStyle(.tertiary)
                 Spacer()
-                Text(ByteFormat.memory(catBytes))
+                Text(ByteFormat.storageDecimal(catBytes))
                     .font(.system(size: 12.5, weight: .bold).monospacedDigit())
                     .foregroundStyle(TarsierPalette.disk)
             }
@@ -1865,7 +1865,7 @@ struct StorageView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            Text(ByteFormat.memory(item.sizeBytes))
+            Text(ByteFormat.storageDecimal(item.sizeBytes))
                 .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
                 .foregroundStyle(item.sizeBytes >= 536_870_912 ? TarsierPalette.disk : .primary)
                 .frame(width: 80, alignment: .trailing)
@@ -2178,7 +2178,7 @@ private final class DrillDownSnapshotCache: ObservableObject {
                 accentColor: snapshot.rankColorMap[item.path] ?? DiskVisualPalette.tailColor,
                 barWidth: barWidth,
                 pctText: pctText,
-                sizeText: ByteFormat.memory(item.allocatedBytes),
+                sizeText: ByteFormat.storageDecimal(item.allocatedBytes),
                 itemCountText: itemCountText,
                 isLarge: item.allocatedBytes >= 1_073_741_824,
                 isAppBundle: item.name.lowercased().hasSuffix(".app"),

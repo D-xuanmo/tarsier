@@ -460,4 +460,88 @@ struct DiskStorageTests {
         #expect(exitCode == 1)
         #expect(try String(contentsOf: target, encoding: .utf8) == "DO_NOT_OVERWRITE")
     }
+
+    @Test func volumeDisplayAvailableAndDecimalFormattingMatchFinder() {
+        let vol = DiskVolumeInfo(
+            name: "Macintosh HD",
+            mountPath: "/",
+            deviceID: 1,
+            fileSystemType: "APFS",
+            totalBytes: 500_000_000_000,
+            availableBytes: 25_000_000_000,
+            importantAvailableBytes: 60_000_000_000,
+            isRootVolume: true,
+            isInternal: true,
+            isRemovable: false,
+            isEjectable: false,
+            isReadOnly: false,
+            isNetworkVolume: false
+        )
+
+        #expect(vol.purgeableBytes == 35_000_000_000)
+        #expect(vol.displayAvailableBytes == 60_000_000_000)
+        #expect(vol.usedBytes == 440_000_000_000)
+        #expect(vol.usedBytes + vol.displayAvailableBytes == vol.totalBytes)
+
+        var metrics = DiskMetrics()
+        metrics.totalSpaceBytes = vol.totalBytes
+        metrics.availableSpaceBytes = vol.availableBytes
+        metrics.purgeableSpaceBytes = vol.purgeableBytes
+        metrics.usedSpaceBytes = vol.usedBytes
+        #expect(metrics.effectiveAvailableSpaceBytes == 60_000_000_000)
+
+        #expect(ByteFormat.storageDecimalCompact(27_200_000_000) == "27.2G")
+        #expect(ByteFormat.storageDecimalCompact(1_250_000_000_000) == "1.25T")
+        #expect(ByteFormat.storageDecimalCompact(450_000_000) == "450M")
+    }
+
+    @Test func volumeAvailableDeltaAndForceRefreshInvalidateImportantCache() {
+        let lock = NSLock()
+        var currentImportant: Int64 = 130_000_000_000
+        var callbackCount = 0
+        let firstDone = DispatchSemaphore(value: 0)
+        let secondDone = DispatchSemaphore(value: 0)
+        let testQueue = DispatchQueue(label: "tarsier.test.disk-volume")
+
+        let collector = DiskVolumeCollector(refreshQueue: testQueue) { _ in
+            lock.lock()
+            let val = currentImportant
+            lock.unlock()
+            return val
+        }
+        collector.onImportantCapacityUpdated = {
+            lock.lock()
+            callbackCount += 1
+            let count = callbackCount
+            lock.unlock()
+            if count == 1 {
+                firstDone.signal()
+            } else if count == 2 {
+                secondDone.signal()
+            }
+        }
+
+        // 首次记录基准可用空间
+        #expect(!collector.recordAvailableAndCheckDelta(for: "/", availableBytes: 100_000_000_000))
+        // 低于 10 MB 噪声不触发
+        #expect(!collector.recordAvailableAndCheckDelta(for: "/", availableBytes: 100_005_000_000))
+        // 外部删除 5 GB 超过阈值，应触发重算
+        #expect(collector.recordAvailableAndCheckDelta(for: "/", availableBytes: 105_005_000_000))
+
+        let t0: TimeInterval = 1_000
+        collector.refreshImportantCapacityAsync(for: "/", now: t0, force: false)
+        #expect(firstDone.wait(timeout: .now() + 2.0) == .success)
+        #expect(collector.readCachedImportantCapacity(for: "/") == 130_000_000_000)
+
+        // 30 秒内正常轮询不会重查，但 force=true 会立刻绕过 30 秒缓存并回调
+        lock.lock()
+        currentImportant = 135_000_000_000
+        lock.unlock()
+        collector.refreshImportantCapacityAsync(for: "/", now: t0 + 5.0, force: false)
+        #expect(collector.readCachedImportantCapacity(for: "/") == 130_000_000_000)
+
+        collector.refreshImportantCapacityAsync(for: "/", now: t0 + 5.0, force: true)
+        #expect(secondDone.wait(timeout: .now() + 2.0) == .success)
+        #expect(collector.readCachedImportantCapacity(for: "/") == 135_000_000_000)
+    }
 }

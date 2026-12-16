@@ -1428,15 +1428,15 @@ private struct PerformanceContent: View {
             .frame(height: 7)
             .frame(maxWidth: .infinity)
             .help(L10n.t(
-                "已用 \(ByteFormat.memory(volume.usedBytes)) · 可清除 \(ByteFormat.memory(volume.purgeableBytes)) · 立即可用 \(ByteFormat.memory(volume.availableBytes))",
-                "Used \(ByteFormat.memory(volume.usedBytes)) · Purgeable \(ByteFormat.memory(volume.purgeableBytes)) · Free \(ByteFormat.memory(volume.availableBytes))"
+                "已用 \(ByteFormat.storageDecimal(volume.usedBytes)) · 可用 \(ByteFormat.storageDecimal(volume.displayAvailableBytes))（立即可用 \(ByteFormat.storageDecimal(volume.availableBytes)) · 可清除 \(ByteFormat.storageDecimal(volume.purgeableBytes))）",
+                "Used \(ByteFormat.storageDecimal(volume.usedBytes)) · Available \(ByteFormat.storageDecimal(volume.displayAvailableBytes)) (Free \(ByteFormat.storageDecimal(volume.availableBytes)) · Purgeable \(ByteFormat.storageDecimal(volume.purgeableBytes)))"
             ))
 
             HStack(spacing: 6) {
                 Text(String(format: "%.1f%%", volume.usedPercentage))
                     .font(.system(size: 11.5, weight: .bold).monospacedDigit())
                     .foregroundStyle(isHigh ? TarsierPalette.warning : TarsierPalette.disk)
-                Text("\(ByteFormat.memory(volume.usedBytes)) / \(ByteFormat.memory(volume.totalBytes))")
+                Text("\(ByteFormat.storageDecimal(volume.usedBytes)) / \(ByteFormat.storageDecimal(volume.totalBytes))")
                     .font(.system(size: 11).monospacedDigit())
                     .foregroundStyle(.secondary)
             }

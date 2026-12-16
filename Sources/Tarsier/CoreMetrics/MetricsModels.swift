@@ -322,6 +322,12 @@ struct DiskMetrics: Sendable {
         smartStatus.isEmpty ? L10n.t("良好 (APFS / NVMe)", "Healthy (APFS / NVMe)") : smartStatus
     }
 
+    /// 访达口径可用空间（立即可用 + APFS 可清除）
+    var effectiveAvailableSpaceBytes: UInt64 {
+        let combined = availableSpaceBytes &+ purgeableSpaceBytes
+        return totalSpaceBytes > 0 ? min(totalSpaceBytes, combined) : combined
+    }
+
     var spaceUsedPercentage: Double {
         guard totalSpaceBytes > 0 else { return 0 }
         return min(100, Double(usedSpaceBytes) / Double(totalSpaceBytes) * 100.0)
@@ -1088,6 +1094,24 @@ enum ByteFormat {
         }
         let kb = Double(bytes) / 1_000.0
         return String(format: "%.0f KB", kb)
+    }
+
+    /// 紧凑十进制存储单位（1 GB = 10^9 B，与 macOS 访达 / 系统设置口径一致，适合浮窗与窄标签）
+    static func storageDecimalCompact(_ bytes: UInt64) -> String {
+        let tb = Double(bytes) / 1_000_000_000_000.0
+        if tb >= 1.0 {
+            return String(format: "%.2fT", tb)
+        }
+        let gb = Double(bytes) / 1_000_000_000.0
+        if gb >= 1.0 {
+            return String(format: "%.1fG", gb)
+        }
+        let mb = Double(bytes) / 1_000_000.0
+        if mb >= 1.0 {
+            return String(format: "%.0fM", mb)
+        }
+        let kb = Double(bytes) / 1_000.0
+        return String(format: "%.0fK", kb)
     }
 
     /// 紧凑十进制硬盘标称容量（如 "500 GB" / "1 TB"）

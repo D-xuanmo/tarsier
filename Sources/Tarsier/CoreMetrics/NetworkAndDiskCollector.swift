@@ -75,6 +75,12 @@ final class NetworkAndDiskCollector {
     private var cachedSmart: DiskSMARTMetrics? = nil
     private var lastSmartCheckTime: TimeInterval = 0
 
+    /// 当异步 APFS 可清除空间查询完成并更新缓存时触发，便于上层立刻回推 UI
+    var onVolumeCapacityUpdated: (() -> Void)? {
+        get { volumeCollector.onImportantCapacityUpdated }
+        set { volumeCollector.onImportantCapacityUpdated = newValue }
+    }
+
     func collectNetwork() -> NetworkMetrics {
         let now = Date().timeIntervalSinceReferenceDate
         var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
@@ -268,8 +274,8 @@ final class NetworkAndDiskCollector {
         prevDiskWriteTimeNs = totalWriteTimeNs
         prevDiskTimestamp = now
 
-        // 多卷容量每 15 秒刷新一次（同步仅读取 0ms statfs，APFS Purgeable 异步刷新）
-        if lastVolumeCheckTime == 0 || (now - lastVolumeCheckTime) >= 15.0 {
+        // 多卷容量每 5 秒刷新一次（同步仅读取 <0.1ms statfs，变动超 10MB 会自动触发 APFS Purgeable 重算）
+        if lastVolumeCheckTime == 0 || (now - lastVolumeCheckTime) >= 5.0 {
             cachedVolumes = volumeCollector.collectVolumes(now: now)
             lastVolumeCheckTime = now
         }
@@ -306,10 +312,19 @@ final class NetworkAndDiskCollector {
         )
     }
 
-    /// 立即刷新一次多卷快照（外接卷推出或进入存储空间页时调用）
-    func refreshVolumesNow() -> [DiskVolumeInfo] {
+    /// 立即刷新一次多卷快照（外接卷推出、删除/清空废纸篓或打开浮窗/存储空间页时调用）
+    func refreshVolumesNow(forceImportant: Bool = true) -> [DiskVolumeInfo] {
         let now = Date().timeIntervalSinceReferenceDate
-        let fresh = volumeCollector.collectVolumes(now: now)
+        let fresh = volumeCollector.collectVolumes(now: now, forceRefreshImportant: forceImportant)
+        cachedVolumes = fresh
+        lastVolumeCheckTime = now
+        return fresh
+    }
+
+    /// 异步 APFS 可清除空间回填后重新拼装一次卷快照（不再强制触发新一轮异步查询）
+    func recollectVolumesFromCache() -> [DiskVolumeInfo] {
+        let now = Date().timeIntervalSinceReferenceDate
+        let fresh = volumeCollector.collectVolumes(now: now, forceRefreshImportant: false)
         cachedVolumes = fresh
         lastVolumeCheckTime = now
         return fresh

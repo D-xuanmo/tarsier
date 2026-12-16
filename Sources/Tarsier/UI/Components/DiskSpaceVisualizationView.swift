@@ -879,7 +879,7 @@ private struct DiskVisualizationFooterView: View {
                     .font(.system(size: 11.5, weight: .semibold))
                     .lineLimit(1)
                     .truncationMode(.middle)
-                Text(ByteFormat.memory(deep.bytes))
+                Text(ByteFormat.storageDecimal(deep.bytes))
                     .font(.system(size: 11.5, weight: .bold).monospacedDigit())
                     .foregroundStyle(DiskVisualPalette.color(forRank: deep.rankIndex))
                 Text(String(format: "%.1f%%", pct))
@@ -903,7 +903,7 @@ private struct DiskVisualizationFooterView: View {
                     .font(.system(size: 11.5, weight: .semibold))
                     .lineLimit(1)
                     .truncationMode(.middle)
-                Text(ByteFormat.memory(item.allocatedBytes))
+                Text(ByteFormat.storageDecimal(item.allocatedBytes))
                     .font(.system(size: 11.5, weight: .bold).monospacedDigit())
                     .foregroundStyle(tint)
                 Text(pct >= 0.1 || pct == 0 ? String(format: "%.1f%%", pct) : "<0.1%")
@@ -1307,7 +1307,7 @@ private struct SpaceLensBubbleInteractiveLayer: View {
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                Text(ByteFormat.memory(bubble.bytes))
+                Text(ByteFormat.storageDecimal(bubble.bytes))
                     .font(.system(size: 12, weight: .bold).monospacedDigit())
                     .foregroundStyle(valueColor)
                     .lineLimit(1)
@@ -1328,7 +1328,7 @@ private struct SpaceLensBubbleInteractiveLayer: View {
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                Text(ByteFormat.memory(bubble.bytes))
+                Text(ByteFormat.storageDecimal(bubble.bytes))
                     .font(.system(size: 10.5, weight: .bold).monospacedDigit())
                     .foregroundStyle(valueColor)
                     .lineLimit(1)
@@ -1340,13 +1340,13 @@ private struct SpaceLensBubbleInteractiveLayer: View {
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                Text(ByteFormat.memory(bubble.bytes))
+                Text(ByteFormat.storageDecimal(bubble.bytes))
                     .font(.system(size: 9.5, weight: .bold).monospacedDigit())
                     .foregroundStyle(valueColor)
                     .lineLimit(1)
             }
         } else if bubble.radius >= 21 {
-            Text(ByteFormat.memory(bubble.bytes))
+            Text(ByteFormat.storageDecimal(bubble.bytes))
                 .font(.system(size: 9, weight: .semibold).monospacedDigit())
                 .foregroundStyle(.primary.opacity(0.88))
                 .lineLimit(1)
@@ -1374,7 +1374,7 @@ private struct SpaceLensBubbleInteractiveLayer: View {
                 .foregroundStyle(.primary)
                 .lineLimit(1)
                 .truncationMode(.middle)
-            Text(ByteFormat.memory(bubble.bytes))
+            Text(ByteFormat.storageDecimal(bubble.bytes))
                 .font(.system(size: 11, weight: .bold).monospacedDigit())
                 .foregroundStyle(tint)
             Text(pctText)
@@ -1595,19 +1595,19 @@ private struct SunburstRadialInteractiveLayer: View {
 
         if let deep = deepHoveredArc {
             title = deep.name
-            sizeText = ByteFormat.memory(deep.bytes)
+            sizeText = ByteFormat.storageDecimal(deep.bytes)
             accent = DiskVisualPalette.color(forRank: deep.rankIndex)
             subtitle = String(format: "%.1f%%", deep.shareOfRoot * 100)
         } else if let top = hoveredTop {
             let idx = hierarchy.firstIndex(where: { $0.summary.path == top.summary.path }) ?? 0
             let pct = currentBytes > 0 ? Double(top.summary.allocatedBytes) / Double(currentBytes) * 100.0 : 0
             title = top.summary.name
-            sizeText = ByteFormat.memory(top.summary.allocatedBytes)
+            sizeText = ByteFormat.storageDecimal(top.summary.allocatedBytes)
             accent = DiskVisualPalette.color(forRank: idx)
             subtitle = String(format: "%.1f%%", pct)
         } else {
             title = currentFolderName
-            sizeText = ByteFormat.memory(currentBytes)
+            sizeText = ByteFormat.storageDecimal(currentBytes)
             accent = TarsierPalette.disk
             subtitle = canGoUp ? L10n.t("← 返回上级", "← Parent") : L10n.t("\(hierarchy.count) 个主目录", "\(hierarchy.count) items")
         }
@@ -1806,7 +1806,7 @@ private struct SquarifiedTreemapInteractiveLayer: View {
                                     .lineLimit(1)
                                     .truncationMode(.middle)
                                 if sub.rect.height >= 40 {
-                                    Text(ByteFormat.memory(sub.bytes))
+                                    Text(ByteFormat.storageDecimal(sub.bytes))
                                         .font(.system(size: 9.5).monospacedDigit())
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
@@ -1832,7 +1832,7 @@ private struct SquarifiedTreemapInteractiveLayer: View {
                             .lineLimit(1)
                             .truncationMode(.middle)
                         Spacer(minLength: 4)
-                        Text(ByteFormat.memory(tile.bytes))
+                        Text(ByteFormat.storageDecimal(tile.bytes))
                             .font(.system(size: 11, weight: .bold).monospacedDigit())
                             .foregroundStyle(tint)
                             .lineLimit(1)
@@ -1847,7 +1847,7 @@ private struct SquarifiedTreemapInteractiveLayer: View {
                             .lineLimit(1)
                             .truncationMode(.middle)
                         if tile.rect.height >= 44 {
-                            Text(ByteFormat.memory(tile.bytes))
+                            Text(ByteFormat.storageDecimal(tile.bytes))
                                 .font(.system(size: 10, weight: .bold).monospacedDigit())
                                 .foregroundStyle(tint)
                                 .lineLimit(1)

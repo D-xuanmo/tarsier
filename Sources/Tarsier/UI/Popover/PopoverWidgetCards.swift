@@ -285,11 +285,45 @@ struct PopoverAtomicWidgetView: View {
         }
     }
 
+    private var diskAvailableColor: Color {
+        let total = monitor.disk.totalSpaceBytes
+        let avail = monitor.disk.effectiveAvailableSpaceBytes
+        guard total > 0 else { return .secondary }
+        let ratio = Double(avail) / Double(total)
+        if ratio < 0.08 || avail < 10_000_000_000 {
+            return TarsierPalette.danger
+        }
+        if ratio < 0.15 || avail < 20_000_000_000 {
+            return TarsierPalette.warning
+        }
+        return .secondary
+    }
+
+    private var diskSpaceTooltip: String {
+        let total = monitor.disk.totalSpaceBytes
+        let effectiveAvail = monitor.disk.effectiveAvailableSpaceBytes
+        let immediateAvail = monitor.disk.availableSpaceBytes
+        let purgeable = monitor.disk.purgeableSpaceBytes
+        guard total > 0 else {
+            return L10n.t("点击查看磁盘性能详情", "Click to open Disk performance details")
+        }
+        if purgeable >= 10_000_000 {
+            return L10n.t(
+                "可用 \(ByteFormat.storageDecimal(effectiveAvail))（立即可用 \(ByteFormat.storageDecimal(immediateAvail)) · 可清除 \(ByteFormat.storageDecimal(purgeable))）/ 共 \(ByteFormat.storageDecimal(total))",
+                "Available \(ByteFormat.storageDecimal(effectiveAvail)) (Free \(ByteFormat.storageDecimal(immediateAvail)) · Purgeable \(ByteFormat.storageDecimal(purgeable))) / \(ByteFormat.storageDecimal(total))"
+            )
+        }
+        return L10n.t(
+            "可用 \(ByteFormat.storageDecimal(effectiveAvail)) / 共 \(ByteFormat.storageDecimal(total))",
+            "Available \(ByteFormat.storageDecimal(effectiveAvail)) / \(ByteFormat.storageDecimal(total))"
+        )
+    }
+
     private var diskCard: some View {
         clickableCard(tab: .disk) {
             if span >= 12 {
                 HStack(spacing: 8) {
-                    Label("\(L10n.t("磁盘", "Disk")) · \(monitor.disk.volumeName)", systemImage: "internaldrive")
+                    Label(L10n.t("磁盘", "Disk"), systemImage: "internaldrive")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -311,17 +345,18 @@ struct PopoverAtomicWidgetView: View {
                 .frame(height: 32)
                 HStack {
                     Text(L10n.t(
-                        "可用 \(ByteFormat.memoryCompact(monitor.disk.availableSpaceBytes))",
-                        "\(ByteFormat.memoryCompact(monitor.disk.availableSpaceBytes)) free"
+                        "可用 \(ByteFormat.storageDecimalCompact(monitor.disk.effectiveAvailableSpaceBytes))",
+                        "\(ByteFormat.storageDecimalCompact(monitor.disk.effectiveAvailableSpaceBytes)) free"
                     ))
+                    .foregroundStyle(diskAvailableColor)
                     Spacer()
                     Text(L10n.t(
-                        "总计 \(ByteFormat.memoryCompact(monitor.disk.totalSpaceBytes))",
-                        "Total \(ByteFormat.memoryCompact(monitor.disk.totalSpaceBytes))"
+                        "总计 \(ByteFormat.storageDecimalCompact(monitor.disk.totalSpaceBytes))",
+                        "Total \(ByteFormat.storageDecimalCompact(monitor.disk.totalSpaceBytes))"
                     ))
+                    .foregroundStyle(.secondary)
                 }
                 .font(.system(size: 11).monospacedDigit())
-                .foregroundStyle(.secondary)
                 .lineLimit(1)
             } else {
                 HStack {
@@ -341,14 +376,15 @@ struct PopoverAtomicWidgetView: View {
                 )
                 .frame(height: 28)
                 Text(L10n.t(
-                    "可用 \(ByteFormat.memoryCompact(monitor.disk.availableSpaceBytes)) · \(monitor.disk.volumeName)",
-                    "\(ByteFormat.memoryCompact(monitor.disk.availableSpaceBytes)) free · \(monitor.disk.volumeName)"
+                    "可用 \(ByteFormat.storageDecimalCompact(monitor.disk.effectiveAvailableSpaceBytes))",
+                    "\(ByteFormat.storageDecimalCompact(monitor.disk.effectiveAvailableSpaceBytes)) free"
                 ))
                 .font(.system(size: 11).monospacedDigit())
-                .foregroundStyle(.secondary)
+                .foregroundStyle(diskAvailableColor)
                 .lineLimit(1)
             }
         }
+        .help(diskSpaceTooltip)
     }
 
     // MARK: - 2. Lightweight Status Category (4 / 6 / 12)

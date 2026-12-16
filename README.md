@@ -35,6 +35,8 @@ Drop a folder into **Storage** or select a volume to scan. Bubbles, a sunburst a
 
 Click the skipped folder count to see why folders were skipped and copy their paths. Approve **Scan as Admin** to retry those folders in read-only mode and merge the results into the original scan. Some system-protected folders may remain inaccessible.
 
+Disk sizes use decimal units. Available space includes purgeable APFS space. Hover over the Disk card for a breakdown. The menu bar panel highlights low space in color.
+
 - **Review cleanup candidates.** Compare Xcode build products, package and browser caches, logs and old installers in **Cleanup**. Each entry shows its size and what happens if you remove it. Rebuildable caches and release archives have different review labels.
 - **Uninstall an app.** In **Uninstaller**, review the app bundle, preferences, containers, caches and startup items together. Check shared containers and items with uncertain ownership individually. If you already removed the app, use **Orphan Leftovers** to look for remaining files.
 

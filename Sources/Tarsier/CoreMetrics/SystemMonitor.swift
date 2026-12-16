@@ -499,6 +499,16 @@ final class SystemMonitor: ObservableObject {
 
     init(historyStore: HistoryStore) {
         self.historyStore = historyStore
+        self.samplingState.netDiskCollector.onVolumeCapacityUpdated = { [weak self] in
+            guard let self else { return }
+            self.workerQueue.async { [weak self] in
+                guard let self else { return }
+                let volumes = self.sampling.netDiskCollector.recollectVolumesFromCache()
+                Task { @MainActor [weak self] in
+                    self?.applyVolumeSnapshot(volumes)
+                }
+            }
+        }
     }
 
     func start() {
@@ -564,6 +574,7 @@ final class SystemMonitor: ObservableObject {
         } else {
             let includePorts = layout.needsPortsRefresh(activeGroupTab: popoverTab)
             sampleNow(includeConnections: includePorts, forceAll: true)
+            refreshStorageVolumes()
             if layout.contains(.toolHideDesktopIcons) || layout.contains(.toolShowHiddenFiles) {
                 SystemToolManager.shared.refreshFinderTweaks()
             }
@@ -1229,8 +1240,8 @@ final class SystemMonitor: ObservableObject {
                 self.uninstallerState.lastReport = report
                 if failedItems.isEmpty {
                     self.showToast(L10n.t(
-                        "已将「\(plan.app.name)」及 \(removedCount) 项移至废纸篓（释放 \(ByteFormat.memory(freedBytes))）",
-                        "Moved \"\(plan.app.name)\" (\(removedCount) items, \(ByteFormat.memory(freedBytes))) to Trash"
+                        "已将「\(plan.app.name)」及 \(removedCount) 项移至废纸篓（释放 \(ByteFormat.storageDecimal(freedBytes))）",
+                        "Moved \"\(plan.app.name)\" (\(removedCount) items, \(ByteFormat.storageDecimal(freedBytes))) to Trash"
                     ))
                 } else {
                     self.showToast(L10n.t(
@@ -1298,8 +1309,8 @@ final class SystemMonitor: ObservableObject {
         if failedCount == 0 {
             uninstallerState.orphanGroups.removeAll { $0.id == group.id }
             showToast(L10n.t(
-                "已清理「\(group.displayName)」残留（\(removedCount) 项 · \(ByteFormat.memory(freedBytes))）",
-                "Cleaned \"\(group.displayName)\" leftovers (\(removedCount) items · \(ByteFormat.memory(freedBytes)))"
+                "已清理「\(group.displayName)」残留（\(removedCount) 项 · \(ByteFormat.storageDecimal(freedBytes))）",
+                "Cleaned \"\(group.displayName)\" leftovers (\(removedCount) items · \(ByteFormat.storageDecimal(freedBytes)))"
             ))
         } else {
             showToast(L10n.t(
@@ -1317,13 +1328,29 @@ final class SystemMonitor: ObservableObject {
         SystemPermissionCenter.shared.refresh(.fullDiskAccess)
         workerQueue.async { [weak self] in
             guard let self else { return }
-            let volumes = self.sampling.netDiskCollector.refreshVolumesNow()
-            Task { @MainActor in
-                self.storageState.volumes = volumes
-                if !volumes.isEmpty {
-                    self.disk.volumes = volumes
-                }
+            let volumes = self.sampling.netDiskCollector.refreshVolumesNow(forceImportant: true)
+            Task { @MainActor [weak self] in
+                self?.applyVolumeSnapshot(volumes)
             }
+        }
+    }
+
+    /// 统一将最新卷容量同步到 `storageState.volumes` 与 `disk` 主指标并广播视图更新，
+    /// 避免删除文件 / 清空废纸篓后浮窗与顶部百分比卡片仍停留在旧值。
+    func applyVolumeSnapshot(_ volumes: [DiskVolumeInfo]) {
+        storageState.volumes = volumes
+        guard !volumes.isEmpty else { return }
+        if isMainWindowVisible || isPopoverVisible {
+            objectWillChange.send()
+        }
+        disk.volumes = volumes
+        if let root = volumes.first(where: \.isRootVolume) ?? volumes.first {
+            disk.volumeName = root.name
+            disk.fileSystemType = root.fileSystemType
+            disk.totalSpaceBytes = root.totalBytes
+            disk.availableSpaceBytes = root.availableBytes
+            disk.purgeableSpaceBytes = root.purgeableBytes
+            disk.usedSpaceBytes = root.usedBytes
         }
     }
 
@@ -1623,8 +1650,8 @@ final class SystemMonitor: ObservableObject {
                 self.storageState.cleanupResult = result
                 self.storageState.isScanningCleanup = false
                 self.showToast(L10n.t(
-                    "空间清理扫描完成：发现 \(result.targets.count) 项，可回收 \(ByteFormat.memory(result.totalReclaimableBytes))",
-                    "Cleanup scan complete: \(result.targets.count) items (\(ByteFormat.memory(result.totalReclaimableBytes)))"
+                    "空间清理扫描完成：发现 \(result.targets.count) 项，可回收 \(ByteFormat.storageDecimal(result.totalReclaimableBytes))",
+                    "Cleanup scan complete: \(result.targets.count) items (\(ByteFormat.storageDecimal(result.totalReclaimableBytes)))"
                 ))
             }
         }
@@ -1685,13 +1712,13 @@ final class SystemMonitor: ObservableObject {
                     ))
                 } else if report.permanentlyFreedBytes > 0 {
                     self.showToast(L10n.t(
-                        "已清空废纸篓，释放 \(ByteFormat.memory(report.permanentlyFreedBytes))",
-                        "Emptied Trash and freed \(ByteFormat.memory(report.permanentlyFreedBytes))"
+                        "已清空废纸篓，释放 \(ByteFormat.storageDecimal(report.permanentlyFreedBytes))",
+                        "Emptied Trash and freed \(ByteFormat.storageDecimal(report.permanentlyFreedBytes))"
                     ))
                 } else if report.movedToTrashBytes > 0 {
                     self.showToast(L10n.t(
-                        "已将 \(ByteFormat.memory(report.movedToTrashBytes)) 清理项移至废纸篓（清空废纸篓可立即释放容量）",
-                        "Moved \(ByteFormat.memory(report.movedToTrashBytes)) to Trash (empty Trash to reclaim space immediately)"
+                        "已将 \(ByteFormat.storageDecimal(report.movedToTrashBytes)) 清理项移至废纸篓（清空废纸篓可立即释放容量）",
+                        "Moved \(ByteFormat.storageDecimal(report.movedToTrashBytes)) to Trash (empty Trash to reclaim space immediately)"
                     ))
                 }
             }
