@@ -1334,10 +1334,7 @@ private struct PopoverEditorCanvasPreview: View {
             ))
             .font(.system(size: 10.5).monospacedDigit())
             .foregroundStyle(.tertiary)
-            Spacer()
-            Text(L10n.t("查看历史分析 →", "History Analysis →"))
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(TarsierPalette.accent.opacity(0.65))
+            Spacer(minLength: 0)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)

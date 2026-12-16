@@ -972,13 +972,7 @@ struct MenuBarPopoverView: View {
                     .font(.system(size: 11).monospacedDigit())
                     .foregroundStyle(.secondary)
             }
-            Spacer()
-            Button(L10n.t("查看历史分析 →", "History Analysis →")) {
-                onOpenMainWindow(.history, nil)
-            }
-            .buttonStyle(.plain)
-            .font(.system(size: 11, weight: .medium))
-            .foregroundStyle(TarsierPalette.accent)
+            Spacer(minLength: 0)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
