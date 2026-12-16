@@ -364,11 +364,11 @@ struct ProcessTerminationTests {
             keepAlive: true,
             startInterval: nil
         )
-        let stopCmd = try #require(StartupManager.buildPrivilegedToggleShellCommand(item: daemon, enabled: false, uid: 501))
+        let stopCmd = try #require(StartupManager.buildToggleShellCommand(item: daemon, enabled: false, uid: 501))
         #expect(stopCmd.contains("/bin/launchctl bootout 'system/com.sangfor.ECAgent'"))
         #expect(stopCmd.contains("/bin/launchctl disable 'system/com.sangfor.ECAgent'"))
 
-        let startCmd = try #require(StartupManager.buildPrivilegedToggleShellCommand(item: daemon, enabled: true, uid: 501))
+        let startCmd = try #require(StartupManager.buildToggleShellCommand(item: daemon, enabled: true, uid: 501))
         #expect(startCmd.contains("/bin/launchctl enable 'system/com.sangfor.ECAgent'"))
         #expect(startCmd.contains("/bin/launchctl bootstrap 'system' '/Library/LaunchDaemons/com.sangfor.ECAgent.plist'"))
 
@@ -379,6 +379,57 @@ struct ProcessTerminationTests {
         #expect(parsed?.stopped == 2)
         #expect(parsed?.failed == 0)
         #expect(StartupManager.parseBatchStopOutput("invalid") == nil)
+        #expect(StartupManager.parseBatchStopOutput("STOPPED=2 FAILED=1 FAILED=0") == nil)
+        #expect(!StartupActionResult.incompleteStop(stopped: 1, total: 2).didStopAll)
+        #expect(!StartupActionResult.cancelled.didStopAll)
+        #expect(!StartupActionResult.commandFailed("denied").didStopAll)
+        #expect(StartupActionResult.stoppedMultiple(2).didStopAll)
+    }
+
+    @Test func serviceStopChecksDisableAndConfirmsUnloadedForEveryItem() throws {
+        let daemon = StartupItem(
+            label: "com.test.first", displayName: "First", program: "/bin/true",
+            plistPath: "/Library/LaunchDaemons/com.test.first.plist", scope: .systemDaemon,
+            isEnabled: true, isRunning: true, pid: nil, runAtLoad: true, keepAlive: true, startInterval: nil
+        )
+        var other = daemon
+        other.label = "com.test.second"
+        other.plistPath = "/Library/LaunchDaemons/com.test.second.plist"
+        let stop = try #require(StartupManager.buildToggleShellCommand(item: daemon, enabled: false, uid: 501))
+        let start = try #require(StartupManager.buildToggleShellCommand(item: daemon, enabled: true, uid: 501))
+        let batch = try #require(StartupManager.buildPrivilegedBatchStopShellCommand(items: [daemon, other, other], uid: 501))
+
+        // 仅执行生成的控制流，所有 launchctl 调用均替换为本地 shell 函数。
+        func run(_ command: String, toggle: Int, probe: Int) throws -> SystemToolCommandRunner.CommandOutput {
+            let stub = """
+            test_launchctl() {
+              case "$1" in
+                enable|disable) [ "$2" = system/com.test.first ] && return \(toggle) || return 0 ;;
+                print) return \(probe) ;;
+                *) return 0 ;;
+              esac
+            }
+            """
+            let script = command.replacingOccurrences(of: "/bin/launchctl", with: "test_launchctl")
+                .replacingOccurrences(of: "/bin/sleep 0.1", with: ":")
+            try #require(script.contains("test_launchctl") && !script.contains("/bin/launchctl"))
+            return SystemToolCommandRunner.run("/bin/sh", arguments: ["-c", stub + "\n" + script])
+        }
+        #expect(try run(stop, toggle: 5, probe: 113).exitCode != 0)
+        #expect(try run(stop, toggle: 0, probe: 113).exitCode == 0)
+        #expect(try run(stop, toggle: 0, probe: 1).exitCode != 0)
+        #expect(try run(stop, toggle: 0, probe: 0).exitCode != 0)
+        #expect(try run(start, toggle: 0, probe: 113).exitCode == 0)
+        #expect(try run(start, toggle: 5, probe: 113).exitCode != 0)
+        #expect(try run(batch, toggle: 5, probe: 113).stdout == "STOPPED=1 FAILED=1")
+        #expect(try run(batch, toggle: 0, probe: 113).stdout == "STOPPED=2 FAILED=0")
+        #expect(try run(batch, toggle: 0, probe: 1).stdout == "STOPPED=0 FAILED=2")
+        var agent = daemon
+        agent.scope = .systemAgent
+        agent.plistPath = "/Library/LaunchAgents/com.test.first.plist"
+        let userStop = try #require(StartupManager.buildToggleShellCommand(item: agent, enabled: false, uid: 501))
+        #expect(userStop.contains("disable 'gui/501/com.test.first'"))
+        #expect(try run(userStop, toggle: 0, probe: 1).exitCode != 0)
     }
 
     @Test @MainActor func terminationStateTracksAndPrunesRespawnNotices() {

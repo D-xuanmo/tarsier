@@ -1712,7 +1712,6 @@ final class SystemMonitor: ObservableObject {
             return
         }
         let targetEnabled = !item.isRunning
-        let needsPrompt = item.scope == .systemDaemon || item.scope == .systemAgent
         let prompt = targetEnabled
             ? L10n.t(
                 "Tarsier 需要管理员权限，以启动系统服务 \(item.label)。",
@@ -1740,7 +1739,7 @@ final class SystemMonitor: ObservableObject {
                 if res != .cancelled {
                     self.showToast(res.localizedMessage)
                 }
-                if !targetEnabled {
+                if res.didStopAll {
                     self.terminationState.clearRespawned(executablePaths: [item.program])
                 }
                 self.schedulePostTerminationRefresh(includeFileLocks: false)
@@ -1749,7 +1748,6 @@ final class SystemMonitor: ObservableObject {
                 }
             }
         }
-        _ = needsPrompt
     }
 
     func stopManagedServices(for process: ProcessItem) {
@@ -1803,7 +1801,9 @@ final class SystemMonitor: ObservableObject {
                 guard let self else { return }
                 self.startupState.isPerformingAction = false
                 self.startupItems = updated
-                self.terminationState.clearRespawned(executablePaths: clearedPaths)
+                if res.didStopAll {
+                    self.terminationState.clearRespawned(executablePaths: clearedPaths)
+                }
                 if res != .cancelled {
                     self.showToast(res.localizedMessage)
                 }

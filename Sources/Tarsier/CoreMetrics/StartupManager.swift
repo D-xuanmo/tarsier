@@ -20,9 +20,17 @@ enum StartupActionResult: Sendable, Equatable {
     case started(String)
     case stopped(String)
     case stoppedMultiple(Int)
+    case incompleteStop(stopped: Int, total: Int)
     case cancelled
     case commandFailed(String)
     case launchError(String)
+
+    var didStopAll: Bool {
+        switch self {
+        case .stopped, .stoppedMultiple: return true
+        default: return false
+        }
+    }
 
     @MainActor
     var localizedMessage: String {
@@ -40,6 +48,11 @@ enum StartupActionResult: Sendable, Equatable {
             return L10n.t(
                 "已停用 \(count) 个守护服务",
                 "Stopped \(count) managed \(count == 1 ? "service" : "services")"
+            )
+        case .incompleteStop(let stopped, let total):
+            return L10n.t(
+                "已确认停用 \(stopped)/\(total) 个服务，其余服务未能确认停用",
+                "Confirmed \(stopped) of \(total) services stopped. Check the remaining services."
             )
         case .cancelled:
             return ""
@@ -114,10 +127,6 @@ final class StartupManager: Sendable {
             return false
         }
         return normalized.hasPrefix(allowedDir)
-    }
-
-    static func shellQuote(_ arg: String) -> String {
-        "'" + arg.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
     static func matchingStartupItems(
@@ -332,192 +341,109 @@ final class StartupManager: Sendable {
     /// 批量停用一组关联的启动项/守护服务（用户级先直接停，系统级合并为一次管理员授权）。
     func stopServices(_ items: [StartupItem], prompt: String) -> StartupActionResult {
         let uid = getuid()
-        var uniqueItems: [StartupItem] = []
         var seen: Set<String> = []
-        for item in items where Self.isSafeLabel(item.label) && Self.isSafePlistPath(item.plistPath, scope: item.scope) {
-            if seen.insert(item.plistPath).inserted {
-                uniqueItems.append(item)
-            }
-        }
-        guard !uniqueItems.isEmpty else {
-            return .commandFailed("No valid startup services to stop")
+        let uniqueItems = items.filter { seen.insert($0.plistPath).inserted }
+        guard !uniqueItems.isEmpty, uniqueItems.allSatisfy({
+            Self.isSafeLabel($0.label) && Self.isSafePlistPath($0.plistPath, scope: $0.scope)
+        }) else {
+            return .commandFailed("Invalid startup service")
         }
 
-        var stoppedCount = 0
-        var privilegedItems: [StartupItem] = []
-
+        var stopped = 0
+        var privileged: [StartupItem] = []
         for item in uniqueItems {
-            switch item.scope {
-            case .userAgent:
-                if case .stopped = runDirectLaunchctl(item: item, enabled: false, uid: uid) {
-                    stoppedCount += 1
-                }
-            case .systemAgent:
-                if case .stopped = runDirectLaunchctl(item: item, enabled: false, uid: uid) {
-                    stoppedCount += 1
-                } else {
-                    privilegedItems.append(item)
-                }
-            case .systemDaemon:
-                privilegedItems.append(item)
-            case .all:
-                break
+            if item.scope == .systemDaemon {
+                privileged.append(item)
+            } else if runDirectLaunchctl(item: item, enabled: false, uid: uid).didStopAll {
+                stopped += 1
+            } else if item.scope == .systemAgent {
+                privileged.append(item)
             }
         }
 
-        if privilegedItems.isEmpty {
-            if stoppedCount == 1, let only = uniqueItems.first {
-                return .stopped(only.displayName)
+        let total = uniqueItems.count
+        if !privileged.isEmpty {
+            guard let command = Self.buildPrivilegedBatchStopShellCommand(items: privileged, uid: uid) else {
+                return .incompleteStop(stopped: stopped, total: total)
             }
-            return stoppedCount > 0 ? .stoppedMultiple(stoppedCount) : .commandFailed("Failed to stop services")
-        }
-
-        guard let shellCmd = Self.buildPrivilegedBatchStopShellCommand(items: privilegedItems, uid: uid) else {
-            return stoppedCount > 0 ? .stoppedMultiple(stoppedCount) : .commandFailed("No valid privileged services")
-        }
-
-        let res = Self.runPrivilegedAppleScriptSync(shellCommand: shellCmd, prompt: prompt)
-        switch res {
-        case .success(let output):
-            let parsed = Self.parseBatchStopOutput(output)
-            let totalStopped = stoppedCount + (parsed?.stopped ?? 0)
-            if totalStopped > 0 {
-                if totalStopped == 1, uniqueItems.count == 1, let only = uniqueItems.first {
-                    return .stopped(only.displayName)
+            switch Self.runPrivilegedAppleScriptSync(shellCommand: command, prompt: prompt) {
+            case .success(let output):
+                guard let result = Self.parseBatchStopOutput(output),
+                      result.stopped <= privileged.count,
+                      result.failed == privileged.count - result.stopped else {
+                    return .incompleteStop(stopped: stopped, total: total)
                 }
-                return .stoppedMultiple(totalStopped)
+                stopped += result.stopped
+            case .cancelled:
+                if privileged.count == total { return .cancelled }
+            case .failure(let message):
+                if stopped == 0 { return .commandFailed(message) }
             }
-            return .commandFailed(output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? "Service could not be unloaded"
-                : output.trimmingCharacters(in: .whitespacesAndNewlines))
-        case .cancelled:
-            return stoppedCount > 0 ? .stoppedMultiple(stoppedCount) : .cancelled
-        case .failure(let msg):
-            return stoppedCount > 0 ? .stoppedMultiple(stoppedCount) : .commandFailed(msg)
         }
+        guard stopped == total else { return .incompleteStop(stopped: stopped, total: total) }
+        return total == 1 ? .stopped(uniqueItems[0].displayName) : .stoppedMultiple(total)
     }
 
-    static func buildPrivilegedToggleShellCommand(item: StartupItem, enabled: Bool, uid: uid_t) -> String? {
+    /// 用户级、管理员单项和批量操作共用同一个退出状态。批量执行时每一项在独立子 shell 中运行。
+    static func buildToggleShellCommand(item: StartupItem, enabled: Bool, uid: uid_t) -> String? {
         guard isSafeLabel(item.label), isSafePlistPath(item.plistPath, scope: item.scope) else { return nil }
         let domain = item.scope == .systemDaemon ? "system" : "gui/\(uid)"
-        let target = shellQuote("\(domain)/\(item.label)")
-        let plist = shellQuote(item.plistPath)
-        let domainQuoted = shellQuote(domain)
+        let target = SystemToolCommandRunner.shellQuote("\(domain)/\(item.label)")
+        let plist = SystemToolCommandRunner.shellQuote(item.plistPath)
+        let domainQuoted = SystemToolCommandRunner.shellQuote(domain)
 
         if enabled {
-            return [
-                "(/bin/launchctl enable \(target) >/dev/null 2>&1 || true)",
-                "(/bin/launchctl bootstrap \(domainQuoted) \(plist) || (/bin/launchctl print \(target) >/dev/null 2>&1 && /bin/launchctl kickstart -k \(target)))"
-            ].joined(separator: "; ")
-        } else {
-            return [
-                "(/bin/launchctl bootout \(target) >/dev/null 2>&1 || /bin/launchctl bootout \(domainQuoted) \(plist) >/dev/null 2>&1 || true)",
-                "(/bin/launchctl disable \(target) >/dev/null 2>&1 || true)",
-                "i=0; while /bin/launchctl print \(target) >/dev/null 2>&1 && [ $i -lt 15 ]; do /bin/sleep 0.1; i=$((i + 1)); done",
-                "if /bin/launchctl print \(target) >/dev/null 2>&1; then echo \"Still loaded: \(item.label)\" >&2; exit 1; fi"
-            ].joined(separator: "; ")
+            return "/bin/launchctl enable \(target) && " +
+                "(/bin/launchctl bootstrap \(domainQuoted) \(plist) || " +
+                "(/bin/launchctl print \(target) >/dev/null 2>&1 && /bin/launchctl kickstart -k \(target)))"
         }
+
+        // launchctl print 的 113 表示域中没有该服务。拒绝访问等其他错误不能证明服务已卸载。
+        return [
+            "/bin/launchctl disable \(target) || exit 1",
+            "/bin/launchctl bootout \(target) >/dev/null 2>&1 || /bin/launchctl bootout \(domainQuoted) \(plist) >/dev/null 2>&1",
+            "i=0",
+            "while :; do /bin/launchctl print \(target) >/dev/null 2>&1; status=$?",
+            "if [ $status -eq 113 ]; then exit 0; fi",
+            "if [ $status -ne 0 ]; then echo 'Cannot verify service' \(target) >&2; exit 1; fi",
+            "if [ $i -ge 15 ]; then echo 'Still loaded' \(target) >&2; exit 1; fi",
+            "/bin/sleep 0.1; i=$((i + 1)); done"
+        ].joined(separator: "; ")
     }
 
     static func buildPrivilegedBatchStopShellCommand(items: [StartupItem], uid: uid_t) -> String? {
-        var valid: [StartupItem] = []
+        guard !items.isEmpty else { return nil }
         var seen: Set<String> = []
-        for item in items where isSafeLabel(item.label) && isSafePlistPath(item.plistPath, scope: item.scope) {
-            if seen.insert(item.plistPath).inserted {
-                valid.append(item)
-            }
-        }
-        guard !valid.isEmpty else { return nil }
-
-        var parts: [String] = ["stopped=0; failed=0"]
-        for item in valid {
-            let domain = item.scope == .systemDaemon ? "system" : "gui/\(uid)"
-            let target = shellQuote("\(domain)/\(item.label)")
-            let plist = shellQuote(item.plistPath)
-            let domainQuoted = shellQuote(domain)
-            parts.append(
-                "(/bin/launchctl bootout \(target) >/dev/null 2>&1 || /bin/launchctl bootout \(domainQuoted) \(plist) >/dev/null 2>&1 || true); " +
-                "(/bin/launchctl disable \(target) >/dev/null 2>&1 || true); " +
-                "i=0; while /bin/launchctl print \(target) >/dev/null 2>&1 && [ $i -lt 12 ]; do /bin/sleep 0.1; i=$((i + 1)); done; " +
-                "if /bin/launchctl print \(target) >/dev/null 2>&1; then failed=$((failed + 1)); else stopped=$((stopped + 1)); fi"
-            )
+        var parts = ["stopped=0; failed=0"]
+        for item in items where seen.insert(item.plistPath).inserted {
+            guard let command = buildToggleShellCommand(item: item, enabled: false, uid: uid) else { return nil }
+            parts.append("if ( \(command) ); then stopped=$((stopped + 1)); else failed=$((failed + 1)); fi")
         }
         parts.append("echo \"STOPPED=$stopped FAILED=$failed\"")
         return parts.joined(separator: "; ")
     }
 
     static func parseBatchStopOutput(_ output: String) -> (stopped: Int, failed: Int)? {
-        var stopped: Int?
-        var failed: Int?
-        for token in output.split(whereSeparator: { $0.isWhitespace || $0.isNewline }) {
-            if token.hasPrefix("STOPPED="), let v = Int(token.dropFirst("STOPPED=".count)), v >= 0 {
-                stopped = v
-            } else if token.hasPrefix("FAILED="), let v = Int(token.dropFirst("FAILED=".count)), v >= 0 {
-                failed = v
-            }
-        }
-        guard let stopped, let failed else { return nil }
+        let tokens = output.split(whereSeparator: \.isWhitespace)
+        guard tokens.count == 2, tokens[0].hasPrefix("STOPPED="), tokens[1].hasPrefix("FAILED="),
+              let stopped = Int(tokens[0].dropFirst("STOPPED=".count)), stopped >= 0,
+              let failed = Int(tokens[1].dropFirst("FAILED=".count)), failed >= 0 else { return nil }
         return (stopped, failed)
     }
 
     private func runDirectLaunchctl(item: StartupItem, enabled: Bool, uid: uid_t) -> StartupActionResult {
-        let domain = "gui/\(uid)"
-        let target = "\(domain)/\(item.label)"
-
-        if enabled {
-            _ = runLaunchctlSync(["enable", target])
-            let boot = runLaunchctlSync(["bootstrap", domain, item.plistPath])
-            if boot.status == 0 {
-                return .started(item.displayName)
-            }
-            // 若已处于加载状态则尝试 kickstart
-            let kick = runLaunchctlSync(["kickstart", "-k", target])
-            if kick.status == 0 {
-                return .started(item.displayName)
-            }
-            return .commandFailed(boot.stderr.isEmpty ? "launchctl exit \(boot.status)" : boot.stderr)
-        } else {
-            let bootoutTarget = runLaunchctlSync(["bootout", target])
-            if bootoutTarget.status == 0 {
-                _ = runLaunchctlSync(["disable", target])
-                return .stopped(item.displayName)
-            }
-            let bootoutPlist = runLaunchctlSync(["bootout", domain, item.plistPath])
-            if bootoutPlist.status == 0 {
-                _ = runLaunchctlSync(["disable", target])
-                return .stopped(item.displayName)
-            }
-            // 若服务本身已经未加载，视为已停用并禁用自动拉起
-            let check = runLaunchctlSync(["print", target])
-            if check.status != 0 {
-                _ = runLaunchctlSync(["disable", target])
-                return .stopped(item.displayName)
-            }
-            let err = bootoutTarget.stderr.isEmpty ? bootoutPlist.stderr : bootoutTarget.stderr
-            return .commandFailed(err.isEmpty ? "launchctl exit \(bootoutTarget.status)" : err)
+        guard let command = Self.buildToggleShellCommand(item: item, enabled: enabled, uid: uid) else {
+            return .commandFailed("Invalid service configuration")
         }
-    }
-
-    private func runLaunchctlSync(_ arguments: [String]) -> (status: Int32, stderr: String) {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        proc.arguments = arguments
-        let errPipe = Pipe()
-        proc.standardOutput = Pipe()
-        proc.standardError = errPipe
-        do {
-            try proc.run()
-        } catch {
-            return (-1, error.localizedDescription)
+        let result = SystemToolCommandRunner.run("/bin/sh", arguments: ["-c", command])
+        guard result.exitCode == 0 else {
+            return .commandFailed(result.stderr.isEmpty ? "launchctl exit \(result.exitCode)" : result.stderr)
         }
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-        proc.waitUntilExit()
-        let err = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return (proc.terminationStatus, err)
+        return enabled ? .started(item.displayName) : .stopped(item.displayName)
     }
 
     private func runPrivilegedToggle(item: StartupItem, enabled: Bool, uid: uid_t, prompt: String) -> StartupActionResult {
-        guard let shellCmd = Self.buildPrivilegedToggleShellCommand(item: item, enabled: enabled, uid: uid) else {
+        guard let shellCmd = Self.buildToggleShellCommand(item: item, enabled: enabled, uid: uid) else {
             return .commandFailed("Invalid service configuration")
         }
         switch Self.runPrivilegedAppleScriptSync(shellCommand: shellCmd, prompt: prompt) {
