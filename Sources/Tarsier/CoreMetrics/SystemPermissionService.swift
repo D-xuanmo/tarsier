@@ -132,10 +132,16 @@ enum SystemPermissionKind: String, CaseIterable, Identifiable, Sendable {
 
     @MainActor
     var localizedResetFallbackMessage: String {
-        L10n.t(
-            "未自动重置：请在系统设置选中 Tarsier 点左下角「−」移除后再点「+」重新添加",
-            "Not reset automatically: select Tarsier in System Settings, click '−' to remove, then '+' to re-add"
+        let target = usesKeyLockHelper ? L10n.t(KeyLockProtocol.displayNameZh, KeyLockProtocol.displayNameEn) : "Tarsier"
+        return L10n.t(
+            "未能完成自动重置，请在系统设置中移除并重新添加「\(target)」",
+            "Reset incomplete. Remove and re-add \(target) in System Settings."
         )
+    }
+
+    @MainActor
+    var usesKeyLockHelper: Bool {
+        (self == .accessibility || self == .inputMonitoring) && KeyLockHelperManager.shared.isHelperAvailable
     }
 
     var systemSettingsURL: URL? {
@@ -276,37 +282,41 @@ enum SystemPermissionService {
             .joined(separator: " && ")
     }
 
+    static func buildKeyLockResetCommand(
+        for kind: SystemPermissionKind,
+        mainID: String = Bundle.main.bundleIdentifier ?? "com.tarsier.monitor"
+    ) -> String {
+        let helper = buildResetCommand(for: kind, bundleIdentifier: KeyLockProtocol.bundleIdentifier)
+        let main = buildResetCommand(for: kind, bundleIdentifier: mainID)
+        return "\(helper) && \(main)"
+    }
+
     /// 统一清理指定 TCC 权限的旧签名记录，并在完成后打开对应系统设置页
     @MainActor
     static func resetRecordAndPrompt(
         for kind: SystemPermissionKind,
         completion: @escaping @MainActor (Bool) -> Void
     ) {
-        let useKeyLockHelper = (kind == .accessibility || kind == .inputMonitoring)
-            && KeyLockHelperManager.shared.ensureInstalled() != nil
-        let targetBundleID = useKeyLockHelper
-            ? KeyLockProtocol.bundleIdentifier
-            : (Bundle.main.bundleIdentifier ?? "com.tarsier.monitor")
-        let cmd: String
-        if useKeyLockHelper {
-            let mainID = Bundle.main.bundleIdentifier ?? "com.tarsier.monitor"
-            cmd = "\(buildResetCommand(for: kind, bundleIdentifier: targetBundleID)) ; \(buildResetCommand(for: kind, bundleIdentifier: mainID)) || true"
-        } else {
-            cmd = buildResetCommand(for: kind, bundleIdentifier: targetBundleID)
+        let useKeyLockHelper = kind.usesKeyLockHelper
+        if useKeyLockHelper, KeyLockHelperManager.shared.ensureInstalled() == nil {
+            openSystemSettings(for: kind)
+            completion(false)
+            return
         }
+        let cmd = useKeyLockHelper ? buildKeyLockResetCommand(for: kind) : buildResetCommand(for: kind)
         let prompt = kind.localizedResetAdminPrompt
 
         DispatchQueue.global(qos: .userInitiated).async {
             let res = SystemToolCommandRunner.runAdministratorShell(cmd, prompt: prompt)
             Task { @MainActor in
                 let succeeded = (res.exitCode == 0)
-                if kind == .accessibility {
+                if succeeded, kind == .accessibility {
                     if useKeyLockHelper {
                         KeyLockHelperManager.shared.requestAccessibilityPrompt()
                     } else {
                         _ = requestAccessibilityWithPrompt()
                     }
-                } else if kind == .inputMonitoring {
+                } else if succeeded, kind == .inputMonitoring {
                     if useKeyLockHelper {
                         KeyLockHelperManager.shared.requestInputMonitoringPrompt()
                     } else {
@@ -436,8 +446,7 @@ final class SystemPermissionCenter: ObservableObject {
     }
 
     func refresh(_ kind: SystemPermissionKind) {
-        if (kind == .accessibility || kind == .inputMonitoring),
-           KeyLockHelperManager.shared.isHelperAvailable {
+        if kind.usesKeyLockHelper {
             if let cached = KeyLockHelperManager.shared.readLatestState() {
                 applyKeyLockHelperState(cached)
             } else {
@@ -522,7 +531,7 @@ final class SystemPermissionCenter: ObservableObject {
                 return
             }
             self.resettingKinds.remove(kind)
-            if kind.requiresAppRelaunchAfterGrant {
+            if succeeded && kind.requiresAppRelaunchAfterGrant && !kind.usesKeyLockHelper {
                 self.pendingRelaunchKinds.insert(kind)
             }
             self.refreshAll()

@@ -160,6 +160,23 @@ struct SystemToolsTests {
         #expect(!SystemPermissionKind.accessibility.requiresAppRelaunchAfterGrant)
     }
 
+    @Test func keyLockResetRequiresEveryPermissionResetToSucceed() throws {
+        for kind in [SystemPermissionKind.accessibility, .inputMonitoring] {
+            let command = SystemPermissionService.buildKeyLockResetCommand(for: kind, mainID: "com.tarsier.monitor")
+            let script = command.replacingOccurrences(of: "/usr/bin/tccutil", with: "test_reset")
+            try #require(script.contains("test_reset") && !script.contains("/usr/bin/tccutil"))
+            func run(failing: String) -> Int32 {
+                let stub = "test_reset() { [ \"$2:$3\" != \"\(failing)\" ]; }"
+                return SystemToolCommandRunner.run("/bin/sh", arguments: ["-c", stub + "\n" + script]).exitCode
+            }
+            #expect(run(failing: "") == 0)
+            for service in kind.tccResetServiceNames {
+                #expect(run(failing: "\(service):\(KeyLockProtocol.bundleIdentifier)") != 0)
+                #expect(run(failing: "\(service):com.tarsier.monitor") != 0)
+            }
+        }
+    }
+
     @Test func fullDiskAccessEvaluationAggregatesProbeOutcomesCorrectly() {
         let targets = SystemPermissionService.defaultFullDiskAccessProbeTargets(homeDirectory: "/Users/tester")
         #expect(targets.count >= 6)
