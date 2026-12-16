@@ -15,6 +15,7 @@ struct ToolboxView: View {
     @State private var selectedCategory: SystemToolCategory = .all
     @State private var searchText: String = ""
     @State private var showChargeLimitAdvanced: Bool = false
+    @State private var showProxyInspectorPopover: Bool = false
 
     private var normalizedQuery: String {
         searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -907,11 +908,31 @@ struct ToolboxView: View {
                             .foregroundStyle(.tertiary)
                             .help(L10n.t("首次执行需管理员授权安装免密助手，之后免密", "Requires one-time admin approval to enable passwordless helper"))
                     }
+
+                    if tool.id == .systemProxyReset {
+                        Button {
+                            openProxyInspectorPopover()
+                        } label: {
+                            Image(systemName: "info.circle")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(showProxyInspectorPopover ? TarsierPalette.accent : Color.secondary.opacity(0.72))
+                                .frame(width: 16, height: 16)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help(L10n.t("查看系统代理说明与各网络接口详情", "View system proxy explanation and interface details"))
+                    }
                 }
 
                 rowSubtitle(for: tool)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                if tool.id == .systemProxyReset {
+                    openProxyInspectorPopover()
+                }
+            }
 
             rowTrailingControl(for: tool, isRunning: isRunning)
         }
@@ -922,16 +943,22 @@ struct ToolboxView: View {
     @ViewBuilder
     private func rowSubtitle(for tool: SystemToolDescriptor) -> some View {
         if tool.id == .systemProxyReset {
-            if toolManager.isInspectingProxies {
+            if toolManager.isInspectingProxies && toolManager.proxySnapshots.isEmpty {
                 Text(L10n.t("正在检测网络代理状态...", "Checking network proxy status..."))
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             } else if let error = toolManager.proxyReadError {
-                Text(L10n.t("代理状态读取失败，请重试", "Proxy status unavailable. Retry."))
-                    .font(.system(size: 11))
-                    .foregroundStyle(TarsierPalette.warning)
-                    .help(error)
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(TarsierPalette.warning)
+                        .frame(width: 5.5, height: 5.5)
+                    Text(L10n.t("代理状态读取失败，点击查看详情", "Proxy status unavailable — click for details"))
+                        .font(.system(size: 11))
+                        .foregroundStyle(TarsierPalette.warning)
+                        .lineLimit(1)
+                }
+                .help(error)
             } else {
                 let active = toolManager.proxySnapshots.filter(\.hasAnyActiveProxy)
                 if active.isEmpty {
@@ -939,18 +966,45 @@ struct ToolboxView: View {
                         Circle()
                             .fill(TarsierPalette.success)
                             .frame(width: 5.5, height: 5.5)
-                        Text(L10n.t("当前直连，未检测到活跃系统代理", "Direct connection — no active system proxy"))
+                        Text(L10n.t("当前直连 · 排查代理软件残留导致断网时使用", "Direct connection · clear stale proxies if apps lose network"))
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
+                            .truncationMode(.tail)
                     }
+                    .help(tool.localizedSubtitle)
                 } else {
-                    let detail = active.map { "\($0.serviceName): \($0.activeSummaries.joined(separator: ", "))" }.joined(separator: " · ")
-                    Text(detail)
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(TarsierPalette.warning)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                    let fullDetail = active
+                        .map { "\($0.serviceName): \($0.activeSummaries.joined(separator: ", "))" }
+                        .joined(separator: "\n")
+                    let summaryText: String = {
+                        if active.count == 1, let only = active.first {
+                            let protos = only.activeEntries.map(\.protocolLabel).joined(separator: " / ")
+                            return L10n.t(
+                                "\(only.serviceName) 已开启 \(protos) 代理 · 点击查看详情",
+                                "\(only.serviceName): \(protos) active · click to inspect"
+                            )
+                        } else {
+                            let names = active.prefix(2).map(\.serviceName).joined(separator: "、")
+                            let suffixZh = active.count > 2 ? "等" : ""
+                            let suffixEn = active.count > 2 ? "..." : ""
+                            return L10n.t(
+                                "\(active.count) 个网络服务已开启代理（\(names)\(suffixZh)）· 点击查看详情",
+                                "\(active.count) services have active proxies (\(names)\(suffixEn)) · click to inspect"
+                            )
+                        }
+                    }()
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(TarsierPalette.warning)
+                            .frame(width: 5.5, height: 5.5)
+                        Text(summaryText)
+                            .font(.system(size: 11))
+                            .foregroundStyle(TarsierPalette.warning)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    .help(fullDetail)
                 }
             }
         } else {
@@ -964,7 +1018,26 @@ struct ToolboxView: View {
 
     @ViewBuilder
     private func rowTrailingControl(for tool: SystemToolDescriptor, isRunning: Bool) -> some View {
-        if isRunning {
+        if tool.id == .systemProxyReset {
+            HStack(spacing: 6) {
+                TarsierIconButton(systemImage: "arrow.clockwise", size: 24) {
+                    toolManager.refreshProxySnapshots()
+                }
+                .disabled(toolManager.isInspectingProxies || isRunning)
+                .help(L10n.t("重新检查系统代理", "Recheck system proxies"))
+
+                TarsierActionButton(
+                    isRunning ? L10n.t("处理中...", "Working...") : L10n.t("查看", "Inspect"),
+                    variant: .secondary,
+                    size: .compact
+                ) {
+                    openProxyInspectorPopover()
+                }
+                .popover(isPresented: $showProxyInspectorPopover, arrowEdge: .bottom) {
+                    systemProxyInspectorPopover
+                }
+            }
+        } else if isRunning {
             ProgressView()
                 .controlSize(.small)
                 .frame(width: 64, alignment: .trailing)
@@ -994,24 +1067,6 @@ struct ToolboxView: View {
                 .toggleStyle(.switch)
                 .controlSize(.small)
 
-            case .systemProxyReset:
-                HStack(spacing: 6) {
-                    TarsierIconButton(systemImage: "arrow.clockwise", size: 24) {
-                        toolManager.refreshProxySnapshots()
-                    }
-                    .help(L10n.t("重新检查系统代理", "Recheck system proxies"))
-
-                    let hasActive = toolManager.activeProxyCount > 0
-                    TarsierActionButton(
-                        L10n.t("关闭代理", "Clear"),
-                        variant: hasActive ? .destructive : .secondary,
-                        size: .compact
-                    ) {
-                        toolManager.runAction(.systemProxyReset)
-                    }
-                    .disabled(!hasActive)
-                }
-
             default:
                 TarsierActionButton(
                     L10n.t("执行", "Run"),
@@ -1022,6 +1077,337 @@ struct ToolboxView: View {
                 }
             }
         }
+    }
+
+    // MARK: - System Proxy Inspector Popover
+
+    private func openProxyInspectorPopover() {
+        showProxyInspectorPopover = true
+        if toolManager.proxySnapshots.isEmpty && !toolManager.isInspectingProxies {
+            toolManager.refreshProxySnapshots()
+        }
+    }
+
+    private func openNetworkSystemSettings() {
+        let urls = [
+            "x-apple.systempreferences:com.apple.Network-Settings.extension",
+            "x-apple.systempreferences:com.apple.preference.network"
+        ]
+        for raw in urls {
+            if let url = URL(string: raw), NSWorkspace.shared.open(url) {
+                return
+            }
+        }
+    }
+
+    private var systemProxyInspectorPopover: some View {
+        let activeSnapshots = toolManager.proxySnapshots.filter(\.hasAnyActiveProxy)
+        let directSnapshots = toolManager.proxySnapshots.filter { !$0.hasAnyActiveProxy }
+        let isClearing = toolManager.runningToolIDs.contains(.systemProxyReset)
+        let showAdminLock = !fanHelper.status.isReady
+
+        return VStack(alignment: .leading, spacing: 11) {
+            // 顶部标题与状态徽章
+            HStack(spacing: 8) {
+                Image(systemName: "network.badge.shield.half.filled")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(activeSnapshots.isEmpty ? TarsierPalette.network : TarsierPalette.warning)
+
+                Text(L10n.t("系统代理速查与重置", "System Proxy Inspector"))
+                    .font(.system(size: 13, weight: .semibold))
+
+                Spacer(minLength: 4)
+
+                if toolManager.isInspectingProxies {
+                    HStack(spacing: 5) {
+                        ProgressView()
+                            .controlSize(.mini)
+                        Text(L10n.t("检测中", "Checking"))
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(TarsierPalette.subtleSurface, in: Capsule())
+                } else if toolManager.proxyReadError != nil {
+                    statusPill(L10n.t("读取失败", "Error"), color: TarsierPalette.warning)
+                } else if activeSnapshots.isEmpty {
+                    statusPill(L10n.t("当前直连", "Direct"), color: TarsierPalette.success)
+                } else {
+                    statusPill(
+                        L10n.t("\(activeSnapshots.count) 个接口已开启", "\(activeSnapshots.count) Active"),
+                        color: TarsierPalette.warning
+                    )
+                }
+            }
+
+            // 用途说明
+            Text(
+                L10n.t(
+                    "查看 macOS 各网络服务是否配置了 HTTP / HTTPS / SOCKS / PAC 系统代理。当代理或抓包软件异常退出后残留无效配置导致断网时，可在此快速排查并一键恢复直连。",
+                    "Inspects active HTTP, HTTPS, SOCKS, and PAC proxies across macOS network services. Useful for clearing stale proxy settings left behind when a proxy or capture app exits unexpectedly."
+                )
+            )
+            .font(.system(size: 11))
+            .foregroundStyle(.secondary)
+            .lineSpacing(2.5)
+            .fixedSize(horizontal: false, vertical: true)
+
+            // 正在使用代理时的防误关提示
+            if !activeSnapshots.isEmpty {
+                HStack(alignment: .top, spacing: 7) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(TarsierPalette.warning)
+                        .padding(.top, 1.5)
+                    Text(
+                        L10n.t(
+                            "如果你当前正在正常使用代理或抓包软件，无需关闭；关闭后将立即中断对应接口的系统代理连接。",
+                            "If you are actively using a proxy or debugging tool, keep it enabled — clearing will disconnect proxied traffic on that interface."
+                        )
+                    )
+                    .font(.system(size: 11))
+                    .foregroundStyle(.primary.opacity(0.88))
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 7.5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(TarsierPalette.warningPillFill)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(TarsierPalette.warningPillBorder, lineWidth: 0.7)
+                        )
+                )
+            }
+
+            // 网络服务代理详情列表
+            if toolManager.isInspectingProxies && toolManager.proxySnapshots.isEmpty {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(L10n.t("正在读取 macOS 网络服务代理配置...", "Reading macOS network proxy settings..."))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .center)
+                .padding(.vertical, 18)
+            } else if let error = toolManager.proxyReadError {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(L10n.t("无法读取系统代理配置", "Unable to read system proxy settings"))
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(TarsierPalette.warning)
+                    Text(error)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(TarsierPalette.subtleSurface)
+                )
+            } else if toolManager.proxySnapshots.isEmpty {
+                Text(L10n.t("未检测到启用的网络服务", "No active network services found"))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 14)
+            } else {
+                let needsScroll = activeSnapshots.count > 2 || toolManager.proxySnapshots.count > 5
+                let servicesContent = VStack(alignment: .leading, spacing: 8) {
+                    if !activeSnapshots.isEmpty {
+                        Text(L10n.t("已开启系统代理的接口", "Interfaces with Active Proxy"))
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+
+                        ForEach(activeSnapshots) { snap in
+                            activeProxyServiceCard(snap, isClearing: isClearing)
+                        }
+                    }
+
+                    if !directSnapshots.isEmpty {
+                        Text(
+                            activeSnapshots.isEmpty
+                                ? L10n.t("已检测的网络接口（均为直连）", "Checked Interfaces (All Direct)")
+                                : L10n.t("其他直连接口（未开启代理）", "Other Direct Interfaces")
+                        )
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.top, activeSnapshots.isEmpty ? 0 : 4)
+
+                        VStack(spacing: 0) {
+                            ForEach(Array(directSnapshots.enumerated()), id: \.element.id) { idx, snap in
+                                if idx > 0 {
+                                    Rectangle()
+                                        .fill(TarsierPalette.hairline.opacity(0.6))
+                                        .frame(height: 1)
+                                }
+                                HStack(spacing: 7) {
+                                    Circle()
+                                        .fill(TarsierPalette.success)
+                                        .frame(width: 5.5, height: 5.5)
+                                    Text(snap.serviceName)
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(.primary.opacity(0.86))
+                                        .lineLimit(1)
+                                    Spacer(minLength: 6)
+                                    Text(L10n.t("直连", "Direct"))
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6.5)
+                            }
+                        }
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(TarsierPalette.subtleSurface)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .strokeBorder(TarsierPalette.hairline, lineWidth: 0.6)
+                                )
+                        )
+                    }
+                }
+
+                if needsScroll {
+                    ScrollView {
+                        servicesContent
+                    }
+                    .frame(height: 240)
+                } else {
+                    servicesContent
+                }
+            }
+
+            if !activeSnapshots.isEmpty && showAdminLock {
+                HStack(spacing: 5) {
+                    Image(systemName: "lock.fill")
+                        .font(.system(size: 9.5))
+                    Text(L10n.t("首次关闭代理需管理员授权安装免密助手，之后自动免密", "First-time clear requires admin approval to install the helper; passwordless afterwards"))
+                        .font(.system(size: 10.5))
+                }
+                .foregroundStyle(.secondary)
+            }
+
+            Rectangle().fill(TarsierPalette.hairline).frame(height: 1)
+
+            // 底部操作栏
+            HStack(spacing: 8) {
+                TarsierActionButton(
+                    L10n.t("重新检测", "Recheck"),
+                    systemImage: "arrow.clockwise",
+                    variant: .secondary,
+                    size: .compact
+                ) {
+                    toolManager.refreshProxySnapshots()
+                }
+                .disabled(toolManager.isInspectingProxies || isClearing)
+
+                TarsierActionButton(
+                    L10n.t("网络设置", "Network"),
+                    systemImage: "gearshape",
+                    variant: .secondary,
+                    size: .compact
+                ) {
+                    openNetworkSystemSettings()
+                }
+                .help(L10n.t("打开 macOS「系统设置 → 网络」", "Open macOS System Settings → Network"))
+
+                Spacer(minLength: 4)
+
+                if !activeSnapshots.isEmpty {
+                    TarsierActionButton(
+                        isClearing
+                            ? L10n.t("正在关闭...", "Clearing...")
+                            : (activeSnapshots.count == 1
+                                ? L10n.t("关闭代理", "Clear Proxy")
+                                : L10n.t("全部关闭", "Clear All")),
+                        variant: .destructiveProminent,
+                        size: .compact
+                    ) {
+                        toolManager.runAction(.systemProxyReset)
+                    }
+                    .disabled(isClearing)
+                }
+            }
+        }
+        .padding(14)
+        .frame(width: 390)
+    }
+
+    private func activeProxyServiceCard(_ snap: SystemProxySnapshot, isClearing: Bool) -> some View {
+        let isClearingThis = toolManager.clearingProxyServiceName == snap.serviceName
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 7) {
+                Circle()
+                    .fill(TarsierPalette.warning)
+                    .frame(width: 6, height: 6)
+
+                Text(snap.serviceName)
+                    .font(.system(size: 12, weight: .semibold))
+                    .lineLimit(1)
+
+                Spacer(minLength: 6)
+
+                if isClearingThis {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .frame(width: 44, alignment: .trailing)
+                } else {
+                    TarsierActionButton(
+                        L10n.t("关闭此项", "Clear"),
+                        variant: .destructive,
+                        size: .compact
+                    ) {
+                        toolManager.clearSystemProxy(serviceName: snap.serviceName)
+                    }
+                    .disabled(isClearing)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(snap.activeEntries) { entry in
+                    HStack(alignment: .firstTextBaseline, spacing: 7) {
+                        Text(entry.protocolLabel)
+                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                            .foregroundStyle(TarsierPalette.warning)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .frame(minWidth: 44, alignment: .center)
+                            .background(
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .fill(TarsierPalette.warning.opacity(0.14))
+                            )
+
+                        Text(entry.value)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.primary.opacity(0.9))
+                            .textSelection(.enabled)
+                            .lineLimit(2)
+                            .truncationMode(.middle)
+                            .help(entry.value)
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(TarsierPalette.subtleSurface)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(TarsierPalette.warning.opacity(0.28), lineWidth: 0.75)
+                )
+        )
     }
 
     // MARK: - Concise Single-Line Subtitles

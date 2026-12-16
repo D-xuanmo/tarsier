@@ -47,6 +47,7 @@ final class SystemToolManager: ObservableObject {
     @Published var proxySnapshots: [SystemProxySnapshot] = []
     @Published private(set) var proxyReadError: String?
     @Published var isInspectingProxies: Bool = false
+    @Published var clearingProxyServiceName: String? = nil
     @Published var runningToolIDs: Set<SystemToolID> = []
     @Published var lastFeedbackByTool: [SystemToolID: (message: String, isError: Bool)] = [:]
     @Published var pinnedToolIDs: Set<SystemToolID> = []
@@ -361,6 +362,32 @@ final class SystemToolManager: ObservableObject {
                 if id == .systemProxyReset {
                     self.refreshProxySnapshots()
                 }
+            }
+        }
+    }
+
+    /// 单独关闭指定网络接口的系统代理（供详情弹窗按接口清理使用）
+    func clearSystemProxy(serviceName: String) {
+        guard !runningToolIDs.contains(.systemProxyReset) else { return }
+
+        let adminPrompt = localizedAdminPrompt(for: .systemProxyReset)
+        let installPrompt = FanControlService.maintenanceInstallPrompt()
+        runningToolIDs.insert(.systemProxyReset)
+        clearingProxyServiceName = serviceName
+
+        executionQueue.async { [weak self] in
+            let outcome = SystemMaintenanceExecutor.clearSystemProxy(
+                serviceName: serviceName,
+                installPrompt: installPrompt,
+                adminPrompt: adminPrompt
+            )
+            Task { @MainActor in
+                guard let self else { return }
+                self.runningToolIDs.remove(.systemProxyReset)
+                self.clearingProxyServiceName = nil
+                self.handleOutcome(outcome, for: .systemProxyReset)
+                FanHelperManager.shared.refreshStatus()
+                self.refreshProxySnapshots()
             }
         }
     }

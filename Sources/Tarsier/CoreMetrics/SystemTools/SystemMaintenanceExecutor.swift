@@ -122,6 +122,33 @@ enum SystemMaintenanceExecutor {
         )
     }
 
+    /// 关闭单个网络服务的系统代理（HTTP / HTTPS / SOCKS / PAC）
+    static func clearSystemProxy(
+        serviceName: String,
+        installPrompt: String,
+        adminPrompt: String
+    ) -> SystemToolExecutionOutcome {
+        let res = FanControlService.executeMaintenanceSync(
+            .clearProxy(serviceName: serviceName),
+            installPrompt: installPrompt,
+            fallbackPrompt: adminPrompt
+        )
+        switch res {
+        case .success:
+            return .succeeded(
+                messageZh: "已关闭 \(serviceName) 的系统代理",
+                messageEn: "Cleared system proxies on \(serviceName)"
+            )
+        case .cancelled:
+            return .cancelled
+        case .failure(let message):
+            return .failed(
+                messageZh: "关闭 \(serviceName) 代理失败：\(message)",
+                messageEn: "Failed to clear proxy on \(serviceName): \(message)"
+            )
+        }
+    }
+
     /// 重启 Wi-Fi 网卡（先关再开，自动重新建立无线连接与 DHCP 租约）
     static func restartWiFi() -> SystemToolExecutionOutcome {
         let portsRes = SystemToolCommandRunner.run("/usr/sbin/networksetup", arguments: ["-listallhardwareports"])

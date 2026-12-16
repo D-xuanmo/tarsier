@@ -196,7 +196,15 @@ enum KeyboardLockDuration: Int, CaseIterable, Identifiable, Sendable {
 
 // MARK: - System Proxy Snapshot
 
-struct SystemProxySnapshot: Sendable, Equatable {
+struct SystemProxySnapshot: Identifiable, Sendable, Equatable {
+    struct Entry: Identifiable, Sendable, Equatable {
+        let protocolLabel: String
+        let value: String
+
+        var id: String { "\(protocolLabel):\(value)" }
+    }
+
+    var id: String { serviceName }
     var serviceName: String
     var httpEnabled: Bool = false
     var httpEndpoint: String? = nil
@@ -211,21 +219,25 @@ struct SystemProxySnapshot: Sendable, Equatable {
         httpEnabled || httpsEnabled || socksEnabled || autoProxyEnabled
     }
 
-    var activeSummaries: [String] {
-        var list: [String] = []
+    var activeEntries: [Entry] {
+        var list: [Entry] = []
         if httpEnabled {
-            list.append("HTTP \(httpEndpoint ?? "ON")")
+            list.append(Entry(protocolLabel: "HTTP", value: httpEndpoint ?? "ON"))
         }
         if httpsEnabled {
-            list.append("HTTPS \(httpsEndpoint ?? "ON")")
+            list.append(Entry(protocolLabel: "HTTPS", value: httpsEndpoint ?? "ON"))
         }
         if socksEnabled {
-            list.append("SOCKS \(socksEndpoint ?? "ON")")
+            list.append(Entry(protocolLabel: "SOCKS", value: socksEndpoint ?? "ON"))
         }
         if autoProxyEnabled {
-            list.append("PAC \(autoProxyURL ?? "ON")")
+            list.append(Entry(protocolLabel: "PAC", value: autoProxyURL ?? "ON"))
         }
         return list
+    }
+
+    var activeSummaries: [String] {
+        activeEntries.map { "\($0.protocolLabel) \($0.value)" }
     }
 }
 

@@ -72,7 +72,7 @@ Click the menu bar icon to open a panel you can pin, or right-click for shortcut
 </picture>
 <p align="center"><sub>Floating Panel · Combine live metrics, port lookup and shortcuts in one layout · <a href="docs/screenshots/en/panel-light.webp">Light</a> · <a href="docs/screenshots/en/panel-dark.webp">Dark</a></sub></p>
 
-Use **Toolbox** to keep your Mac awake, lock the keyboard for cleaning, hide desktop icons or show hidden files. Set a charge limit on supported Macs. For troubleshooting, inspect proxy settings, flush DNS, restart Wi-Fi, Finder, Dock, audio or Bluetooth services, or rebuild the Open With menu.
+Use **Toolbox** to keep your Mac awake, lock the keyboard for cleaning, hide desktop icons or show hidden files. Set a charge limit on supported Macs. **System Proxy Inspector** shows HTTP, HTTPS, SOCKS and PAC settings for each network service. You can disable proxies for one service or all of them. You can also flush DNS, restart Wi-Fi, Finder, Dock, audio or Bluetooth services, or rebuild the Open With menu.
 
 ## Installation
 

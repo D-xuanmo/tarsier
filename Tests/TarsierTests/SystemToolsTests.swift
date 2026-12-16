@@ -122,6 +122,10 @@ struct SystemToolsTests {
         snap.socksEnabled = true
         snap.socksEndpoint = "127.0.0.1:7891"
         #expect(snap.hasAnyActiveProxy)
+        #expect(snap.activeEntries == [
+            SystemProxySnapshot.Entry(protocolLabel: "HTTP", value: "127.0.0.1:7890"),
+            SystemProxySnapshot.Entry(protocolLabel: "SOCKS", value: "127.0.0.1:7891")
+        ])
         #expect(snap.activeSummaries == ["HTTP 127.0.0.1:7890", "SOCKS 127.0.0.1:7891"])
     }
 

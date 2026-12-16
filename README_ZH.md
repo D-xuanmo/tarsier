@@ -72,7 +72,7 @@ Tarsier 常驻菜单栏，随时显示 Mac 的负载和温度。打开主窗口�
 </picture>
 <p align="center"><sub>浮窗布局 · 在同一个面板查看负载、查端口和调用工具 · <a href="docs/screenshots/zh-Hans/panel-light.webp">浅色</a> · <a href="docs/screenshots/zh-Hans/panel-dark.webp">深色</a></sub></p>
 
-「实用工具」提供防休眠、清洁键盘锁、桌面图标和隐藏文件开关。在支持的 Mac 上还可以设置充电上限。遇到网络或系统服务异常时，可以检查代理、刷新 DNS、重启 Wi-Fi、访达、程序坞、音频或蓝牙服务，或重建「打开方式」列表。
+「实用工具」提供防休眠、清洁键盘锁、桌面图标和隐藏文件开关。在支持的 Mac 上还可以设置充电上限。「系统代理速查与重置」可按网络服务查看 HTTP、HTTPS、SOCKS 和 PAC 配置，支持单独或全部关闭代理。还可以刷新 DNS、重启 Wi-Fi、访达、程序坞、音频或蓝牙服务，或重建「打开方式」列表。
 
 ## 安装与构建
 
