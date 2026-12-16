@@ -85,7 +85,7 @@ Requires **macOS 13 Ventura or later** on Apple Silicon or Intel.
 1. Download `Tarsier-<version>-universal.dmg` or `.zip` from [GitHub Releases](https://github.com/D-xuanmo/tarsier/releases). Verify its SHA256 digest against `SHA256SUMS.txt` from the same release.
 2. Open the disk image or extract the archive, drag **Tarsier.app** into **Applications** and launch it. Click the eyes in the menu bar to open the panel.
 
-Check for updates in the menu bar panel or Settings.
+By default, Tarsier checks GitHub Releases every 12 hours. At launch or wake, it checks once if there has never been a successful check or the last one was at least 12 hours ago. You can disable automatic checks in Settings and check manually at any time from the menu bar panel or Settings.
 
 Click **Download Update** to download a release and confirm the restart to install it. Tarsier keeps the update reminder and the downloaded package. If you choose **Later** and quit, Tarsier checks the local cache at the next launch. Click **Continue Update** to retrieve the checksum list from GitHub, verify the saved package and confirm the restart. You can retry when back online. If the cache is missing or damaged, download the update again.
 

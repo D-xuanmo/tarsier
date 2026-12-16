@@ -37,8 +37,9 @@ final class UpdateConfirmationWindowController: NSObject, NSWindowDelegate {
                 self?.close()
             },
             onRestartNow: { [weak self] in
-                self?.close()
+                // 完成退出前的温控确认后再恢复自动检查，避免在确认期间替换待安装版本。
                 onConfirmRestart()
+                self?.close()
             }
         )
 

@@ -61,9 +61,12 @@ final class TarsierAppDelegate: NSObject, NSApplicationDelegate {
             self?.showInitialPopoverIfNeeded()
         }
 
-        // 启动后静默检测版本更新（遵循 12 小时冷却与用户开关）
+        // 首帧采样后再开始自动检查。开关在本次运行期间也会生效。
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
-            AppUpdateManager.shared.checkForUpdatesOnLaunchIfNeeded()
+            AppUpdateManager.shared.startAutomaticChecks(
+                enabled: AppSettings.shared.$autoCheckUpdates,
+                notifications: NSWorkspace.shared.notificationCenter
+            )
         }
     }
 

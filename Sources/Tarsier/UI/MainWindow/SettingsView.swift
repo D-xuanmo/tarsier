@@ -439,8 +439,11 @@ struct SettingsView: View {
                     rowDivider
 
                     settingRow(
-                        title: L10n.t("启动时自动检查更新", "Check for updates automatically"),
-                        helpText: L10n.t("仅请求 GitHub Releases 公开接口比对版本号，不上传任何本地数据。", "Queries GitHub Releases API to compare versions; no local data is ever sent.")
+                        title: L10n.t("自动检查更新", "Check for updates automatically"),
+                        helpText: L10n.t(
+                            "每 12 小时检查 GitHub Releases，启动或唤醒时补查。下载和安装均需确认。",
+                            "Check GitHub Releases every 12 hours and catch up at launch or wake. You choose when to download and install."
+                        )
                     ) {
                         Toggle("", isOn: $settings.autoCheckUpdates)
                             .labelsHidden()

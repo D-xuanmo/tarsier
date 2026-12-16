@@ -205,6 +205,10 @@ final class AppUpdateManager: ObservableObject {
     private let lastCheckKey = "last_update_check_ts"
     private let pendingUpdateKey = "pending_update"
     private static let checkInterval: TimeInterval = 12 * 3600
+    private var checkTimer: Timer?
+    private var observations = Set<AnyCancellable>()
+    private var autoCheckEnabled = false
+
     @Published private(set) var status: AppUpdateStatus = .idle
     @Published private(set) var lastCheckedAt: Date?
     @Published private(set) var refreshError: AppUpdateFailure?
@@ -313,12 +317,49 @@ final class AppUpdateManager: ObservableObject {
         restorePendingUpdate()
     }
 
-    func checkForUpdatesOnLaunchIfNeeded() {
-        guard AppSettings.shared.autoCheckUpdates else { return }
-        if let last = lastCheckedAt, now().timeIntervalSince(last) < Self.checkInterval {
-            return
+    deinit {
+        checkTimer?.invalidate()
+    }
+
+    // MARK: - Automatic checks
+
+    func startAutomaticChecks(enabled: Published<Bool>.Publisher, notifications: NotificationCenter) {
+        guard observations.isEmpty else { return }
+        notifications.publisher(for: NSWorkspace.didWakeNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.checkAutomaticallyIfDue() }
+            .store(in: &observations)
+        enabled.removeDuplicates().sink { [weak self] enabled in
+            guard let self else { return }
+            self.autoCheckEnabled = enabled
+            if !enabled { self.cancelBackgroundCheck() }
+            self.checkAutomaticallyIfDue()
+        }.store(in: &observations)
+    }
+
+    // 每次只安排下一个到期点。手动检查成功也会重算，唤醒时只补查一次。
+    private func checkAutomaticallyIfDue(afterFailure: Bool = false) {
+        checkTimer?.invalidate()
+        checkTimer = nil
+        guard autoCheckEnabled, activeCheckTask == nil, !isUpdating,
+              restartWindowController == nil else { return }
+        let now = now()
+        if let last = lastCheckedAt, last <= now, now.timeIntervalSince(last) < Self.checkInterval {
+            scheduleCheck(at: last.addingTimeInterval(Self.checkInterval))
+        } else if afterFailure {
+            // 保留上次成功时间，避免已过期的定时器反复请求。下次唤醒仍可补查。
+            scheduleCheck(at: now.addingTimeInterval(Self.checkInterval))
+        } else {
+            checkForUpdates(userInitiated: false)
         }
-        checkForUpdates(userInitiated: false)
+    }
+
+    private func scheduleCheck(at date: Date) {
+        let timer = Timer(fire: date, interval: 0, repeats: false) { [weak self] _ in
+            Task { @MainActor in self?.checkAutomaticallyIfDue() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        checkTimer = timer
     }
 
     private func cancelBackgroundCheck() {
@@ -336,6 +377,8 @@ final class AppUpdateManager: ObservableObject {
             status = .checking
         }
         guard activeCheckTask == nil else { return }
+        checkTimer?.invalidate()
+        checkTimer = nil
         activeCheckTask = Task { [weak self, fetch, currentVersion, trust] in
             guard !Task.isCancelled else { return }
             let outcome = await fetch(currentVersion, trust)
@@ -359,6 +402,7 @@ final class AppUpdateManager: ObservableObject {
                     status = .failed(error: error, checkedAt: now)
                 }
             }
+            checkAutomaticallyIfDue(afterFailure: true)
             return
 
         case .upToDate(let latest, let note):
@@ -387,6 +431,7 @@ final class AppUpdateManager: ObservableObject {
         refreshError = nil
         lastCheckedAt = now
         defaults.set(now.timeIntervalSince1970, forKey: lastCheckKey)
+        checkAutomaticallyIfDue()
     }
 
     // MARK: - Pending updates
@@ -459,6 +504,7 @@ final class AppUpdateManager: ObservableObject {
                 self?.status = .installFailed(release, error: error as? AppUpdateFailure ?? .cachedPackageUnavailable)
             }
             self?.activeUpdateTask = nil
+            self?.checkAutomaticallyIfDue()
         }
     }
 
@@ -480,6 +526,7 @@ final class AppUpdateManager: ObservableObject {
             guard let saved = savedArchive(for: release) else {
                 savePendingUpdate(release)
                 status = .installFailed(release, error: .cachedPackageUnavailable)
+                checkAutomaticallyIfDue()
                 return
             }
             cached = saved
@@ -494,6 +541,7 @@ final class AppUpdateManager: ObservableObject {
             defer {
                 self.activeDownloader = nil
                 self.activeUpdateTask = nil
+                self.checkAutomaticallyIfDue()
             }
             do {
                 try Task.checkCancellation()
@@ -569,6 +617,7 @@ final class AppUpdateManager: ObservableObject {
             restartWindowController = nil
             savePendingUpdate(staged.release)
             status = .installFailed(staged.release, error: .invalidAppBundle)
+            checkAutomaticallyIfDue()
             return
         }
 
@@ -583,6 +632,7 @@ final class AppUpdateManager: ObservableObject {
             },
             onDismiss: { [weak self] in
                 self?.restartWindowController = nil
+                self?.checkAutomaticallyIfDue()
             }
         )
     }
@@ -618,6 +668,7 @@ final class AppUpdateManager: ObservableObject {
 
                 await MainActor.run {
                     guard let self else { return }
+                    defer { self.checkAutomaticallyIfDue() }
                     switch result {
                     case .success:
                         do {
