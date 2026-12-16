@@ -75,6 +75,7 @@ enum TarsierLinks {
 }
 
 struct AppReleaseInfo: Equatable, Sendable {
+    let releaseData: Data
     let version: String
     let tagName: String
     let title: String
@@ -85,12 +86,18 @@ struct AppReleaseInfo: Equatable, Sendable {
     let assetDigest: String?
     let checksumURL: URL
     let signatureRequirement: String
+
+    func matchesPackage(of other: AppReleaseInfo) -> Bool {
+        downloadURL == other.downloadURL && assetDigest == other.assetDigest &&
+        downloadAssetSize == other.downloadAssetSize && signatureRequirement == other.signatureRequirement
+    }
 }
 
 struct StagedAppUpdate: Equatable, Sendable {
-    let release: AppReleaseInfo
+    var release: AppReleaseInfo
     let stagingDirectory: URL
     let appBundleURL: URL
+    let archiveSHA256: String
     let executableSHA256: String
     let targetInstallURL: URL
     let replacesCurrentBundle: Bool
@@ -120,6 +127,7 @@ enum AppUpdateFailure: Error, Equatable, Sendable {
     case parseFailed
     case noDownloadableAsset
     case downloadFailed(String)
+    case cachedPackageUnavailable
     case missingChecksum
     case invalidPublisher
     case checksumMismatch
@@ -152,6 +160,8 @@ enum AppUpdateFailure: Error, Equatable, Sendable {
             return L10n.t("该版本未提供可自动安装的安装包", "No auto-installable package found for this release")
         case .downloadFailed(let reason):
             return L10n.t("下载更新包失败：\(reason)", "Download failed: \(reason)")
+        case .cachedPackageUnavailable:
+            return L10n.t("已下载的安装包不可用，请重新下载。", "The saved package is unavailable. Download it again.")
         case .missingChecksum:
             return L10n.t("无法获取有效的安装包校验值，已停止更新", "No valid checksum available. Update stopped.")
         case .invalidPublisher:
@@ -175,6 +185,7 @@ enum AppUpdateStatus: Equatable {
     case updateAvailable(AppReleaseInfo, checkedAt: Date)
     case downloading(AppReleaseInfo, progress: Double?, receivedBytes: Int64, totalBytes: Int64?)
     case preparing(AppReleaseInfo)
+    case downloaded(AppReleaseInfo, error: AppUpdateFailure?)
     case readyToInstall(StagedAppUpdate)
     case installing(AppReleaseInfo)
     case failed(error: AppUpdateFailure, checkedAt: Date)
@@ -185,24 +196,26 @@ enum AppUpdateStatus: Equatable {
 final class AppUpdateManager: ObservableObject {
     static let shared = AppUpdateManager()
 
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
+    private let cacheDirectory: URL
+    private let trust: UpdateTrust?
+    private let now: () -> Date
+    private let fetch: @MainActor (String, UpdateTrust?) async -> FetchOutcome
+    private let fetchChecksum: @MainActor (AppReleaseInfo, String) async throws -> String
     private let lastCheckKey = "last_update_check_ts"
-    private let autoCheckCooldown: TimeInterval = 12 * 3600
+    private let pendingUpdateKey = "pending_update"
+    private static let checkInterval: TimeInterval = 12 * 3600
+    @Published private(set) var status: AppUpdateStatus = .idle
+    @Published private(set) var lastCheckedAt: Date?
+    @Published private(set) var refreshError: AppUpdateFailure?
 
-    @Published var status: AppUpdateStatus = .idle
-    @Published var lastCheckedAt: Date?
-
-    private var activeCheckTask: Task<Void, Never>?
+    private(set) var activeCheckTask: Task<Void, Never>?
     private var activeUpdateTask: Task<Void, Never>?
     private var activeDownloader: ReleaseAssetDownloader?
     private var restartWindowController: UpdateConfirmationWindowController?
     private(set) var isRelaunching = false
 
-    var currentVersion: String {
-        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .nonEmpty ?? "0.0.1"
-    }
+    let currentVersion: String
 
     var currentBuild: String {
         (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String)?
@@ -239,16 +252,12 @@ final class AppUpdateManager: ObservableObject {
         return false
     }
 
-    var stagedUpdate: StagedAppUpdate? {
-        if case .readyToInstall(let staged) = status { return staged }
-        return nil
-    }
-
     var availableRelease: AppReleaseInfo? {
         switch status {
         case .updateAvailable(let info, _),
              .downloading(let info, _, _, _),
              .preparing(let info),
+             .downloaded(let info, _),
              .installing(let info),
              .installFailed(let info, _):
             return info
@@ -266,7 +275,7 @@ final class AppUpdateManager: ObservableObject {
     /// 控制界面黄色圆点提示：有可用更新、已下载待重启、或上次更新失败待重试时显示
     var shouldShowUpdateDot: Bool {
         switch status {
-        case .updateAvailable, .readyToInstall, .installFailed:
+        case .updateAvailable, .downloaded, .readyToInstall, .installFailed:
             return true
         default:
             return false
@@ -280,223 +289,285 @@ final class AppUpdateManager: ObservableObject {
         return nil
     }
 
-    private init() {
+    init(
+        defaults: UserDefaults = .standard,
+        cacheDirectory: URL = URL.cachesDirectory.appending(path: "com.tarsier.monitor/Updates"),
+        currentVersion: String? = nil,
+        trust: UpdateTrust? = UpdateTrust.current,
+        now: @escaping () -> Date = Date.init,
+        fetch: (@MainActor (String, UpdateTrust?) async -> FetchOutcome)? = nil,
+        fetchChecksum: (@MainActor (AppReleaseInfo, String) async throws -> String)? = nil
+    ) {
+        self.defaults = defaults
+        self.cacheDirectory = cacheDirectory
+        self.currentVersion = currentVersion ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty ?? "0.0.1"
+        self.trust = trust
+        self.now = now
+        self.fetch = fetch ?? Self.fetchUpdateOutcome
+        self.fetchChecksum = fetchChecksum ?? Self.fetchExpectedSHA256
         let ts = defaults.double(forKey: lastCheckKey)
-        if ts > 0 {
-            self.lastCheckedAt = Date(timeIntervalSince1970: ts)
+        if ts > 0, ts.isFinite {
+            lastCheckedAt = Date(timeIntervalSince1970: ts)
         }
+        restorePendingUpdate()
     }
 
     func checkForUpdatesOnLaunchIfNeeded() {
         guard AppSettings.shared.autoCheckUpdates else { return }
-        if let last = lastCheckedAt, Date().timeIntervalSince(last) < autoCheckCooldown {
+        if let last = lastCheckedAt, now().timeIntervalSince(last) < Self.checkInterval {
             return
         }
         checkForUpdates(userInitiated: false)
     }
 
-    func checkForUpdates(userInitiated: Bool = true) {
-        if isChecking || isUpdating { return }
-        if isReadyToInstall && !userInitiated { return }
+    private func cancelBackgroundCheck() {
+        guard !isChecking else { return }
+        activeCheckTask?.cancel()
+        activeCheckTask = nil
+    }
 
-        let previousStatus = status
-        let existingStaged = stagedUpdate
+    func checkForUpdates(userInitiated: Bool = true) {
+        guard !isUpdating, restartWindowController == nil else { return }
+        let previous = status
+        // 如果用户点检查时已有后台请求，直接显示这次请求的进度和结果。
         if userInitiated {
+            refreshError = nil
             status = .checking
         }
-
-        let currentVer = currentVersion
-        activeCheckTask?.cancel()
-        activeCheckTask = Task { [weak self] in
-            let outcome = await Self.fetchUpdateOutcome(currentVersion: currentVer)
+        guard activeCheckTask == nil else { return }
+        activeCheckTask = Task { [weak self, fetch, currentVersion, trust] in
             guard !Task.isCancelled else { return }
-            await MainActor.run {
-                guard let self else { return }
-                let now = Date()
-                switch outcome {
-                case .upToDate(let latest, let note):
-                    self.lastCheckedAt = now
-                    self.defaults.set(now.timeIntervalSince1970, forKey: self.lastCheckKey)
-                    self.restartWindowController?.close()
-                    self.restartWindowController = nil
-                    if let existingStaged {
-                        Self.cleanupDirectory(existingStaged.stagingDirectory)
-                    }
-                    self.status = .upToDate(latestVersion: latest, checkedAt: now, note: note)
-
-                case .updateAvailable(let release):
-                    self.lastCheckedAt = now
-                    self.defaults.set(now.timeIntervalSince1970, forKey: self.lastCheckKey)
-                    if let existingStaged,
-                       existingStaged.release == release,
-                       FileManager.default.fileExists(atPath: existingStaged.appBundleURL.path) {
-                        self.status = .readyToInstall(existingStaged)
-                    } else {
-                        self.restartWindowController?.close()
-                        self.restartWindowController = nil
-                        if let existingStaged {
-                            Self.cleanupDirectory(existingStaged.stagingDirectory)
-                        }
-                        self.status = .updateAvailable(release, checkedAt: now)
-                    }
-
-                case .failed(let error):
-                    if userInitiated {
-                        if let existingStaged,
-                           FileManager.default.fileExists(atPath: existingStaged.appBundleURL.path) {
-                            self.status = .readyToInstall(existingStaged)
-                        } else {
-                            self.status = .failed(error: error, checkedAt: now)
-                        }
-                    } else {
-                        self.status = previousStatus
-                    }
-                }
-                self.activeCheckTask = nil
-            }
+            let outcome = await fetch(currentVersion, trust)
+            guard let self, !Task.isCancelled else { return }
+            self.activeCheckTask = nil
+            self.finishCheck(outcome, previous: previous)
         }
     }
 
-    /// 开始应用内下载、校验并解压更新；就绪后自动弹出确认重启框
+    private func finishCheck(_ outcome: FetchOutcome, previous: AppUpdateStatus) {
+        let now = now()
+        switch outcome {
+        case .failed(let error):
+            if isChecking {
+                switch previous {
+                case .updateAvailable, .downloaded, .readyToInstall, .installFailed:
+                    // 复查失败不代表已知版本已撤回，保留原操作并单独显示错误。
+                    refreshError = error
+                    status = previous
+                default:
+                    status = .failed(error: error, checkedAt: now)
+                }
+            }
+            return
+
+        case .upToDate(let latest, let note):
+            savePendingUpdate(nil)
+            status = .upToDate(latestVersion: latest, checkedAt: now, note: note)
+
+        case .updateAvailable(let release):
+            switch previous {
+            case .readyToInstall(var staged) where staged.release.matchesPackage(of: release) &&
+                FileManager.default.fileExists(atPath: staged.appBundleURL.path):
+                staged.release = release
+                markReadyToInstall(staged)
+            case .downloaded(let old, _) where old.matchesPackage(of: release):
+                if let saved = savedArchive(for: release), let checksum = pendingChecksum {
+                    savePendingUpdate(release, directory: saved.deletingLastPathComponent(), sha256: checksum)
+                    status = .downloaded(release, error: nil)
+                } else {
+                    savePendingUpdate(release)
+                    status = .installFailed(release, error: .cachedPackageUnavailable)
+                }
+            default:
+                savePendingUpdate(release)
+                status = .updateAvailable(release, checkedAt: now)
+            }
+        }
+        refreshError = nil
+        lastCheckedAt = now
+        defaults.set(now.timeIntervalSince1970, forKey: lastCheckKey)
+    }
+
+    // MARK: - Pending updates
+
+    // 只保存 Release 原始数据、缓存子目录的 UUID 和已验证的安装包摘要。
+    // 安装目标、下载链接和签名要求始终按当前运行环境重新确定。
+    private var pendingDirectory: URL? {
+        guard let name = defaults.dictionary(forKey: pendingUpdateKey)?["directory"] as? String,
+              let id = UUID(uuidString: name) else { return nil }
+        return cacheDirectory.appendingPathComponent(id.uuidString, isDirectory: true)
+    }
+
+    private var pendingChecksum: String? {
+        defaults.dictionary(forKey: pendingUpdateKey)?["sha256"] as? String
+    }
+
+    private func savedArchive(for release: AppReleaseInfo) -> URL? {
+        guard let saved = pendingDirectory?.appendingPathComponent(release.downloadURL.lastPathComponent),
+              FileManager.default.fileExists(atPath: saved.path) else { return nil }
+        return saved
+    }
+
+    private func savePendingUpdate(_ release: AppReleaseInfo?, directory: URL? = nil, sha256: String? = nil) {
+        if let previous = pendingDirectory, previous.lastPathComponent != directory?.lastPathComponent {
+            Self.cleanupDirectory(previous)
+        }
+        guard let release else {
+            defaults.removeObject(forKey: pendingUpdateKey)
+            return
+        }
+        var pending: [String: Any] = ["release": release.releaseData]
+        pending["directory"] = directory?.lastPathComponent
+        pending["sha256"] = sha256
+        defaults.set(pending, forKey: pendingUpdateKey)
+    }
+
+    func markReadyToInstall(_ staged: StagedAppUpdate) {
+        savePendingUpdate(staged.release, directory: staged.stagingDirectory, sha256: staged.archiveSHA256)
+        status = .readyToInstall(staged)
+    }
+
+    private func restorePendingUpdate() {
+        guard let pending = defaults.dictionary(forKey: pendingUpdateKey) else { return }
+        guard let data = pending["release"] as? Data,
+              let lastCheckedAt,
+              case .updateAvailable(let release) = try? Self.parseRelease(data, currentVersion: currentVersion, trust: trust)
+        else {
+            savePendingUpdate(nil)
+            return
+        }
+        guard let directory = pendingDirectory, let sha256 = pendingChecksum else {
+            // 意外退出留下的半成品不能继续使用。
+            if pending["directory"] != nil { savePendingUpdate(release) }
+            status = .updateAvailable(release, checkedAt: lastCheckedAt)
+            return
+        }
+
+        // 缓存只用于恢复下载状态。跨进程不复用解压出的可执行文件，也不从偏好设置恢复安装权限。
+        let archive = directory.appendingPathComponent(release.downloadURL.lastPathComponent)
+        status = .preparing(release)
+        activeUpdateTask = Task { [weak self] in
+            do {
+                try await Task.detached(priority: .utility) {
+                    try Self.verifyArchive(release: release, archiveURL: archive, expectedSHA256: sha256)
+                    Self.cleanupDirectory(directory.appendingPathComponent("extracted"))
+                }.value
+                self?.status = .downloaded(release, error: nil)
+            } catch {
+                self?.savePendingUpdate(release)
+                self?.status = .installFailed(release, error: error as? AppUpdateFailure ?? .cachedPackageUnavailable)
+            }
+            self?.activeUpdateTask = nil
+        }
+    }
+
+    /// 仅由用户发起。继续更新时重新获取校验清单，用已下载的原包在新目录中验证并解压。
     func startUpdate(for release: AppReleaseInfo) {
-        if case .readyToInstall(let staged) = status,
-           staged.release.version == release.version,
-           FileManager.default.fileExists(atPath: staged.appBundleURL.path) {
+        guard !isUpdating, availableRelease == release else { return }
+        if isReadyToInstall {
             presentRestartConfirmation()
             return
         }
 
-        if isUpdating { return }
-
-        if let existingStaged = stagedUpdate {
-            restartWindowController?.close()
-            restartWindowController = nil
-            Self.cleanupDirectory(existingStaged.stagingDirectory)
+        cancelBackgroundCheck()
+        refreshError = nil
+        let stagingRoot = cacheDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let filename = release.downloadURL.lastPathComponent
+        let archive = stagingRoot.appendingPathComponent(filename)
+        let cached: URL?
+        if case .downloaded = status {
+            guard let saved = savedArchive(for: release) else {
+                savePendingUpdate(release)
+                status = .installFailed(release, error: .cachedPackageUnavailable)
+                return
+            }
+            cached = saved
+            status = .preparing(release)
+        } else {
+            cached = nil
+            status = .downloading(release, progress: 0, receivedBytes: 0, totalBytes: release.downloadAssetSize)
         }
 
-        let stagingRoot = FileManager.default.temporaryDirectory
-            .appendingPathComponent("com.tarsier.monitor.updates", isDirectory: true)
-            .appendingPathComponent("\(release.version)-\(UUID().uuidString)", isDirectory: true)
-
-        do {
-            try FileManager.default.createDirectory(at: stagingRoot, withIntermediateDirectories: true)
-        } catch {
-            status = .installFailed(release, error: .downloadFailed(error.localizedDescription))
-            return
-        }
-
-        let destinationArchiveURL = stagingRoot.appendingPathComponent(release.downloadURL.lastPathComponent)
-        status = .downloading(
-            release,
-            progress: 0,
-            receivedBytes: 0,
-            totalBytes: release.downloadAssetSize
-        )
-
-        let currentVer = currentVersion
-        let downloader = ReleaseAssetDownloader(currentVersion: currentVer)
-        activeDownloader = downloader
-
-        activeUpdateTask?.cancel()
         activeUpdateTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.activeDownloader = nil
+                self.activeUpdateTask = nil
+            }
             do {
-                try await downloader.download(
-                    from: release.downloadURL,
-                    to: destinationArchiveURL,
-                    expectedBytes: release.downloadAssetSize
-                ) { [weak self] received, total in
-                    Task { @MainActor [weak self] in
-                        guard let self else { return }
-                        guard case .downloading(let currentRelease, _, _, _) = self.status,
-                              currentRelease.version == release.version else { return }
-                        let effectiveTotal = (total ?? release.downloadAssetSize).flatMap { $0 > 0 ? $0 : nil }
-                        let progress = effectiveTotal.map { min(1.0, max(0.0, Double(received) / Double($0))) }
-                        self.status = .downloading(
-                            release,
-                            progress: progress,
-                            receivedBytes: received,
-                            totalBytes: effectiveTotal
-                        )
-                    }
-                }
-
                 try Task.checkCancellation()
-
-                await MainActor.run {
-                    guard let self else { return }
+                if cached == nil {
+                    try FileManager.default.createDirectory(at: stagingRoot, withIntermediateDirectories: true)
+                    self.savePendingUpdate(release, directory: stagingRoot)
+                    try await self.download(release, to: archive)
+                    try Task.checkCancellation()
                     self.activeDownloader = nil
                     self.status = .preparing(release)
                 }
 
+                let checksum: String
+                do {
+                    checksum = try await self.fetchChecksum(release, self.currentVersion)
+                } catch let failure as AppUpdateFailure where cached != nil {
+                    // 离线时保留原包，让用户稍后重试校验。
+                    self.status = .downloaded(release, error: failure)
+                    return
+                }
                 let staged = try await Task.detached(priority: .userInitiated) {
-                    let checksum = try await Self.fetchExpectedSHA256(for: release, currentVersion: currentVer)
+                    if let cached {
+                        try FileManager.default.createDirectory(at: stagingRoot, withIntermediateDirectories: true)
+                        try FileManager.default.copyItem(at: cached, to: archive)
+                    }
                     return try Self.verifyAndExtractUpdate(
-                        release: release,
-                        archiveURL: destinationArchiveURL,
-                        stagingDirectory: stagingRoot,
-                        expectedSHA256: checksum
+                        release: release, archiveURL: archive, stagingDirectory: stagingRoot, expectedSHA256: checksum
                     )
                 }.value
-
-                try Task.checkCancellation()
-
-                await MainActor.run {
-                    guard let self else { return }
-                    self.status = .readyToInstall(staged)
-                    self.activeUpdateTask = nil
-                    self.presentRestartConfirmation()
-                }
-            } catch is CancellationError {
-                Self.cleanupDirectory(stagingRoot)
-                await MainActor.run {
-                    guard let self else { return }
-                    self.activeDownloader = nil
-                    self.activeUpdateTask = nil
-                    self.status = .updateAvailable(release, checkedAt: Date())
-                }
-            } catch let failure as AppUpdateFailure {
-                Self.cleanupDirectory(stagingRoot)
-                await MainActor.run {
-                    guard let self else { return }
-                    self.activeDownloader = nil
-                    self.activeUpdateTask = nil
-                    if failure == .cancelled {
-                        self.status = .updateAvailable(release, checkedAt: Date())
-                    } else {
-                        self.status = .installFailed(release, error: failure)
-                    }
-                }
+                self.markReadyToInstall(staged)
+                self.presentRestartConfirmation()
             } catch {
-                Self.cleanupDirectory(stagingRoot)
-                await MainActor.run {
-                    guard let self else { return }
-                    self.activeDownloader = nil
-                    self.activeUpdateTask = nil
-                    self.status = .installFailed(release, error: .downloadFailed(error.localizedDescription))
+                if cached != nil { Self.cleanupDirectory(stagingRoot) }
+                self.savePendingUpdate(release)
+                if error is CancellationError || error as? AppUpdateFailure == .cancelled {
+                    self.status = .updateAvailable(release, checkedAt: self.lastCheckedAt ?? self.now())
+                } else {
+                    let failure = error as? AppUpdateFailure ?? .downloadFailed(error.localizedDescription)
+                    self.status = .installFailed(release, error: failure)
                 }
+            }
+        }
+    }
+
+    private func download(_ release: AppReleaseInfo, to archive: URL) async throws {
+        let downloader = ReleaseAssetDownloader(currentVersion: currentVersion)
+        activeDownloader = downloader
+        try await downloader.download(from: release.downloadURL, to: archive, expectedBytes: release.downloadAssetSize) {
+            [weak self] received, total in
+            Task { @MainActor [weak self] in
+                guard let self, self.activeDownloader === downloader, self.isDownloading else { return }
+                let effectiveTotal = (total ?? release.downloadAssetSize).flatMap { $0 > 0 ? $0 : nil }
+                let progress = effectiveTotal.map { min(1.0, max(0.0, Double(received) / Double($0))) }
+                self.status = .downloading(release, progress: progress, receivedBytes: received, totalBytes: effectiveTotal)
             }
         }
     }
 
     func cancelDownload() {
-        let currentRelease = availableRelease
+        guard isDownloading else { return }
         activeDownloader?.cancel()
-        activeDownloader = nil
         activeUpdateTask?.cancel()
-        activeUpdateTask = nil
-
-        if let release = currentRelease {
-            status = .updateAvailable(release, checkedAt: Date())
-        }
     }
 
     /// 弹出原生风格的确认重启窗口（支持 Markdown 渲染与滚动浏览）
     func presentRestartConfirmation() {
         guard case .readyToInstall(let staged) = status else { return }
+        cancelBackgroundCheck()
+        refreshError = nil
 
         guard FileManager.default.fileExists(atPath: staged.appBundleURL.path) else {
             restartWindowController?.close()
             restartWindowController = nil
+            savePendingUpdate(staged.release)
             status = .installFailed(staged.release, error: .invalidAppBundle)
             return
         }
@@ -518,6 +589,7 @@ final class AppUpdateManager: ObservableObject {
 
     private func installAndRelaunch(_ staged: StagedAppUpdate) {
         guard FileManager.default.fileExists(atPath: staged.appBundleURL.path) else {
+            savePendingUpdate(staged.release)
             status = .installFailed(staged.release, error: .invalidAppBundle)
             return
         }
@@ -625,7 +697,7 @@ final class AppUpdateManager: ObservableObject {
         return req
     }
 
-    private static func fetchUpdateOutcome(currentVersion: String) async -> FetchOutcome {
+    private static func fetchUpdateOutcome(currentVersion: String, trust: UpdateTrust?) async -> FetchOutcome {
         let session = URLSession.shared
         let releaseReq = makeRequest(url: TarsierLinks.latestReleaseAPIURL, currentVersion: currentVersion)
 
@@ -637,7 +709,7 @@ final class AppUpdateManager: ObservableObject {
 
             switch http.statusCode {
             case 200:
-                return try parseRelease(data, currentVersion: currentVersion, trust: UpdateTrust.current)
+                return try parseRelease(data, currentVersion: currentVersion, trust: trust)
             case 404:
                 // 单独的 Git 标签没有可验证的安装包。
                 return .upToDate(latestVersion: currentVersion, note: .noPublishedRelease)
@@ -693,6 +765,7 @@ final class AppUpdateManager: ObservableObject {
         }
 
         return .updateAvailable(AppReleaseInfo(
+            releaseData: data,
             version: version,
             tagName: dto.tagName,
             title: dto.name?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty ?? dto.tagName,
@@ -732,6 +805,22 @@ final class AppUpdateManager: ObservableObject {
 
     // MARK: - Verify, Extract & Install
 
+    nonisolated private static func verifyArchive(
+        release: AppReleaseInfo, archiveURL: URL, expectedSHA256: String
+    ) throws {
+        let directory = archiveURL.deletingLastPathComponent()
+        guard let parent = try? directory.resourceValues(forKeys: [.isSymbolicLinkKey]),
+              parent.isSymbolicLink != true,
+              let values = try? archiveURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+              values.isRegularFile == true, values.isSymbolicLink != true else {
+            throw AppUpdateFailure.cachedPackageUnavailable
+        }
+        guard release.assetDigest == nil || release.assetDigest == "sha256:" + expectedSHA256,
+              try computeSHA256(for: archiveURL) == expectedSHA256 else {
+            throw AppUpdateFailure.checksumMismatch
+        }
+    }
+
     nonisolated static func verifyAndExtractUpdate(
         release: AppReleaseInfo,
         archiveURL: URL,
@@ -740,13 +829,7 @@ final class AppUpdateManager: ObservableObject {
     ) throws -> StagedAppUpdate {
         try Task.checkCancellation()
 
-        if let digest = release.assetDigest, digest != "sha256:" + expectedSHA256 {
-            throw AppUpdateFailure.checksumMismatch
-        }
-        guard try computeSHA256(for: archiveURL) == expectedSHA256 else {
-            throw AppUpdateFailure.checksumMismatch
-        }
-
+        try verifyArchive(release: release, archiveURL: archiveURL, expectedSHA256: expectedSHA256)
         try Task.checkCancellation()
 
         // 2. 解压安装包 (.zip 或 .dmg)
@@ -787,8 +870,9 @@ final class AppUpdateManager: ObservableObject {
 
         try Task.checkCancellation()
 
-        // 3. 校验解压出的 .app Bundle 结构
+        // 只从本次新建的解压目录加载应用，保留原包供下次启动后重新校验。
         guard let extractedApp = findAppBundle(in: extractDir),
+              extractedApp.resolvingSymlinksInPath().path.hasPrefix(extractDir.resolvingSymlinksInPath().path + "/"),
               isValidAppBundle(extractedApp) else {
             throw AppUpdateFailure.invalidAppBundle
         }
@@ -798,15 +882,14 @@ final class AppUpdateManager: ObservableObject {
         ])
         guard check.exitCode == 0 else { throw AppUpdateFailure.invalidPublisher }
 
-        // 清理已不再需要的压缩包文件，释放临时空间
-        try? FileManager.default.removeItem(at: archiveURL)
-
+        let hash = try computeSHA256(for: extractedApp.appendingPathComponent("Contents/MacOS/Tarsier"))
         let (targetURL, replacesCurrent) = resolveTargetInstallURL()
         return StagedAppUpdate(
             release: release,
             stagingDirectory: stagingDirectory,
             appBundleURL: extractedApp,
-            executableSHA256: try computeSHA256(for: extractedApp.appendingPathComponent("Contents/MacOS/Tarsier")),
+            archiveSHA256: expectedSHA256,
+            executableSHA256: hash,
             targetInstallURL: targetURL,
             replacesCurrentBundle: replacesCurrent
         )
@@ -1138,6 +1221,8 @@ private final class ReleaseAssetDownloader: NSObject, URLSessionDownloadDelegate
         super.init()
     }
 
+    // 在主线程登记 URLSession 任务，避免取消操作先于 downloadTask 的赋值。
+    @MainActor
     func download(
         from url: URL,
         to destination: URL,

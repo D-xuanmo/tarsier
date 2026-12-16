@@ -767,12 +767,17 @@ struct SettingsView: View {
                 .background(TarsierPalette.update.opacity(0.16), in: Capsule())
 
         case .preparing:
-            Text(L10n.t("正在校验解压", "Preparing"))
+            Text(L10n.t("正在校验", "Verifying"))
                 .font(.system(size: 10.5, weight: .semibold))
                 .foregroundStyle(TarsierPalette.updateText)
                 .padding(.horizontal, 7)
                 .padding(.vertical, 1.5)
                 .background(TarsierPalette.update.opacity(0.16), in: Capsule())
+
+        case .downloaded(let release, _):
+            Text(verbatim: L10n.t("v\(release.version) 已下载", "v\(release.version) Downloaded"))
+                .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                .foregroundStyle(TarsierPalette.updateText)
 
         case .readyToInstall(let staged):
             HStack(spacing: 4) {
@@ -825,6 +830,9 @@ struct SettingsView: View {
     }
 
     private var updateStatusSubtitle: String {
+        if let error = updateManager.refreshError {
+            return L10n.t("重新检查失败：\(error.localizedMessage)", "Could not check again. \(error.localizedMessage)")
+        }
         switch updateManager.status {
         case .idle:
             if let last = updateManager.lastCheckedAt {
@@ -860,13 +868,18 @@ struct SettingsView: View {
             )
         case .downloading(let release, _, _, _):
             return L10n.t(
-                "正在自动下载 v\(release.version) 更新包，完成后将弹出确认重启框",
-                "Downloading v\(release.version) automatically — a restart confirmation will appear when ready"
+                "正在下载 v\(release.version) 更新包，完成后将提示确认重启",
+                "Downloading v\(release.version). You’ll be asked to confirm the restart."
             )
         case .preparing(let release):
             return L10n.t(
-                "正在校验 SHA256 并解压 v\(release.version) 应用包...",
-                "Verifying SHA256 and extracting v\(release.version)..."
+                "正在校验 v\(release.version) 更新文件...",
+                "Verifying update files for v\(release.version)..."
+            )
+        case .downloaded(_, let error):
+            return error?.localizedMessage ?? L10n.t(
+                "继续更新时将联网校验本地安装包，确认重启后安装。",
+                "Continue to verify the saved package online, then confirm the restart to install."
             )
         case .readyToInstall(let staged):
             return L10n.t(
@@ -884,8 +897,9 @@ struct SettingsView: View {
     }
 
     private var updateStatusSubtitleColor: Color {
+        if updateManager.refreshError != nil { return TarsierPalette.warning }
         switch updateManager.status {
-        case .failed, .installFailed: return TarsierPalette.warning
+        case .failed, .installFailed, .downloaded(_, .some): return TarsierPalette.warning
         default: return .secondary
         }
     }
@@ -925,30 +939,23 @@ struct SettingsView: View {
         case .installing:
             statusProgressPill(L10n.t("重启中...", "Restarting..."))
 
-        case .readyToInstall:
-            TarsierActionButton(
-                L10n.t("立即重启更新", "Restart & Update"),
-                systemImage: "arrow.clockwise.circle.fill",
-                variant: .primary(accent: TarsierPalette.accentSolid),
-                size: .compact
-            ) {
-                updateManager.presentRestartConfirmation()
-            }
-
-        case .updateAvailable(let release, _), .installFailed(let release, _):
+        case .downloaded, .readyToInstall, .updateAvailable, .installFailed:
             HStack(spacing: 6) {
                 TarsierIconButton(systemImage: "arrow.clockwise", size: 26) {
                     updateManager.checkForUpdates(userInitiated: true)
                 }
                 .help(L10n.t("重新检查更新", "Check Again"))
 
-                TarsierActionButton(
-                    updateButtonTitle,
-                    systemImage: "arrow.down.circle.fill",
-                    variant: .primary(accent: TarsierPalette.accentSolid),
-                    size: .compact
-                ) {
-                    updateManager.startUpdate(for: release)
+                if let release = updateManager.availableRelease {
+                    let action = updateButton
+                    TarsierActionButton(
+                        action.title,
+                        systemImage: action.icon,
+                        variant: .primary(accent: TarsierPalette.accentSolid),
+                        size: .compact
+                    ) {
+                        updateManager.startUpdate(for: release)
+                    }
                 }
             }
 
@@ -964,9 +971,13 @@ struct SettingsView: View {
         }
     }
 
-    private var updateButtonTitle: String {
-        if case .installFailed = updateManager.status { return L10n.t("重试更新", "Retry") }
-        return L10n.t("立即更新", "Update Now")
+    private var updateButton: (title: String, icon: String) {
+        switch updateManager.status {
+        case .readyToInstall: return (L10n.t("立即重启更新", "Restart & Update"), "arrow.clockwise.circle.fill")
+        case .downloaded: return (L10n.t("继续更新", "Continue Update"), "checkmark.shield")
+        case .installFailed: return (L10n.t("重新下载", "Download Again"), "arrow.down.circle.fill")
+        default: return (L10n.t("下载更新", "Download Update"), "arrow.down.circle.fill")
+        }
     }
 
     private func statusProgressPill(_ title: String) -> some View {

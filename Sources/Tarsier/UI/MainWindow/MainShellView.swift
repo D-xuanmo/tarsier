@@ -410,6 +410,8 @@ private struct MainSidebarRailView: View {
                 return L10n.t("准备中", "Updating")
             case .readyToInstall:
                 return L10n.t("待重启", "Restart")
+            case .downloaded:
+                return L10n.t("已下载", "Downloaded")
             case .updateAvailable, .installFailed:
                 return L10n.t("有更新", "Update")
             default:

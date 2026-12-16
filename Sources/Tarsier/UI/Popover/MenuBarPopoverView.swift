@@ -121,6 +121,10 @@ struct MenuBarPopoverView: View {
             }
         }
         .onChangeCompat(of: updateManager.status) { newStatus in
+            if case .downloaded(_, let error?) = newStatus {
+                monitor.showToast(error.localizedMessage)
+                return
+            }
             if case .installFailed(let release, let error) = newStatus {
                 awaitingManualUpdateCheck = false
                 monitor.showToast(L10n.t(
@@ -159,7 +163,7 @@ struct MenuBarPopoverView: View {
                     "检查更新失败：\(error.localizedMessage)",
                     "Update check failed: \(error.localizedMessage)"
                 ))
-            case .idle, .checking, .downloading, .preparing, .installing, .installFailed:
+            case .idle, .checking, .downloading, .downloaded, .preparing, .installing, .installFailed:
                 break
             }
         }
@@ -242,7 +246,7 @@ struct MenuBarPopoverView: View {
                             ProgressView()
                                 .controlSize(.mini)
                         } else {
-                            Image(systemName: updateManager.isReadyToInstall ? "arrow.clockwise.circle" : "arrow.triangle.2.circlepath")
+                            Image(systemName: updateButtonIcon)
                                 .font(.system(size: 11.5, weight: .medium))
                         }
                     }
@@ -264,6 +268,7 @@ struct MenuBarPopoverView: View {
             }
             .buttonStyle(.plain)
             .help(updateButtonTooltip)
+            .accessibilityLabel(Text(updateButtonTooltip))
 
             Button {
                 onOpenMainWindow(.settings, nil)
@@ -984,7 +989,7 @@ struct MenuBarPopoverView: View {
         switch updateManager.status {
         case .readyToInstall:
             updateManager.presentRestartConfirmation()
-        case .updateAvailable(let release, _), .installFailed(let release, _):
+        case .downloaded(let release, _), .updateAvailable(let release, _), .installFailed(let release, _):
             updateManager.startUpdate(for: release)
             if updateManager.isDownloading {
                 monitor.showToast(L10n.t("正在下载新版本 v\(release.version)...", "Downloading v\(release.version)..."))
@@ -1000,6 +1005,15 @@ struct MenuBarPopoverView: View {
         }
     }
 
+    private var updateButtonIcon: String {
+        switch updateManager.status {
+        case .updateAvailable, .installFailed: return "arrow.down.circle"
+        case .downloaded: return "checkmark.shield"
+        case .readyToInstall: return "arrow.clockwise.circle"
+        default: return "arrow.triangle.2.circlepath"
+        }
+    }
+
     private var updateButtonTooltip: String {
         switch updateManager.status {
         case .checking:
@@ -1011,7 +1025,9 @@ struct MenuBarPopoverView: View {
             }
             return L10n.t("正在下载 v\(release.version)...", "Downloading v\(release.version)...")
         case .preparing(let release):
-            return L10n.t("正在校验并解压 v\(release.version)...", "Verifying and extracting v\(release.version)...")
+            return L10n.t("正在校验 v\(release.version) 更新文件...", "Verifying update files for v\(release.version)...")
+        case .downloaded(let release, _):
+            return L10n.t("v\(release.version) 已下载，点击联网校验并继续更新", "v\(release.version) downloaded. Click to verify online and continue.")
         case .readyToInstall(let staged):
             return L10n.t("新版本 v\(staged.release.version) 已下载完成，点击重启更新", "v\(staged.release.version) ready — click to restart & update")
         case .installing(let release):
@@ -1019,7 +1035,7 @@ struct MenuBarPopoverView: View {
         case .updateAvailable(let release, _):
             return L10n.t("发现新版本 v\(release.version)，点击下载", "Update v\(release.version) available — click to download")
         case .installFailed(let release, _):
-            return L10n.t("v\(release.version) 更新失败，点击重试", "v\(release.version) update failed — click to retry")
+            return L10n.t("v\(release.version) 更新失败，点击重新下载", "v\(release.version) update failed. Click to download again.")
         default:
             return L10n.t("检查更新", "Check for Updates")
         }

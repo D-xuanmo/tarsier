@@ -69,14 +69,13 @@ struct AppUpdateTrustTests {
     }
 
     @MainActor
-    @Test func adHocArchiveChecksSignatureVersionAndInstalledExecutable() throws {
+    @Test func adHocArchiveChecksSignatureVersionAndInstalledExecutable() async throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("Tarsier update '\(UUID().uuidString)")
         defer { try? fm.removeItem(at: root) }
         let app = root.appendingPathComponent("Tarsier.app")
         let executable = app.appendingPathComponent("Contents/MacOS/Tarsier")
         let plistURL = app.appendingPathComponent("Contents/Info.plist")
-        let archive = root.appendingPathComponent("Tarsier.zip")
         try fm.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
         try fm.copyItem(at: URL(fileURLWithPath: "/usr/bin/true"), to: executable)
 
@@ -97,14 +96,16 @@ struct AppUpdateTrustTests {
         }
 
         func stage(trust: UpdateTrust, digest: String? = nil, checksum: String? = nil) throws -> StagedAppUpdate {
-            if fm.fileExists(atPath: archive.path) { try fm.removeItem(at: archive) }
+            let directory = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+            let archive = directory.appendingPathComponent("Tarsier.zip")
             try #require(run("/usr/bin/ditto", ["-c", "-k", "--keepParent", app.path, archive.path]) == 0)
             let sha = SHA256.hash(data: try Data(contentsOf: archive)).map { String(format: "%02x", $0) }.joined()
             let zip = asset("Tarsier.zip", digest: "sha256:" + (digest ?? sha))
             let result = try parse([zip, asset("SHA256SUMS.txt")], trust: trust)
             guard case .updateAvailable(let release) = result else { throw AppUpdateFailure.invalidResponse }
             return try AppUpdateManager.verifyAndExtractUpdate(
-                release: release, archiveURL: archive, stagingDirectory: root.appendingPathComponent(UUID().uuidString),
+                release: release, archiveURL: archive, stagingDirectory: directory,
                 expectedSHA256: checksum ?? sha
             )
         }
@@ -128,7 +129,8 @@ struct AppUpdateTrustTests {
         try fm.createDirectory(at: target, withIntermediateDirectories: true)
         let local = StagedAppUpdate(
             release: staged.release, stagingDirectory: staged.stagingDirectory, appBundleURL: staged.appBundleURL,
-            executableSHA256: staged.executableSHA256, targetInstallURL: target, replacesCurrentBundle: true
+            archiveSHA256: staged.archiveSHA256, executableSHA256: staged.executableSHA256,
+            targetInstallURL: target, replacesCurrentBundle: true
         )
         let script = AppUpdateManager.replacementScript(for: local)
         try #require(run("/bin/sh", ["-c", script]) == 0)
@@ -141,5 +143,96 @@ struct AppUpdateTrustTests {
         try #require(run("/usr/bin/codesign", ["--verify", "--strict", "--deep", "-R=" + staged.release.signatureRequirement, local.appBundleURL.path]) == 0)
         #expect(try run("/bin/sh", ["-c", script]) != 0)
         #expect(try Data(contentsOf: installed) == original)
+
+        // 用同一个已签名的更新包模拟“稍后重启”，恢复时不能信任上次的安装位置。
+        let suite = "TarsierStagedTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(Date().timeIntervalSince1970, forKey: "last_update_check_ts")
+        var checksumRequests = 0
+        var checkResult: AppUpdateManager.FetchOutcome?
+        func manager() -> AppUpdateManager {
+            AppUpdateManager(defaults: defaults, cacheDirectory: root, currentVersion: "0.9", trust: identity, fetch: { _, _ in
+                if let checkResult { return checkResult }
+                Issue.record("Restoring a pending update must not make a network request")
+                return .failed(.noInternet)
+            }, fetchChecksum: { _, _ in
+                checksumRequests += 1
+                if checksumRequests == 1 { throw AppUpdateFailure.noInternet }
+                return hash
+            })
+        }
+        func restored() async throws -> AppUpdateManager {
+            let instance = manager()
+            for _ in 0..<300 where instance.isPreparing { try await Task.sleep(for: .milliseconds(10)) }
+            return instance
+        }
+
+        manager().markReadyToInstall(local)
+        let ready = try await restored()
+        #expect(ready.status == .downloaded(staged.release, error: nil))
+        #expect(checksumRequests == 0)
+        #expect(!fm.fileExists(atPath: local.appBundleURL.path))
+        #expect(ready.shouldShowUpdateDot)
+        #expect(!ready.isUpdating)
+
+        checkResult = .failed(.timedOut)
+        ready.checkForUpdates()
+        await ready.activeCheckTask?.value
+        #expect(ready.status == .downloaded(staged.release, error: nil))
+        #expect(ready.refreshError == .timedOut)
+        checkResult = .updateAvailable(staged.release)
+        ready.checkForUpdates()
+        await ready.activeCheckTask?.value
+        #expect(ready.status == .downloaded(staged.release, error: nil))
+        #expect(ready.refreshError == nil)
+        #expect(checksumRequests == 0)
+        checkResult = nil
+
+        ready.startUpdate(for: staged.release)
+        #expect(ready.isPreparing)
+        for _ in 0..<300 where ready.isPreparing { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(checksumRequests == 1)
+        #expect(ready.status == .downloaded(staged.release, error: .noInternet))
+
+        ready.startUpdate(for: staged.release)
+        for _ in 0..<300 where ready.isPreparing { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(checksumRequests == 2)
+        #expect(ready.status == .installFailed(staged.release, error: .checksumMismatch))
+        #expect(!fm.fileExists(atPath: staged.stagingDirectory.path))
+
+        let damaged = try stage(trust: identity)
+        manager().markReadyToInstall(damaged)
+        let archive = damaged.stagingDirectory.appendingPathComponent("Tarsier.zip")
+        try #require(fm.fileExists(atPath: archive.path))
+        try Data("changed".utf8).write(to: archive)
+        let tampered = try await restored()
+        #expect(tampered.status == .installFailed(damaged.release, error: .checksumMismatch))
+        #expect(!fm.fileExists(atPath: damaged.stagingDirectory.path))
+        #expect(manager().availableRelease == damaged.release)
+        #expect(!manager().isReadyToInstall)
+
+        let missing = try stage(trust: identity)
+        manager().markReadyToInstall(missing)
+        let loaded = try await restored()
+        try fm.removeItem(at: missing.stagingDirectory)
+        let expired = try await restored()
+        #expect(expired.status == .installFailed(missing.release, error: .cachedPackageUnavailable))
+        loaded.startUpdate(for: missing.release)
+        #expect(loaded.status == expired.status)
+        #expect(checksumRequests == 2)
+        #expect(!expired.isUpdating)
+        #expect(try Data(contentsOf: installed) == original)
+
+        let withdrawn = try stage(trust: identity)
+        manager().markReadyToInstall(withdrawn)
+        let pending = try await restored()
+        checkResult = .upToDate(latestVersion: "0.9", note: .noPublishedRelease)
+        pending.checkForUpdates()
+        await pending.activeCheckTask?.value
+        #expect(!pending.hasUpdateAvailable)
+        #expect(!manager().hasUpdateAvailable)
+        #expect(!fm.fileExists(atPath: withdrawn.stagingDirectory.path))
+        #expect(checksumRequests == 2)
     }
 }
