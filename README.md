@@ -60,7 +60,7 @@ Open **History Analysis**, choose a time range and click **Peak CPU** to see the
 | Fans are loud or the battery drains quickly | Compare CPU, memory, disk, network, GPU, battery and thermal charts in **Performance**. Supported Macs also show a chassis heat map, fan speeds and NVMe SMART data. |
 | A development server reports a busy port | Enter `:3000` in **Ports** for an exact match. Once you verify the owner, **Release** asks that process to quit. |
 | A file won’t move or a disk won’t eject | Drop a file, folder or external drive into **File Locks** to see which processes are using it. Save your work before releasing locks. |
-| An app keeps starting in the background | **Startup Items** shows triggers, status and configuration files. Start or stop user agents from there. |
+| An app keeps starting in the background | **Processes** flags a restart and shows the new PID. Check the associated services in **Startup Items** before stopping them. Stopping all services for an app can affect its other background tasks. |
 
 ## Put everyday tools in the menu bar
 
@@ -103,7 +103,8 @@ The [build script](scripts/build-app.sh) defaults to `release` for the current a
 ## Permissions and privacy
 
 - **Local data.** Metrics and history stay on your Mac. Tarsier uploads no telemetry. Deep Diagnosis runs on demand, keeps reports local and leaves its details out of the history database. You can disable automatic GitHub Releases update checks in Settings.
-- **Feature permissions.** Scanning some protected folders requires Full Disk Access. Keyboard Lock needs Accessibility and, on some macOS versions, Input Monitoring. macOS may restrict access to system processes. Tarsier does not directly start or stop system `LaunchDaemons`.
+- **Feature permissions.** Scanning some protected folders requires Full Disk Access. Keyboard Lock needs Accessibility and, on some macOS versions, Input Monitoring.
+- **Startup Items.** You can start or stop user agents and third-party services in `/Library/LaunchAgents` and `/Library/LaunchDaemons`. System daemons require administrator approval. Stopping a service also requests that macOS disable automatic restarts. Use **Start** to re-enable it.
 - **Privileged helper.** After administrator approval, `launchd` starts the helper on demand. Version 7 verifies both the macOS account and the authorized build’s code signature hash. It supports fan control, SMC charge limits, flushing DNS, restarting audio and Bluetooth services, and disabling system proxies.
 - **Updating or removing the helper.** After changing builds or accounts, go to **Settings → Privileged Helper** and choose **Update** to reauthorize or **Revoke & Remove**. Updating the app alone leaves previous helper permissions in place. **Remove the helper before deleting Tarsier.**
 

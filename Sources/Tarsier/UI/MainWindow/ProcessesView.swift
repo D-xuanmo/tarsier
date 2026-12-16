@@ -55,11 +55,13 @@ struct ProcessesView: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var monitor: SystemMonitor
     @ObservedObject var terminationState: SystemMonitor.TerminationState
+    @ObservedObject var startupState: SystemMonitor.StartupState
     @ObservedObject private var settings = AppSettings.shared
 
     init(monitor: SystemMonitor) {
         self.monitor = monitor
         self.terminationState = monitor.terminationState
+        self.startupState = monitor.startupState
     }
 
     @State private var viewMode: ProcessViewMode = .app
@@ -120,10 +122,16 @@ struct ProcessesView: View {
         .onChangeCompat(of: monitor.selectedPid) { newPid in
             updateCommandLine(for: newPid)
             monitor.refreshSelectedProcessConnections()
+            if let proc = selectedProcess, proc.ppid == 1 || proc.isSystemRestricted {
+                monitor.ensureStartupItemsLoaded()
+            }
         }
         .onAppear {
             updateCommandLine(for: monitor.selectedPid)
             monitor.refreshSelectedProcessConnections()
+            if let proc = selectedProcess, proc.ppid == 1 || proc.isSystemRestricted {
+                monitor.ensureStartupItemsLoaded()
+            }
         }
         .sheet(item: $diagnosisTarget) { target in
             ProcessDiagnosisSheet(target: target, monitor: monitor)
@@ -679,7 +687,37 @@ struct ProcessesView: View {
                 monitor.selectedPid = grp.primaryPid
             }
             .contextMenu {
-                if let primary = grp.processes.first(where: { $0.pid == grp.primaryPid }) ?? grp.processes.first {
+                if isMulti {
+                    let targets = grp.processes.map { (pid: $0.pid, name: $0.name) }
+                    Button {
+                        monitor.terminateProcesses(targets, force: false)
+                    } label: {
+                        Label(
+                            L10n.t("优雅退出全部进程 (\(grp.processes.count))", "Quit All Processes (\(grp.processes.count))"),
+                            systemImage: "power"
+                        )
+                    }
+                    Button(role: .destructive) {
+                        monitor.terminateProcesses(targets, force: true)
+                    } label: {
+                        Label(
+                            L10n.t("强制结束全部进程 (\(grp.processes.count))", "Force Quit All Processes (\(grp.processes.count))"),
+                            systemImage: "xmark.octagon"
+                        )
+                    }
+                    let groupServices = monitor.matchingStartupServices(for: grp.processes)
+                    if !groupServices.isEmpty {
+                        Divider()
+                        Button(role: .destructive) {
+                            monitor.stopManagedServices(for: grp.processes, displayName: grp.appName)
+                        } label: {
+                            Label(
+                                L10n.t("停用守护服务 (\(groupServices.count))", "Stop Managed Services (\(groupServices.count))"),
+                                systemImage: "shield.slash"
+                            )
+                        }
+                    }
+                } else if let primary = grp.processes.first(where: { $0.pid == grp.primaryPid }) ?? grp.processes.first {
                     processTerminationContextMenu(for: primary)
                 }
             }
@@ -885,8 +923,10 @@ struct ProcessesView: View {
                     .help(L10n.t("在本机采样 5 秒，分析此进程及同一应用的资源占用",
                                  "Sample this process and compare app resource use locally for 5 seconds"))
 
-                    // 精致操作块（按安全 -> 调度控制 -> 优雅退出 SIGTERM -> 强制结束 SIGKILL 分层，单进程与进程树成对区分）
+                    // 精致操作块（能效模式开关 + 两列操作网格：安全 -> 优雅退出 SIGTERM -> 强制结束 SIGKILL，单进程与进程树成对区分）
                     VStack(spacing: 7) {
+                        inspectorEfficiencyToggleRow(for: proc)
+
                         LazyVGrid(columns: [GridItem(.flexible(), spacing: 7), GridItem(.flexible(), spacing: 7)], spacing: 7) {
                             inspectorActionButton(title: L10n.t("Finder 定位", "In Finder"), icon: "folder", destructive: false) {
                                 let target = proc.bundlePath ?? proc.executablePath
@@ -897,19 +937,7 @@ struct ProcessesView: View {
                                 NSPasteboard.general.setString(proc.executablePath, forType: .string)
                                 monitor.showToast(L10n.t("已复制可执行文件路径", "Copied executable path"))
                             }
-                        }
 
-                        inspectorActionButton(
-                            title: proc.isEfficiencyMode
-                                ? L10n.t("恢复默认调度", "Restore Scheduling")
-                                : L10n.t("后台能效模式", "Efficiency Mode"),
-                            icon: "leaf",
-                            destructive: false
-                        ) {
-                            monitor.toggleEfficiencyMode(for: proc)
-                        }
-
-                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 7), GridItem(.flexible(), spacing: 7)], spacing: 7) {
                             inspectorActionButton(title: L10n.t("优雅退出", "Quit"), icon: "power", destructive: false) {
                                 monitor.terminateProcess(pid: proc.pid, name: proc.name, force: false)
                             }
@@ -974,6 +1002,13 @@ struct ProcessesView: View {
                                 RoundedRectangle(cornerRadius: 7.5, style: .continuous)
                                     .strokeBorder(TarsierPalette.dangerPillBorder, lineWidth: 0.75)
                             )
+                        }
+
+                        let respawnNotice = terminationState.respawnNotice(for: proc.executablePath)
+                        let managedServices = monitor.matchingStartupServices(for: proc, includeSiblingBundleItems: true)
+                        let hasManagedDaemon = managedServices.contains(where: { $0.keepAlive || $0.isRunning || $0.scope == .systemDaemon })
+                        if respawnNotice != nil || hasManagedDaemon {
+                            managedDaemonBanner(for: proc, respawnNotice: respawnNotice, services: managedServices)
                         }
                     }
 
@@ -1086,6 +1121,159 @@ struct ProcessesView: View {
         }
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .tarsierGlassCard(cornerRadius: 12)
+    }
+
+    private func inspectorEfficiencyToggleRow(for proc: ProcessItem) -> some View {
+        let isOn = proc.isEfficiencyMode
+        return HStack(spacing: 6) {
+            Image(systemName: isOn ? "leaf.fill" : "leaf")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(isOn ? TarsierPalette.battery : Color.primary.opacity(0.72))
+
+            Text(L10n.t("后台能效模式", "Efficiency Mode"))
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(Color.primary.opacity(0.88))
+                .lineLimit(1)
+
+            Spacer(minLength: 6)
+
+            Toggle(
+                "",
+                isOn: Binding(
+                    get: { proc.isEfficiencyMode },
+                    set: { newValue in
+                        guard newValue != proc.isEfficiencyMode else { return }
+                        monitor.toggleEfficiencyMode(for: proc)
+                    }
+                )
+            )
+            .labelsHidden()
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .tint(TarsierPalette.battery)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5.5)
+        .frame(maxWidth: .infinity)
+        .background(
+            isOn
+                ? TarsierPalette.battery.opacity(colorScheme == .dark ? 0.14 : 0.08)
+                : TarsierPalette.subtleSurface,
+            in: RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                .strokeBorder(
+                    isOn ? TarsierPalette.battery.opacity(0.32) : TarsierPalette.hairline,
+                    lineWidth: 0.75
+                )
+        )
+        .help(L10n.t(
+            "开启后将进程限制到能效核（E-Core）并降低后台优先级，关闭则恢复默认调度",
+            "Constrain this process to E-Cores with lower background priority; turn off to restore default scheduling"
+        ))
+    }
+
+    @ViewBuilder
+    private func managedDaemonBanner(
+        for proc: ProcessItem,
+        respawnNotice: SystemMonitor.TerminationState.RespawnNotice?,
+        services: [StartupItem]
+    ) -> some View {
+        let searchQuery = proc.appName.isEmpty ? proc.name : proc.appName
+        let isRespawned = respawnNotice != nil
+        let accent = isRespawned ? TarsierPalette.danger : TarsierPalette.warning
+        let fill = isRespawned ? TarsierPalette.dangerPillFill : TarsierPalette.warningPillFill
+        let border = isRespawned ? TarsierPalette.dangerPillBorder : TarsierPalette.warningPillBorder
+
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: isRespawned ? "arrow.triangle.2.circlepath.circle.fill" : "shield.lefthalf.filled")
+                    .font(.system(size: 11))
+                    .foregroundStyle(accent)
+                    .padding(.top, 1)
+                Text(isRespawned
+                    ? L10n.t(
+                        "该进程终止后已被系统守护服务自动重启（新 PID \(respawnNotice?.newPid ?? proc.pid)），仅结束进程无法彻底关闭。",
+                        "Auto-restarted by a system daemon (new PID \(respawnNotice?.newPid ?? proc.pid)). Killing the process alone won't stop it."
+                    )
+                    : (services.count > 1
+                        ? L10n.t(
+                            "该应用由 \(services.count) 个系统守护服务托管，直接结束进程后可能会自动重启。",
+                            "Managed by \(services.count) system services; killing this process may trigger an automatic restart."
+                        )
+                        : L10n.t(
+                            "该进程由系统守护服务（KeepAlive）托管，直接结束进程后可能会自动重启。",
+                            "Managed by a KeepAlive service; killing this process may trigger an automatic restart."
+                        )))
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(accent)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack(spacing: 6) {
+                if !services.isEmpty {
+                    Button {
+                        monitor.stopManagedServices(for: proc)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "stop.circle.fill")
+                                .font(.system(size: 10))
+                            Text(services.count > 1
+                                ? L10n.t("停用全部服务 (\(services.count))", "Stop Services (\(services.count))")
+                                : L10n.t("停用守护服务", "Stop Service"))
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(TarsierPalette.danger)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4.5)
+                        .frame(maxWidth: .infinity)
+                        .background(TarsierPalette.cardBackground.opacity(0.85), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(TarsierPalette.dangerPillBorder, lineWidth: 0.75)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(startupState.isPerformingAction)
+                    .help(L10n.t(
+                        "通过 launchctl 停用并禁止自动重启相关守护服务（系统级服务需管理员授权）",
+                        "Unload and disable related LaunchDaemons/Agents via launchctl (admin approval required for system daemons)"
+                    ))
+                }
+
+                Button {
+                    monitor.openStartupServices(searchQuery: searchQuery)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.up.right.square")
+                            .font(.system(size: 10))
+                        Text(L10n.t("查看服务", "View Services"))
+                            .font(.system(size: 10.5, weight: .medium))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(.primary.opacity(0.85))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4.5)
+                    .frame(maxWidth: services.isEmpty ? .infinity : nil)
+                    .background(TarsierPalette.cardBackground.opacity(0.75), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(TarsierPalette.hairline, lineWidth: 0.75)
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 7)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(fill, in: RoundedRectangle(cornerRadius: 7.5, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                .strokeBorder(border, lineWidth: 0.75)
+        )
     }
 
     private func inspectorActionButton(title: String, icon: String, destructive: Bool, action: @escaping () -> Void) -> some View {

@@ -108,6 +108,14 @@ struct StartupView: View {
                                             .padding(.vertical, 1)
                                             .background(Color.primary.opacity(0.07), in: Capsule())
                                             .foregroundStyle(.secondary)
+                                        if item.keepAlive {
+                                            Text(L10n.t("常驻守护", "KeepAlive"))
+                                                .font(.system(size: 9.5, weight: .semibold))
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(TarsierPalette.warningPillFill, in: Capsule())
+                                                .foregroundStyle(TarsierPalette.warning)
+                                        }
                                     }
                                     Text(item.label)
                                         .font(.system(size: 11, design: .monospaced))
@@ -142,11 +150,22 @@ struct StartupView: View {
 
                                 TarsierActionButton(
                                     item.isRunning ? L10n.t("停止", "Stop") : L10n.t("启动", "Start"),
+                                    systemImage: item.scope == .systemDaemon ? "lock.fill" : nil,
                                     variant: item.isRunning ? .destructive : .secondary,
                                     size: .compact
                                 ) {
                                     monitor.toggleStartupItem(item)
                                 }
+                                .disabled(startupState.isPerformingAction)
+                                .help(item.scope == .systemDaemon
+                                    ? L10n.t(
+                                        "系统后台服务需管理员授权启停；停止后会通过 launchctl 卸载并阻止自动重启",
+                                        "System daemons require administrator approval; stopping unloads via launchctl and prevents auto-restart"
+                                    )
+                                    : L10n.t(
+                                        "通过 launchctl 启停此服务",
+                                        "Start or stop this service via launchctl"
+                                    ))
                             }
                             .padding(10)
                             .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 10))
@@ -177,9 +196,20 @@ struct StartupView: View {
             .frame(width: 580, height: 440)
         }
         .onAppear {
+            if let pending = startupState.pendingSearchQuery {
+                searchText = pending
+                scope = .all
+                startupState.pendingSearchQuery = nil
+            }
             if monitor.startupItems.isEmpty {
                 monitor.refreshStartupItems()
             }
+        }
+        .onChangeCompat(of: startupState.pendingSearchQuery) { newQuery in
+            guard let newQuery else { return }
+            searchText = newQuery
+            scope = .all
+            startupState.pendingSearchQuery = nil
         }
     }
 }

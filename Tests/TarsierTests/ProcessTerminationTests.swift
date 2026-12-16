@@ -207,4 +207,197 @@ struct ProcessTerminationTests {
         #expect(!state.isUnresponsive(pid: 4001))
         #expect(state.unresponsivePids.isEmpty)
     }
+
+    @Test func respawnDetectionIdentifiesDaemonRespawnAndIgnoresBaselineSiblings() {
+        let makeProc: (Int32, Int32, String, String, UInt64) -> ProcessItem = { pid, ppid, name, execPath, startKey in
+            ProcessItem(
+                pid: pid,
+                ppid: ppid,
+                uid: 0,
+                user: "root",
+                name: name,
+                appName: name,
+                bundlePath: StartupManager.enclosingAppBundlePath(for: execPath),
+                executablePath: execPath,
+                cpuPercent: 0,
+                memoryBytes: 0,
+                diskReadBytesPerSec: 0,
+                diskWriteBytesPerSec: 0,
+                architecture: .rosetta,
+                isEfficiencyMode: false,
+                niceValue: 0,
+                threadCount: 1,
+                handleCount: 1,
+                startTimeKey: startKey
+            )
+        }
+
+        let ecExec = "/Applications/EasyConnect.app/Contents/Resources/bin/ECAgent"
+        let helperExec = "/Applications/Google Chrome.app/Contents/Frameworks/Helper"
+
+        let exitedTargets = [
+            ProcessCollector.ProcessIdentity(pid: 17420, startTimeKey: 100, name: "ECAgent", executablePath: ecExec),
+            ProcessCollector.ProcessIdentity(pid: 5000, startTimeKey: 200, name: "Helper", executablePath: helperExec)
+        ]
+        // 发起结束前，Chrome 已有另一实例 5001 在运行
+        let baselinePids: Set<Int32> = [17420, 5000, 5001]
+        let currentProcesses = [
+            // ECAgent 被 launchd 重新拉起为新 PID 51759
+            makeProc(51759, 1, "ECAgent", ecExec, 999),
+            // Chrome 原有实例 5001 仍在运行，不应被误判为复活
+            makeProc(5001, 4900, "Helper", helperExec, 201)
+        ]
+
+        let matches = ProcessCollector.detectRespawnedProcesses(
+            exitedTargets: exitedTargets,
+            baselinePids: baselinePids,
+            currentProcesses: currentProcesses
+        )
+
+        #expect(matches.count == 1)
+        #expect(matches.first?.previousPid == 17420)
+        #expect(matches.first?.newPid == 51759)
+        #expect(matches.first?.newPpid == 1)
+        #expect(matches.first?.executablePath == ecExec)
+    }
+
+    @Test func appleScriptCancelDetectionAvoidsFalsePositives() {
+        #expect(ProcessCollector.isAppleScriptUserCancelledError("execution error: User canceled. (-128)"))
+        #expect(ProcessCollector.isAppleScriptUserCancelledError("execution error: 用户已取消。 (-128)"))
+        #expect(!ProcessCollector.isAppleScriptUserCancelledError("command failed with code -1280"))
+        #expect(!ProcessCollector.isAppleScriptUserCancelledError("kill: PID-128: Operation not permitted"))
+    }
+
+    @Test func startupManagerValidatesPathsLabelsAndMatchesSiblingDaemons() {
+        let home = "/Users/tester"
+        #expect(StartupManager.isSafeLabel("com.sangfor.ECAgent"))
+        #expect(!StartupManager.isSafeLabel(""))
+        #expect(!StartupManager.isSafeLabel("com.sangfor/ECAgent"))
+        #expect(!StartupManager.isSafeLabel("com.sangfor ECAgent"))
+
+        #expect(StartupManager.isSafePlistPath("/Library/LaunchDaemons/com.sangfor.ECAgent.plist", scope: .systemDaemon, homeDirectory: home))
+        #expect(!StartupManager.isSafePlistPath("/Library/LaunchDaemons/../tmp/evil.plist", scope: .systemDaemon, homeDirectory: home))
+        #expect(!StartupManager.isSafePlistPath("/Library/LaunchAgents/com.sangfor.plist", scope: .systemDaemon, homeDirectory: home))
+        #expect(StartupManager.isSafePlistPath("\(home)/Library/LaunchAgents/com.demo.agent.plist", scope: .userAgent, homeDirectory: home))
+        #expect(!StartupManager.isSafePlistPath("/Library/LaunchDaemons/not-a-plist.sh", scope: .systemDaemon, homeDirectory: home))
+
+        let ecAgent = ProcessItem(
+            pid: 51759,
+            ppid: 1,
+            uid: 0,
+            user: "root",
+            name: "ECAgent",
+            appName: "EasyConnect",
+            bundlePath: nil, // 即便 bundlePath 未填充，也能从 executablePath 推断出 EasyConnect.app
+            executablePath: "/Applications/EasyConnect.app/Contents/Resources/bin/ECAgent",
+            cpuPercent: 0,
+            memoryBytes: 0,
+            diskReadBytesPerSec: 0,
+            diskWriteBytesPerSec: 0,
+            architecture: .rosetta,
+            isEfficiencyMode: false,
+            niceValue: 0,
+            threadCount: 0,
+            handleCount: 0
+        )
+
+        let items = [
+            StartupItem(
+                label: "com.sangfor.ECAgent",
+                displayName: "ECAgent",
+                program: "/Applications/EasyConnect.app/Contents/Resources/bin/ECAgent",
+                plistPath: "/Library/LaunchDaemons/com.sangfor.ECAgent.plist",
+                scope: .systemDaemon,
+                isEnabled: true,
+                isRunning: true,
+                pid: 51759,
+                runAtLoad: true,
+                keepAlive: true,
+                startInterval: nil
+            ),
+            StartupItem(
+                label: "com.sangfor.EasyMonitor",
+                displayName: "EasyMonitor",
+                program: "/Applications/EasyConnect.app/Contents/Resources/bin/EasyMonitor",
+                plistPath: "/Library/LaunchDaemons/com.sangfor.EasyMonitor.plist",
+                scope: .systemDaemon,
+                isEnabled: true,
+                isRunning: true,
+                pid: 505,
+                runAtLoad: true,
+                keepAlive: true,
+                startInterval: nil
+            ),
+            StartupItem(
+                label: "com.other.shell",
+                displayName: "shell",
+                program: "/bin/sh",
+                plistPath: "/Library/LaunchDaemons/com.other.shell.plist",
+                scope: .systemDaemon,
+                isEnabled: true,
+                isRunning: false,
+                pid: nil,
+                runAtLoad: false,
+                keepAlive: false,
+                startInterval: nil
+            )
+        ]
+
+        let matchedWithSiblings = StartupManager.matchingStartupItems(for: ecAgent, in: items, includeSiblingBundleItems: true)
+        #expect(Set(matchedWithSiblings.map(\.label)) == Set(["com.sangfor.ECAgent", "com.sangfor.EasyMonitor"]))
+
+        let matchedDirectOnly = StartupManager.matchingStartupItems(for: ecAgent, in: items, includeSiblingBundleItems: false)
+        #expect(matchedDirectOnly.map(\.label) == ["com.sangfor.ECAgent"])
+    }
+
+    @Test func startupManagerBuildsPrivilegedLaunchctlCommandsAndParsesBatchOutput() throws {
+        let daemon = StartupItem(
+            label: "com.sangfor.ECAgent",
+            displayName: "ECAgent",
+            program: "/Applications/EasyConnect.app/Contents/Resources/bin/ECAgent",
+            plistPath: "/Library/LaunchDaemons/com.sangfor.ECAgent.plist",
+            scope: .systemDaemon,
+            isEnabled: true,
+            isRunning: true,
+            pid: 51759,
+            runAtLoad: true,
+            keepAlive: true,
+            startInterval: nil
+        )
+        let stopCmd = try #require(StartupManager.buildPrivilegedToggleShellCommand(item: daemon, enabled: false, uid: 501))
+        #expect(stopCmd.contains("/bin/launchctl bootout 'system/com.sangfor.ECAgent'"))
+        #expect(stopCmd.contains("/bin/launchctl disable 'system/com.sangfor.ECAgent'"))
+
+        let startCmd = try #require(StartupManager.buildPrivilegedToggleShellCommand(item: daemon, enabled: true, uid: 501))
+        #expect(startCmd.contains("/bin/launchctl enable 'system/com.sangfor.ECAgent'"))
+        #expect(startCmd.contains("/bin/launchctl bootstrap 'system' '/Library/LaunchDaemons/com.sangfor.ECAgent.plist'"))
+
+        let batchCmd = try #require(StartupManager.buildPrivilegedBatchStopShellCommand(items: [daemon, daemon], uid: 501))
+        #expect(batchCmd.contains("STOPPED=$stopped FAILED=$failed"))
+
+        let parsed = StartupManager.parseBatchStopOutput("STOPPED=2 FAILED=0\n")
+        #expect(parsed?.stopped == 2)
+        #expect(parsed?.failed == 0)
+        #expect(StartupManager.parseBatchStopOutput("invalid") == nil)
+    }
+
+    @Test @MainActor func terminationStateTracksAndPrunesRespawnNotices() {
+        let state = SystemMonitor.TerminationState()
+        let ecExec = "/Applications/EasyConnect.app/Contents/Resources/bin/ECAgent"
+        state.markRespawned([
+            ProcessCollector.RespawnedProcessMatch(
+                previousPid: 17420,
+                newPid: 51759,
+                newPpid: 1,
+                newStartTimeKey: 999,
+                name: "ECAgent",
+                executablePath: ecExec
+            )
+        ])
+
+        #expect(state.respawnNotice(for: ecExec)?.newPid == 51759)
+        // 进程全部退出后自动清理复活提示
+        state.prune(liveProcesses: [])
+        #expect(state.respawnNotice(for: ecExec) == nil)
+    }
 }

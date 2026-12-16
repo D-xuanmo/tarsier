@@ -121,6 +121,8 @@ final class SystemMonitor: ObservableObject {
     @MainActor
     final class StartupState: ObservableObject {
         @Published var startupItems: [StartupItem] = []
+        @Published var pendingSearchQuery: String? = nil
+        @Published var isPerformingAction: Bool = false
     }
 
     /// 「存储空间」大面板独立低频子状态：
@@ -192,10 +194,20 @@ final class SystemMonitor: ObservableObject {
         }
     }
 
-    /// 进程优雅退出后的未响应追踪子状态（低频更新，仅在进程未响应 SIGTERM 或退出清理时广播）。
+    /// 进程退出后的未响应、复活与提权追踪子状态（低频更新，仅在进程未响应 SIGTERM、被守护服务重启或退出清理时广播）。
     @MainActor
     final class TerminationState: ObservableObject {
+        struct RespawnNotice: Equatable {
+            let previousPid: Int32
+            let newPid: Int32
+            let newPpid: Int32
+            let name: String
+            let executablePath: String
+        }
+
         @Published private(set) var unresponsivePids: [Int32: UInt64] = [:]
+        @Published private(set) var respawnedByExecPath: [String: RespawnNotice] = [:]
+        @Published var isAuthorizingPrivilegedAction: Bool = false
 
         func isUnresponsive(pid: Int32, startTimeKey: UInt64? = nil) -> Bool {
             guard let recorded = unresponsivePids[pid] else { return false }
@@ -209,6 +221,12 @@ final class SystemMonitor: ObservableObject {
             pids.contains { unresponsivePids[$0] != nil }
         }
 
+        func respawnNotice(for executablePath: String) -> RespawnNotice? {
+            let key = StartupManager.normalizedPath(executablePath)
+            guard !key.isEmpty else { return nil }
+            return respawnedByExecPath[key]
+        }
+
         func markUnresponsive(_ survivors: [ProcessCollector.ProcessIdentity]) {
             guard !survivors.isEmpty else { return }
             var updated = unresponsivePids
@@ -217,6 +235,39 @@ final class SystemMonitor: ObservableObject {
             }
             if updated != unresponsivePids {
                 unresponsivePids = updated
+            }
+        }
+
+        func markRespawned(_ matches: [ProcessCollector.RespawnedProcessMatch]) {
+            guard !matches.isEmpty else { return }
+            var updated = respawnedByExecPath
+            for m in matches {
+                let key = StartupManager.normalizedPath(m.executablePath)
+                guard !key.isEmpty else { continue }
+                updated[key] = RespawnNotice(
+                    previousPid: m.previousPid,
+                    newPid: m.newPid,
+                    newPpid: m.newPpid,
+                    name: m.name,
+                    executablePath: m.executablePath
+                )
+            }
+            if updated != respawnedByExecPath {
+                respawnedByExecPath = updated
+            }
+        }
+
+        func clearRespawned(executablePaths: [String]) {
+            guard !respawnedByExecPath.isEmpty, !executablePaths.isEmpty else { return }
+            var updated = respawnedByExecPath
+            for path in executablePaths {
+                let key = StartupManager.normalizedPath(path)
+                if !key.isEmpty {
+                    updated.removeValue(forKey: key)
+                }
+            }
+            if updated != respawnedByExecPath {
+                respawnedByExecPath = updated
             }
         }
 
@@ -232,24 +283,39 @@ final class SystemMonitor: ObservableObject {
         }
 
         func prune(liveProcesses: [ProcessItem]) {
-            guard !unresponsivePids.isEmpty else { return }
-            var liveByPid: [Int32: UInt64] = [:]
-            liveByPid.reserveCapacity(liveProcesses.count)
-            for proc in liveProcesses {
-                liveByPid[proc.pid] = proc.startTimeKey
-            }
-            var updated = unresponsivePids
-            for (pid, recordedKey) in unresponsivePids {
-                guard let liveKey = liveByPid[pid] else {
-                    updated.removeValue(forKey: pid)
-                    continue
+            if !unresponsivePids.isEmpty {
+                var liveByPid: [Int32: UInt64] = [:]
+                liveByPid.reserveCapacity(liveProcesses.count)
+                for proc in liveProcesses {
+                    liveByPid[proc.pid] = proc.startTimeKey
                 }
-                if recordedKey != 0, liveKey != 0, recordedKey != liveKey {
-                    updated.removeValue(forKey: pid)
+                var updated = unresponsivePids
+                for (pid, recordedKey) in unresponsivePids {
+                    guard let liveKey = liveByPid[pid] else {
+                        updated.removeValue(forKey: pid)
+                        continue
+                    }
+                    if recordedKey != 0, liveKey != 0, recordedKey != liveKey {
+                        updated.removeValue(forKey: pid)
+                    }
+                }
+                if updated != unresponsivePids {
+                    unresponsivePids = updated
                 }
             }
-            if updated != unresponsivePids {
-                unresponsivePids = updated
+            if !respawnedByExecPath.isEmpty {
+                var liveExecSet: Set<String> = []
+                liveExecSet.reserveCapacity(liveProcesses.count)
+                for proc in liveProcesses {
+                    let key = StartupManager.normalizedPath(proc.executablePath)
+                    if !key.isEmpty {
+                        liveExecSet.insert(key)
+                    }
+                }
+                let updated = respawnedByExecPath.filter { liveExecSet.contains($0.key) }
+                if updated != respawnedByExecPath {
+                    respawnedByExecPath = updated
+                }
             }
         }
     }
@@ -359,6 +425,7 @@ final class SystemMonitor: ObservableObject {
         return samplingState
     }
     private let startupManager = StartupManager()
+    private var isLoadingStartupItems = false
     private let diskScanEngine = DiskScanEngine()
     private let uninstallerService = AppUninstallerService()
     private var appSizeTask: Task<Void, Never>?
@@ -1593,13 +1660,46 @@ final class SystemMonitor: ObservableObject {
     }
 
     func refreshStartupItems() {
+        let liveSnapshot = processes
+        isLoadingStartupItems = true
         workerQueue.async { [weak self] in
             guard let self else { return }
-            let items = self.startupManager.scanStartupItems()
+            let items = self.startupManager.scanStartupItems(liveProcesses: liveSnapshot)
             Task { @MainActor in
                 self.startupItems = items
+                self.isLoadingStartupItems = false
             }
         }
+    }
+
+    func ensureStartupItemsLoaded() {
+        guard startupItems.isEmpty, !isLoadingStartupItems else { return }
+        refreshStartupItems()
+    }
+
+    func openStartupServices(searchQuery: String) {
+        startupState.pendingSearchQuery = searchQuery
+        selectNav(.startup)
+        refreshStartupItems()
+    }
+
+    func matchingStartupServices(
+        for process: ProcessItem,
+        includeSiblingBundleItems: Bool = true
+    ) -> [StartupItem] {
+        StartupManager.matchingStartupItems(
+            for: process,
+            in: startupItems,
+            includeSiblingBundleItems: includeSiblingBundleItems
+        )
+    }
+
+    func matchingStartupServices(for processes: [ProcessItem]) -> [StartupItem] {
+        StartupManager.matchingStartupItems(
+            for: processes,
+            in: startupItems,
+            includeSiblingBundleItems: true
+        )
     }
 
     func plistPreview(for item: StartupItem) -> String {
@@ -1607,14 +1707,110 @@ final class SystemMonitor: ObservableObject {
     }
 
     func toggleStartupItem(_ item: StartupItem) {
+        guard !startupState.isPerformingAction else {
+            showToast(L10n.t("正在执行服务操作，请稍候", "A service action is already in progress"))
+            return
+        }
         let targetEnabled = !item.isRunning
-        workerQueue.async { [weak self] in
-            guard let self else { return }
-            let res = self.startupManager.setUserAgentEnabled(item: item, enabled: targetEnabled)
-            let updated = self.startupManager.scanStartupItems()
-            Task { @MainActor in
+        let needsPrompt = item.scope == .systemDaemon || item.scope == .systemAgent
+        let prompt = targetEnabled
+            ? L10n.t(
+                "Tarsier 需要管理员权限，以启动系统服务 \(item.label)。",
+                "Tarsier needs administrator privileges to start system service \(item.label)."
+            )
+            : L10n.t(
+                "Tarsier 需要管理员权限，以停用系统服务 \(item.label) 并阻止自动重启。",
+                "Tarsier needs administrator privileges to stop system service \(item.label) and prevent auto-restart."
+            )
+
+        startupState.isPerformingAction = true
+        if item.scope == .systemDaemon {
+            showToast(L10n.t("正在请求管理员授权…", "Requesting administrator privileges…"))
+        }
+
+        let manager = self.startupManager
+        let liveSnapshot = self.processes
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let res = manager.setServiceEnabled(item: item, enabled: targetEnabled, prompt: prompt)
+            let updated = manager.scanStartupItems(liveProcesses: liveSnapshot)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.startupState.isPerformingAction = false
                 self.startupItems = updated
-                self.showToast(res.localizedMessage)
+                if res != .cancelled {
+                    self.showToast(res.localizedMessage)
+                }
+                if !targetEnabled {
+                    self.terminationState.clearRespawned(executablePaths: [item.program])
+                }
+                self.schedulePostTerminationRefresh(includeFileLocks: false)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in
+                    self?.refreshStartupItems()
+                }
+            }
+        }
+        _ = needsPrompt
+    }
+
+    func stopManagedServices(for process: ProcessItem) {
+        stopManagedServices(for: [process], displayName: process.appName.isEmpty ? process.name : process.appName)
+    }
+
+    func stopManagedServices(for targetProcesses: [ProcessItem], displayName: String) {
+        guard !startupState.isPerformingAction else {
+            showToast(L10n.t("正在执行服务操作，请稍候", "A service action is already in progress"))
+            return
+        }
+
+        startupState.isPerformingAction = true
+        let manager = self.startupManager
+        let liveSnapshot = self.processes
+        let existingItems = self.startupItems
+        let prompt = L10n.t(
+            "Tarsier 需要管理员权限，以停用 \(displayName) 关联的系统守护服务并阻止自动重启。",
+            "Tarsier needs administrator privileges to stop managed services for \(displayName) and prevent auto-restart."
+        )
+
+        if existingItems.isEmpty || StartupManager.matchingStartupItems(for: targetProcesses, in: existingItems, includeSiblingBundleItems: true).contains(where: { $0.scope == .systemDaemon }) {
+            showToast(L10n.t("正在请求管理员授权以停用守护服务…", "Requesting administrator privileges to stop services…"))
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let items = existingItems.isEmpty ? manager.scanStartupItems(liveProcesses: liveSnapshot) : existingItems
+            let matched = StartupManager.matchingStartupItems(
+                for: targetProcesses,
+                in: items,
+                includeSiblingBundleItems: true
+            )
+            guard !matched.isEmpty else {
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.startupState.isPerformingAction = false
+                    self.startupItems = items
+                    self.showToast(L10n.t(
+                        "未找到 \(displayName) 对应的 LaunchDaemon/Agent 配置文件",
+                        "No LaunchDaemon/Agent plist found for \(displayName)"
+                    ))
+                }
+                return
+            }
+
+            let res = manager.stopServices(matched, prompt: prompt)
+            let updated = manager.scanStartupItems(liveProcesses: liveSnapshot)
+            let clearedPaths = targetProcesses.map(\.executablePath) + matched.map(\.program)
+
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.startupState.isPerformingAction = false
+                self.startupItems = updated
+                self.terminationState.clearRespawned(executablePaths: clearedPaths)
+                if res != .cancelled {
+                    self.showToast(res.localizedMessage)
+                }
+                self.schedulePostTerminationRefresh(includeFileLocks: true)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                    self?.refreshStartupItems()
+                }
             }
         }
     }
@@ -1636,36 +1832,77 @@ final class SystemMonitor: ObservableObject {
     }
 
     private func captureProcessIdentities(for pids: [Int32]) -> [ProcessCollector.ProcessIdentity] {
-        var knownStartKeys: [Int32: UInt64] = [:]
+        var knownByPid: [Int32: ProcessItem] = [:]
+        knownByPid.reserveCapacity(processes.count)
         for proc in processes {
-            knownStartKeys[proc.pid] = proc.startTimeKey
+            knownByPid[proc.pid] = proc
         }
         var seen: Set<Int32> = []
         var result: [ProcessCollector.ProcessIdentity] = []
         result.reserveCapacity(pids.count)
         for pid in pids where pid > 1 && seen.insert(pid).inserted {
-            let key = knownStartKeys[pid] ?? ProcessCollector.processStartTimeKey(pid: pid) ?? 0
-            result.append(ProcessCollector.ProcessIdentity(pid: pid, startTimeKey: key))
+            let known = knownByPid[pid]
+            let key = known?.startTimeKey ?? ProcessCollector.processStartTimeKey(pid: pid) ?? 0
+            result.append(ProcessCollector.ProcessIdentity(
+                pid: pid,
+                startTimeKey: key,
+                name: known?.name ?? "",
+                executablePath: known?.executablePath ?? ""
+            ))
         }
         return result
     }
 
-    private func scheduleGracefulQuitVerification(
+    private func schedulePostTerminationVerification(
         targets: [ProcessCollector.ProcessIdentity],
+        baselinePids: Set<Int32>,
+        force: Bool,
         scope: GracefulQuitScope,
         includeFileLocks: Bool
     ) {
         guard !targets.isEmpty else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+        let delay: TimeInterval = force ? 1.25 : 1.5
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self else { return }
             self.workerQueue.async { [weak self] in
+                guard let self else { return }
                 let survivors = ProcessCollector.liveSurvivors(from: targets)
+                let survivorPidSet = Set(survivors.map(\.pid))
+                let exitedTargets = targets.filter { !survivorPidSet.contains($0.pid) }
+                let respawned = ProcessCollector.detectRespawnedProcessesLive(
+                    exitedTargets: exitedTargets,
+                    baselinePids: baselinePids
+                )
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    let survivorPidSet = Set(survivors.map(\.pid))
-                    let exitedPids = targets.map(\.pid).filter { !survivorPidSet.contains($0) }
+                    let exitedPids = exitedTargets.map(\.pid)
                     self.terminationState.clear(pids: exitedPids)
-                    guard !survivors.isEmpty else { return }
+
+                    if !respawned.isEmpty {
+                        self.terminationState.markRespawned(respawned)
+                        self.ensureStartupItemsLoaded()
+                        // 若当前选中的进程刚被守护服务复活，自动跟随到新 PID 方便用户直接停用守护服务
+                        if let curSelected = self.selectedPid,
+                           let match = respawned.first(where: { $0.previousPid == curSelected }) {
+                            self.selectedPid = match.newPid
+                        }
+                        if respawned.count == 1, let first = respawned.first {
+                            let label = first.name.isEmpty ? "PID \(first.newPid)" : first.name
+                            self.showToast(L10n.t(
+                                "\(label) 已终止，但被系统守护服务自动重启（新 PID \(first.newPid)），可在右侧停用守护服务",
+                                "\(label) exited but was auto-restarted by a system daemon (new PID \(first.newPid))"
+                            ))
+                        } else {
+                            self.showToast(L10n.t(
+                                "有 \(respawned.count) 个进程终止后被系统守护服务自动重启，请停用对应守护服务",
+                                "\(respawned.count) processes were auto-restarted by system daemons — stop their services instead"
+                            ))
+                        }
+                        self.sampleNow(includeConnections: includeFileLocks)
+                        return
+                    }
+
+                    guard !force, !survivors.isEmpty else { return }
                     self.terminationState.markUnresponsive(survivors)
                     switch scope {
                     case .single(let name):
@@ -1694,6 +1931,7 @@ final class SystemMonitor: ObservableObject {
     }
 
     func terminateProcess(pid: Int32, name: String, force: Bool) {
+        let baselinePids = Set(processes.map(\.pid))
         let identity = captureProcessIdentities(for: [pid])
         if force {
             terminationState.clear(pids: [pid])
@@ -1704,9 +1942,13 @@ final class SystemMonitor: ObservableObject {
                 ? L10n.t("已强制结束 \(name)", "Force quit \(name)")
                 : L10n.t("已请求退出 \(name)", "Requested quit for \(name)"))
             schedulePostTerminationRefresh(includeFileLocks: true)
-            if !force {
-                scheduleGracefulQuitVerification(targets: identity, scope: .single(name: name), includeFileLocks: true)
-            }
+            schedulePostTerminationVerification(
+                targets: identity,
+                baselinePids: baselinePids,
+                force: force,
+                scope: .single(name: name),
+                includeFileLocks: true
+            )
         case .notFound:
             terminationState.clear(pids: [pid])
             showToast(L10n.t(
@@ -1744,8 +1986,13 @@ final class SystemMonitor: ObservableObject {
                     "Tarsier needs administrator privileges to quit \(name) (PID \(pid))."
                 )
             isPrivilegedTerminationInFlight = true
+            terminationState.isAuthorizingPrivilegedAction = true
+            showToast(L10n.t("正在请求管理员授权…", "Requesting administrator privileges…"))
             Task { @MainActor [weak self] in
-                defer { self?.isPrivilegedTerminationInFlight = false }
+                defer {
+                    self?.isPrivilegedTerminationInFlight = false
+                    self?.terminationState.isAuthorizingPrivilegedAction = false
+                }
                 let result = await ProcessCollector.terminateProcessesPrivileged(
                     pids: [pid],
                     force: force,
@@ -1759,9 +2006,13 @@ final class SystemMonitor: ObservableObject {
                             ? L10n.t("已通过管理员权限强制结束 \(name)", "Force quit \(name) with administrator privileges")
                             : L10n.t("已通过管理员权限请求退出 \(name)", "Requested quit for \(name) with administrator privileges"))
                         self.schedulePostTerminationRefresh(includeFileLocks: true)
-                        if !force {
-                            self.scheduleGracefulQuitVerification(targets: identity, scope: .single(name: name), includeFileLocks: true)
-                        }
+                        self.schedulePostTerminationVerification(
+                            targets: identity,
+                            baselinePids: baselinePids,
+                            force: force,
+                            scope: .single(name: name),
+                            includeFileLocks: true
+                        )
                     } else if stats.missingCount > 0 && stats.deniedCount == 0 {
                         self.terminationState.clear(pids: [pid])
                         self.showToast(L10n.t(
@@ -1799,6 +2050,7 @@ final class SystemMonitor: ObservableObject {
             return
         }
 
+        let baselinePids = Set(processes.map(\.pid))
         let targetPids = uniqueTargets.map(\.pid)
         let capturedByPid = Dictionary(
             uniqueKeysWithValues: captureProcessIdentities(for: targetPids).map { ($0.pid, $0) }
@@ -1818,9 +2070,13 @@ final class SystemMonitor: ObservableObject {
                     ? L10n.t("已强制结束 \(direct.killedCount) 个进程", "Force quit \(direct.killedCount) \(direct.killedCount == 1 ? "process" : "processes")")
                     : L10n.t("已请求退出 \(direct.killedCount) 个进程", "Requested quit for \(direct.killedCount) \(direct.killedCount == 1 ? "process" : "processes")"))
                 schedulePostTerminationRefresh(includeFileLocks: true)
-                if !force {
-                    scheduleGracefulQuitVerification(targets: directIdentities, scope: .batch, includeFileLocks: true)
-                }
+                schedulePostTerminationVerification(
+                    targets: directIdentities,
+                    baselinePids: baselinePids,
+                    force: force,
+                    scope: .batch,
+                    includeFileLocks: true
+                )
             } else if direct.notFoundCount > 0 && direct.failedCount == 0 {
                 terminationState.clear(pids: targetPids)
                 showToast(L10n.t("目标进程均已退出或不存在", "All target processes have already exited"))
@@ -1850,8 +2106,13 @@ final class SystemMonitor: ObservableObject {
             )
         let deniedIdentities = direct.permissionDeniedPids.compactMap { capturedByPid[$0] }
         isPrivilegedTerminationInFlight = true
+        terminationState.isAuthorizingPrivilegedAction = true
+        showToast(L10n.t("正在请求管理员授权…", "Requesting administrator privileges…"))
         Task { @MainActor [weak self] in
-            defer { self?.isPrivilegedTerminationInFlight = false }
+            defer {
+                self?.isPrivilegedTerminationInFlight = false
+                self?.terminationState.isAuthorizingPrivilegedAction = false
+            }
             let result = await ProcessCollector.terminateProcessesPrivileged(
                 pids: direct.permissionDeniedPids,
                 force: force,
@@ -1872,10 +2133,14 @@ final class SystemMonitor: ObservableObject {
                             "Requested quit for \(totalKilled) \(totalKilled == 1 ? "process" : "processes") with administrator privileges"
                         ))
                     self.schedulePostTerminationRefresh(includeFileLocks: true)
-                    if !force {
-                        let verifyTargets = stats.killedCount > 0 ? (directIdentities + deniedIdentities) : directIdentities
-                        self.scheduleGracefulQuitVerification(targets: verifyTargets, scope: .batch, includeFileLocks: true)
-                    }
+                    let verifyTargets = stats.killedCount > 0 ? (directIdentities + deniedIdentities) : directIdentities
+                    self.schedulePostTerminationVerification(
+                        targets: verifyTargets,
+                        baselinePids: baselinePids,
+                        force: force,
+                        scope: .batch,
+                        includeFileLocks: true
+                    )
                 } else if totalKilled > 0 && stats.deniedCount > 0 {
                     self.showToast(force
                         ? L10n.t(
@@ -1887,10 +2152,14 @@ final class SystemMonitor: ObservableObject {
                             "Requested quit for \(totalKilled) \(totalKilled == 1 ? "process" : "processes"); \(stats.deniedCount) protected by macOS"
                         ))
                     self.schedulePostTerminationRefresh(includeFileLocks: true)
-                    if !force {
-                        let verifyTargets = stats.killedCount > 0 ? (directIdentities + deniedIdentities) : directIdentities
-                        self.scheduleGracefulQuitVerification(targets: verifyTargets, scope: .batch, includeFileLocks: true)
-                    }
+                    let verifyTargets = stats.killedCount > 0 ? (directIdentities + deniedIdentities) : directIdentities
+                    self.schedulePostTerminationVerification(
+                        targets: verifyTargets,
+                        baselinePids: baselinePids,
+                        force: force,
+                        scope: .batch,
+                        includeFileLocks: true
+                    )
                 } else if stats.missingCount > 0 && stats.deniedCount == 0 {
                     self.terminationState.clear(pids: targetPids)
                     self.showToast(L10n.t("目标进程均已退出或不存在", "All target processes have already exited"))
@@ -1913,9 +2182,13 @@ final class SystemMonitor: ObservableObject {
                             "Requested quit for \(direct.killedCount) \(direct.killedCount == 1 ? "process" : "processes"); authorization cancelled for remaining"
                         ))
                     self.schedulePostTerminationRefresh(includeFileLocks: true)
-                    if !force {
-                        self.scheduleGracefulQuitVerification(targets: directIdentities, scope: .batch, includeFileLocks: true)
-                    }
+                    self.schedulePostTerminationVerification(
+                        targets: directIdentities,
+                        baselinePids: baselinePids,
+                        force: force,
+                        scope: .batch,
+                        includeFileLocks: true
+                    )
                 }
             case .failure(let msg):
                 self.showToast(L10n.t(
@@ -1927,6 +2200,7 @@ final class SystemMonitor: ObservableObject {
     }
 
     func terminateProcessTree(pid: Int32, name: String, force: Bool) {
+        let baselinePids = Set(processes.map(\.pid))
         let treePids = ProcessCollector.collectProcessTreePids(rootPid: pid, allProcesses: processes)
         let capturedByPid = Dictionary(
             uniqueKeysWithValues: captureProcessIdentities(for: treePids).map { ($0.pid, $0) }
@@ -1953,9 +2227,13 @@ final class SystemMonitor: ObservableObject {
                         "Requested quit for \(name) process tree (\(direct.killedCount) \(direct.killedCount == 1 ? "process" : "processes"))"
                     ))
                 schedulePostTerminationRefresh(includeFileLocks: false)
-                if !force {
-                    scheduleGracefulQuitVerification(targets: directIdentities, scope: .tree(name: name), includeFileLocks: false)
-                }
+                schedulePostTerminationVerification(
+                    targets: directIdentities,
+                    baselinePids: baselinePids,
+                    force: force,
+                    scope: .tree(name: name),
+                    includeFileLocks: false
+                )
             } else if direct.notFoundCount > 0 && direct.failedCount == 0 {
                 terminationState.clear(pids: treePids)
                 showToast(L10n.t(
@@ -1991,8 +2269,13 @@ final class SystemMonitor: ObservableObject {
             )
         let deniedIdentities = direct.permissionDeniedPids.compactMap { capturedByPid[$0] }
         isPrivilegedTerminationInFlight = true
+        terminationState.isAuthorizingPrivilegedAction = true
+        showToast(L10n.t("正在请求管理员授权…", "Requesting administrator privileges…"))
         Task { @MainActor [weak self] in
-            defer { self?.isPrivilegedTerminationInFlight = false }
+            defer {
+                self?.isPrivilegedTerminationInFlight = false
+                self?.terminationState.isAuthorizingPrivilegedAction = false
+            }
             let result = await ProcessCollector.terminateProcessesPrivileged(
                 pids: direct.permissionDeniedPids,
                 force: force,
@@ -2013,10 +2296,14 @@ final class SystemMonitor: ObservableObject {
                             "Requested quit for \(name) process tree with administrator privileges (\(totalKilled) \(totalKilled == 1 ? "process" : "processes"))"
                         ))
                     self.schedulePostTerminationRefresh(includeFileLocks: false)
-                    if !force {
-                        let verifyTargets = stats.killedCount > 0 ? (directIdentities + deniedIdentities) : directIdentities
-                        self.scheduleGracefulQuitVerification(targets: verifyTargets, scope: .tree(name: name), includeFileLocks: false)
-                    }
+                    let verifyTargets = stats.killedCount > 0 ? (directIdentities + deniedIdentities) : directIdentities
+                    self.schedulePostTerminationVerification(
+                        targets: verifyTargets,
+                        baselinePids: baselinePids,
+                        force: force,
+                        scope: .tree(name: name),
+                        includeFileLocks: false
+                    )
                 } else if totalKilled > 0 && stats.deniedCount > 0 {
                     self.showToast(force
                         ? L10n.t(
@@ -2028,10 +2315,14 @@ final class SystemMonitor: ObservableObject {
                             "Requested quit for \(totalKilled) \(totalKilled == 1 ? "process" : "processes") in \(name)'s tree; \(stats.deniedCount) protected by macOS"
                         ))
                     self.schedulePostTerminationRefresh(includeFileLocks: false)
-                    if !force {
-                        let verifyTargets = stats.killedCount > 0 ? (directIdentities + deniedIdentities) : directIdentities
-                        self.scheduleGracefulQuitVerification(targets: verifyTargets, scope: .tree(name: name), includeFileLocks: false)
-                    }
+                    let verifyTargets = stats.killedCount > 0 ? (directIdentities + deniedIdentities) : directIdentities
+                    self.schedulePostTerminationVerification(
+                        targets: verifyTargets,
+                        baselinePids: baselinePids,
+                        force: force,
+                        scope: .tree(name: name),
+                        includeFileLocks: false
+                    )
                 } else if stats.missingCount > 0 && stats.deniedCount == 0 {
                     self.terminationState.clear(pids: treePids)
                     self.showToast(L10n.t(
@@ -2057,9 +2348,13 @@ final class SystemMonitor: ObservableObject {
                             "Requested quit for \(direct.killedCount) \(direct.killedCount == 1 ? "process" : "processes"); authorization cancelled for remaining"
                         ))
                     self.schedulePostTerminationRefresh(includeFileLocks: false)
-                    if !force {
-                        self.scheduleGracefulQuitVerification(targets: directIdentities, scope: .tree(name: name), includeFileLocks: false)
-                    }
+                    self.schedulePostTerminationVerification(
+                        targets: directIdentities,
+                        baselinePids: baselinePids,
+                        force: force,
+                        scope: .tree(name: name),
+                        includeFileLocks: false
+                    )
                 }
             case .failure(let msg):
                 self.showToast(L10n.t(

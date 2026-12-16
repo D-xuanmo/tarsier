@@ -352,6 +352,95 @@ final class ProcessCollector {
     struct ProcessIdentity: Sendable, Equatable {
         let pid: Int32
         let startTimeKey: UInt64
+        let name: String
+        let executablePath: String
+
+        init(pid: Int32, startTimeKey: UInt64, name: String = "", executablePath: String = "") {
+            self.pid = pid
+            self.startTimeKey = startTimeKey
+            self.name = name
+            self.executablePath = executablePath
+        }
+    }
+
+    struct RespawnedProcessMatch: Sendable, Equatable {
+        let previousPid: Int32
+        let newPid: Int32
+        let newPpid: Int32
+        let newStartTimeKey: UInt64
+        let name: String
+        let executablePath: String
+    }
+
+    /// 检测刚结束的目标进程是否被 `launchd` 或看门狗以新 PID 重新拉起。
+    /// 通过 `baselinePids`（发起结束时已存在的全部 PID 集合）过滤掉原本就并存的同路径多实例（如浏览器 Helper），避免误报。
+    static func detectRespawnedProcesses(
+        exitedTargets: [ProcessIdentity],
+        baselinePids: Set<Int32>,
+        currentProcesses: [ProcessItem]
+    ) -> [RespawnedProcessMatch] {
+        guard !exitedTargets.isEmpty, !currentProcesses.isEmpty else { return [] }
+
+        var newProcsByExec: [String: [ProcessItem]] = [:]
+        var newProcsByNameLaunchd: [String: [ProcessItem]] = [:]
+
+        for proc in currentProcesses where proc.pid > 1 {
+            // 仅考虑发起结束操作之后新出现的 PID（或 PID 被复用但 startTimeKey 变化）
+            let isNewPid = !baselinePids.contains(proc.pid)
+            let exec = StartupManager.normalizedPath(proc.executablePath)
+            if isNewPid {
+                if !exec.isEmpty && !StartupManager.isGenericExecutable(exec) {
+                    newProcsByExec[exec, default: []].append(proc)
+                }
+                if proc.ppid == 1 && !proc.name.isEmpty {
+                    newProcsByNameLaunchd[proc.name, default: []].append(proc)
+                }
+            }
+        }
+
+        var matches: [RespawnedProcessMatch] = []
+        var matchedNewPids: Set<Int32> = []
+
+        for target in exitedTargets {
+            let targetExec = StartupManager.normalizedPath(target.executablePath)
+            var candidate: ProcessItem?
+
+            if !targetExec.isEmpty && !StartupManager.isGenericExecutable(targetExec),
+               let byExec = newProcsByExec[targetExec] {
+                let available = byExec.filter { !matchedNewPids.contains($0.pid) }
+                candidate = available.first(where: { $0.ppid == 1 }) ?? available.first
+            }
+
+            if candidate == nil && !target.name.isEmpty,
+               let byName = newProcsByNameLaunchd[target.name] {
+                candidate = byName.first(where: { !matchedNewPids.contains($0.pid) })
+            }
+
+            // 兼容极端情况：原 PID 被立即复用（startTimeKey 变化且同路径）
+            if candidate == nil && target.startTimeKey != 0 && !targetExec.isEmpty && !StartupManager.isGenericExecutable(targetExec) {
+                candidate = currentProcesses.first(where: { proc in
+                    proc.pid == target.pid
+                        && proc.startTimeKey != 0
+                        && proc.startTimeKey != target.startTimeKey
+                        && !matchedNewPids.contains(proc.pid)
+                        && StartupManager.normalizedPath(proc.executablePath) == targetExec
+                })
+            }
+
+            if let respawned = candidate {
+                matchedNewPids.insert(respawned.pid)
+                matches.append(RespawnedProcessMatch(
+                    previousPid: target.pid,
+                    newPid: respawned.pid,
+                    newPpid: respawned.ppid,
+                    newStartTimeKey: respawned.startTimeKey,
+                    name: respawned.name.isEmpty ? target.name : respawned.name,
+                    executablePath: respawned.executablePath.isEmpty ? target.executablePath : respawned.executablePath
+                ))
+            }
+        }
+
+        return matches
     }
 
     struct BatchDirectTerminationResult: Sendable, Equatable {
@@ -360,6 +449,91 @@ final class ProcessCollector {
         let permissionDeniedPids: [Int32]
         let notFoundCount: Int
         let failedCount: Int
+    }
+
+    /// 轻量无状态采集：仅针对 `baselinePids` 之外新出现的进程（或 PID 复用且启动时间变化的进程）读取可执行文件路径，
+    /// 不干扰 `ProcessCollector` 的 CPU 差分采样缓存。
+    static func detectRespawnedProcessesLive(
+        exitedTargets: [ProcessIdentity],
+        baselinePids: Set<Int32>
+    ) -> [RespawnedProcessMatch] {
+        guard !exitedTargets.isEmpty else { return [] }
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL]
+        var bufSize: Int = 0
+        guard sysctl(&mib, 3, nil, &bufSize, nil, 0) == 0, bufSize > 0 else { return [] }
+
+        let stride = MemoryLayout<kinfo_proc>.stride
+        let capacity = (bufSize / stride) + 64
+        var kprocs = [kinfo_proc](repeating: kinfo_proc(), count: capacity)
+        var actualSize = capacity * stride
+        guard sysctl(&mib, 3, &kprocs, &actualSize, nil, 0) == 0, actualSize > 0 else { return [] }
+        let procCount = actualSize / stride
+
+        let exitedStartKeysByPid: [Int32: UInt64] = Dictionary(
+            uniqueKeysWithValues: exitedTargets.map { ($0.pid, $0.startTimeKey) }
+        )
+        let pathBufferSize = Int(MAXPATHLEN) * 4
+        var pathBuffer = [CChar](repeating: 0, count: pathBufferSize)
+        var candidates: [ProcessItem] = []
+
+        for idx in 0..<procCount {
+            let kp = kprocs[idx]
+            let pid = kp.kp_proc.p_pid
+            guard pid > 1, kp.kp_proc.p_stat != Int8(SZOMB) else { continue }
+            let start = kp.kp_proc.p_starttime
+            let key = startTimeKey(sec: start.tv_sec, usec: start.tv_usec)
+
+            let isNewPid = !baselinePids.contains(pid)
+            let isReusedPid: Bool = {
+                guard let oldKey = exitedStartKeysByPid[pid], oldKey != 0, key != 0 else { return false }
+                return oldKey != key
+            }()
+            guard isNewPid || isReusedPid else { continue }
+
+            let execPath: String = pathBuffer.withUnsafeMutableBufferPointer { buf in
+                guard let base = buf.baseAddress else { return "" }
+                let len = proc_pidpath(pid, base, UInt32(pathBufferSize))
+                guard len > 0 else { return "" }
+                return String(cString: base)
+            }
+            var comm = kp.kp_proc.p_comm
+            let commSize = MemoryLayout.size(ofValue: comm)
+            let rawName = withUnsafePointer(to: &comm) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: commSize) {
+                    String(cString: $0)
+                }
+            }
+            let name = execPath.isEmpty ? rawName : URL(fileURLWithPath: execPath).lastPathComponent
+            let ppid = kp.kp_eproc.e_ppid
+            let uid = kp.kp_eproc.e_ucred.cr_uid
+
+            candidates.append(ProcessItem(
+                pid: pid,
+                ppid: ppid,
+                uid: uid,
+                user: uid == 0 ? "root" : "",
+                name: name,
+                appName: name,
+                bundlePath: StartupManager.enclosingAppBundlePath(for: execPath),
+                executablePath: execPath,
+                cpuPercent: 0,
+                memoryBytes: 0,
+                diskReadBytesPerSec: 0,
+                diskWriteBytesPerSec: 0,
+                architecture: .apple,
+                isEfficiencyMode: false,
+                niceValue: 0,
+                threadCount: 0,
+                handleCount: 0,
+                startTimeKey: key
+            ))
+        }
+
+        return detectRespawnedProcesses(
+            exitedTargets: exitedTargets,
+            baselinePids: baselinePids,
+            currentProcesses: candidates
+        )
     }
 
     static func startTimeKey(sec: Int, usec: Int32) -> UInt64 {
@@ -574,7 +748,16 @@ final class ProcessCollector {
         }
     }
 
-    private static func runPrivilegedKillAppleScriptSync(_ appleScript: String) -> PrivilegedTerminationResult {
+    static func isAppleScriptUserCancelledError(_ errText: String) -> Bool {
+        errText.contains("(-128)")
+            || errText.localizedCaseInsensitiveContains("User canceled")
+            || errText.contains("用户已取消")
+    }
+
+    private static func runPrivilegedKillAppleScriptSync(
+        _ appleScript: String,
+        timeoutSeconds: TimeInterval = 120
+    ) -> PrivilegedTerminationResult {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
         proc.arguments = ["-e", appleScript]
@@ -603,7 +786,12 @@ final class ProcessCollector {
             group.leave()
         }
 
-        proc.waitUntilExit()
+        let done = DispatchSemaphore(value: 0)
+        proc.terminationHandler = { _ in done.signal() }
+        if done.wait(timeout: .now() + timeoutSeconds) == .timedOut {
+            proc.terminate()
+            return .failure("Authorization timed out")
+        }
         group.wait()
 
         if proc.terminationStatus == 0 {
@@ -615,7 +803,7 @@ final class ProcessCollector {
         }
 
         let errText = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if errText.contains("-128") || errText.localizedCaseInsensitiveContains("User canceled") || errText.contains("用户已取消") {
+        if isAppleScriptUserCancelledError(errText) {
             return .cancelled
         }
         return .failure(errText.isEmpty ? "Privileged command failed (exit \(proc.terminationStatus))" : errText)
