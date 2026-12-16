@@ -46,7 +46,7 @@ Disk sizes use decimal units. Available space includes purgeable APFS space. Hov
 </picture>
 <p align="center"><sub>Cleanup · Compare the recommendations for Xcode build caches and release archives · <a href="docs/screenshots/en/cleanup-light.webp">Light</a> · <a href="docs/screenshots/en/cleanup-dark.webp">Dark</a></sub></p>
 
-**Moving to Trash and emptying Trash are separate actions.** Cleanup and Uninstaller move selected items to Trash. Emptying Trash permanently deletes files, requires its own confirmation and cannot be combined with other cleanup actions. If the contents have changed since the scan, rescan and review them again.
+**Moving to Trash and emptying Trash are separate actions.** Cleanup and Uninstaller move selected items to Trash. Click the Trash icon on the menu bar panel’s Disk card to review the item count and size of your home folder’s Trash. Emptying Trash permanently deletes files, requires its own confirmation and cannot be combined with other cleanup actions. If the contents have changed since the scan, rescan and review them again.
 
 ## What slowed down my Mac?
 

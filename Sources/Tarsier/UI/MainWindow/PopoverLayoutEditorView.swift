@@ -890,10 +890,18 @@ private struct PopoverEditorCanvasPreview: View {
                     }
                     staticMiniWave(color: TarsierPalette.disk)
                         .frame(height: span >= 12 ? 30 : 24)
-                    Text(snapshot.diskFreeText)
-                        .font(.system(size: 10.5).monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    HStack(spacing: 4) {
+                        Text(snapshot.diskFreeText)
+                            .font(.system(size: 10.5).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 2)
+                        Image(systemName: "trash")
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 18, height: 18)
+                            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    }
                 }
 
             case .gpu:

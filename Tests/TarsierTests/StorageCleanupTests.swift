@@ -176,4 +176,38 @@ struct StorageCleanupTests {
         #expect(!replaced.failedTargets.isEmpty)
         #expect(fm.fileExists(atPath: later.path))
     }
+
+    @Test func inspectTrashDistinguishesEmptyAndReadySnapshot() throws {
+        let fm = FileManager.default
+        let home = fm.temporaryDirectory.appendingPathComponent("tarsier-inspect-trash-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: home) }
+        let trash = home.appendingPathComponent(".Trash", isDirectory: true)
+        try fm.createDirectory(at: trash, withIntermediateDirectories: true)
+
+        let service = StorageCleanupService()
+
+        // 1. 仅含 .DS_Store 时视为空废纸篓
+        try Data([0x00]).write(to: trash.appendingPathComponent(".DS_Store"))
+        #expect(service.inspectTrash(homeDirectory: home.path) == .empty)
+
+        // 2. 放入文件后应返回 .ready 并携带可执行的 TrashSnapshot
+        let sample = trash.appendingPathComponent("old-archive.zip")
+        try Data(repeating: 7, count: 24 * 1024).write(to: sample)
+        let inspection = service.inspectTrash(homeDirectory: home.path)
+        guard case .ready(let target) = inspection else {
+            Issue.record("Expected .ready trash target, got \(inspection)")
+            return
+        }
+        #expect(target.isPermanentTrashEmpty)
+        #expect(target.itemCount == 1)
+        #expect(target.sizeBytes > 0)
+        #expect(target.trashSnapshot != nil)
+
+        // 3. 使用该快照直接执行清空，确认文件被彻底删除且 .Trash 目录保留
+        let report = service.execute(selectedTargets: [target], homeDirectory: home.path)
+        #expect(report.failedTargets.isEmpty)
+        #expect(report.permanentlyFreedBytes > 0)
+        #expect(!fm.fileExists(atPath: sample.path))
+        #expect(service.inspectTrash(homeDirectory: home.path) == .empty)
+    }
 }

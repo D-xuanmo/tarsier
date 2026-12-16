@@ -490,6 +490,76 @@ final class StorageCleanupService: @unchecked Sendable {
         )
     ]
 
+    enum TrashInspectionResult: Sendable, Equatable {
+        case ready(StorageCleanupTarget)
+        case empty
+        case permissionDenied
+        case unavailable(reasonZh: String, reasonEn: String)
+    }
+
+    /// 轻量检查用户废纸篓（`~/.Trash`）并生成安全快照，供浮窗一键清空前确认使用
+    func inspectTrash(homeDirectory: String = NSHomeDirectory()) -> TrashInspectionResult {
+        let normHome = StorageActionService.normalizedPath(homeDirectory)
+        let trashPath = StorageActionService.normalizedPath((normHome as NSString).appendingPathComponent(".Trash"))
+
+        var st = stat()
+        guard lstat(trashPath, &st) == 0 else {
+            let code = errno
+            if code == ENOENT { return .empty }
+            if code == EACCES || code == EPERM { return .permissionDenied }
+            let message = String(cString: strerror(code))
+            return .unavailable(reasonZh: message, reasonEn: message)
+        }
+        guard (st.st_mode & S_IFMT) == S_IFDIR else {
+            return .empty
+        }
+
+        do {
+            let names = try FileManager.default.contentsOfDirectory(atPath: trashPath)
+            let visible = names.filter { $0 != ".DS_Store" }
+            if visible.isEmpty {
+                return .empty
+            }
+        } catch let error as NSError {
+            if (error.domain == NSCocoaErrorDomain && (error.code == NSFileReadNoPermissionError || error.code == NSFileWriteNoPermissionError))
+                || (error.domain == NSPOSIXErrorDomain && (error.code == Int(EACCES) || error.code == Int(EPERM))) {
+                return .permissionDenied
+            }
+            return .unavailable(reasonZh: error.localizedDescription, reasonEn: error.localizedDescription)
+        }
+
+        guard let snapshot = TrashSnapshot(path: trashPath) else {
+            // 若部分子项无权限或正在写入，二次判断是否因权限导致
+            if access(trashPath, R_OK | X_OK) != 0 && (errno == EACCES || errno == EPERM) {
+                return .permissionDenied
+            }
+            return .unavailable(
+                reasonZh: "废纸篓正在变动或部分文件受系统保护",
+                reasonEn: "Trash is changing or contains protected items"
+            )
+        }
+
+        let stats = snapshot.stats
+        guard stats.itemCount > 0 else { return .empty }
+
+        let target = StorageCleanupTarget(
+            nameZh: "废纸篓中已删除的文件",
+            nameEn: "Items in Trash",
+            impactZh: "永久删除后无法还原",
+            impactEn: "Permanent deletion cannot be undone.",
+            path: trashPath,
+            category: .trashAndInstallers,
+            riskLevel: .review,
+            sizeBytes: stats.allocatedBytes,
+            itemCount: stats.itemCount,
+            cleanContentsOnly: true,
+            isPermanentTrashEmpty: true,
+            isSelected: true,
+            trashSnapshot: snapshot
+        )
+        return .ready(target)
+    }
+
     /// 扫描全部清理规则、动态大体积第三方应用缓存以及下载目录中的旧安装包
     func scan(
         homeDirectory: String = NSHomeDirectory(),

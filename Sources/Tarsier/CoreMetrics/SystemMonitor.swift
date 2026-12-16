@@ -144,6 +144,7 @@ final class SystemMonitor: ObservableObject {
         @Published var cleanupResult: StorageCleanupScanResult? = nil
         @Published var isScanningCleanup: Bool = false
         @Published var isExecutingCleanup: Bool = false
+        @Published var isEmptyingTrashQuick: Bool = false
         @Published var lastCleanupReport: StorageCleanupExecutionReport? = nil
     }
 
@@ -1351,6 +1352,96 @@ final class SystemMonitor: ObservableObject {
             disk.availableSpaceBytes = root.availableBytes
             disk.purgeableSpaceBytes = root.purgeableBytes
             disk.usedSpaceBytes = root.usedBytes
+        }
+    }
+
+    /// 悬浮面板磁盘卡片一键清空废纸篓入口：先扫描快照并弹出二次确认，确认后再永久删除并强制刷新卷容量
+    func promptAndEmptyTrashFromPopover() {
+        guard !storageState.isEmptyingTrashQuick, !storageState.isExecutingCleanup else { return }
+        storageState.isEmptyingTrashQuick = true
+
+        storageScanQueue.async { [weak self] in
+            guard let self else { return }
+            let inspection = self.storageCleanupService.inspectTrash()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                switch inspection {
+                case .empty:
+                    self.storageState.isEmptyingTrashQuick = false
+                    self.showToast(L10n.t("废纸篓已空", "Trash is already empty"))
+
+                case .permissionDenied:
+                    self.storageState.isEmptyingTrashQuick = false
+                    NSApp.activate(ignoringOtherApps: true)
+                    let alert = NSAlert()
+                    alert.alertStyle = .informational
+                    alert.messageText = L10n.t("需要完全磁盘访问权限", "Full Disk Access Required")
+                    alert.informativeText = L10n.t(
+                        "macOS 会保护废纸篓目录（~/.Trash）。授予 Tarsier「完全磁盘访问权限」后即可在此直接清空废纸篓。",
+                        "macOS protects the Trash folder (~/.Trash). Grant Tarsier Full Disk Access to empty Trash directly from here."
+                    )
+                    alert.addButton(withTitle: L10n.t("前往授权", "Grant Access"))
+                    alert.addButton(withTitle: L10n.t("取消", "Cancel"))
+                    if alert.runModal() == .alertFirstButtonReturn {
+                        SystemPermissionCenter.shared.openSystemSettings(for: .fullDiskAccess, showDragGuide: true)
+                    }
+
+                case .unavailable(let reasonZh, let reasonEn):
+                    self.storageState.isEmptyingTrashQuick = false
+                    self.showToast(L10n.t(reasonZh, reasonEn))
+
+                case .ready(let target):
+                    NSApp.activate(ignoringOtherApps: true)
+                    let alert = NSAlert()
+                    alert.alertStyle = .warning
+                    alert.messageText = L10n.t("确认清空废纸篓？", "Empty Trash?")
+                    let sizeText = ByteFormat.storageDecimal(target.sizeBytes)
+                    alert.informativeText = L10n.t(
+                        "废纸篓中共有 \(target.itemCount) 项（约 \(sizeText)）。清空后将永久删除且无法还原。",
+                        "Trash contains \(target.itemCount) \(target.itemCount == 1 ? "item" : "items") (\(sizeText)). Emptying permanently deletes them and cannot be undone."
+                    )
+                    let emptyBtn = alert.addButton(withTitle: L10n.t("清空废纸篓", "Empty Trash"))
+                    emptyBtn.hasDestructiveAction = true
+                    alert.addButton(withTitle: L10n.t("取消", "Cancel"))
+
+                    guard alert.runModal() == .alertFirstButtonReturn else {
+                        self.storageState.isEmptyingTrashQuick = false
+                        return
+                    }
+
+                    let mountPaths = (self.storageState.volumes.isEmpty ? self.disk.volumes : self.storageState.volumes).map(\.mountPath)
+                    let shouldRefreshCleanup = self.storageState.cleanupResult != nil
+                    self.storageScanQueue.async { [weak self] in
+                        guard let self else { return }
+                        let report = self.storageCleanupService.execute(
+                            selectedTargets: [target],
+                            volumeMountPaths: mountPaths
+                        )
+                        let refreshedCleanup = shouldRefreshCleanup ? self.storageCleanupService.scan() : nil
+                        Task { @MainActor [weak self] in
+                            guard let self else { return }
+                            self.storageState.isEmptyingTrashQuick = false
+                            if let refreshedCleanup {
+                                self.storageState.cleanupResult = refreshedCleanup
+                            }
+                            self.refreshStorageVolumes()
+
+                            if !report.failedTargets.isEmpty {
+                                let detail = report.failedTargets.first?.reason ?? ""
+                                self.showToast(L10n.t(
+                                    "部分废纸篓项目未能清空（\(report.failedTargets.count) 项）\(detail.isEmpty ? "" : "：\(detail)")",
+                                    "Failed to remove \(report.failedTargets.count) Trash items\(detail.isEmpty ? "" : ": \(detail)")"
+                                ))
+                            } else {
+                                self.showToast(L10n.t(
+                                    "已清空废纸篓，释放 \(ByteFormat.storageDecimal(report.permanentlyFreedBytes))",
+                                    "Emptied Trash and freed \(ByteFormat.storageDecimal(report.permanentlyFreedBytes))"
+                                ))
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 

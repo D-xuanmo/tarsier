@@ -320,71 +320,81 @@ struct PopoverAtomicWidgetView: View {
     }
 
     private var diskCard: some View {
-        clickableCard(tab: .disk) {
-            if span >= 12 {
-                HStack(spacing: 8) {
-                    Label(L10n.t("磁盘", "Disk"), systemImage: "internaldrive")
-                        .font(.system(size: 12, weight: .semibold))
+        ZStack(alignment: .bottomTrailing) {
+            clickableCard(tab: .disk) {
+                if span >= 12 {
+                    HStack(spacing: 8) {
+                        Label(L10n.t("磁盘", "Disk"), systemImage: "internaldrive")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Text(L10n.t("读", "R") + " \(ByteFormat.speedCompact(monitor.disk.readBytesPerSec))")
+                            .font(.system(size: 11.5, weight: .bold).monospacedDigit())
+                            .foregroundStyle(TarsierPalette.memory)
+                        Text(L10n.t("写", "W") + " \(ByteFormat.speedCompact(monitor.disk.writeBytesPerSec))")
+                            .font(.system(size: 11.5, weight: .bold).monospacedDigit())
+                            .foregroundStyle(TarsierPalette.disk)
+                    }
+                    SmoothWaveChart(
+                        primary: monitor.diskReadHistory,
+                        secondary: monitor.diskWriteHistory,
+                        primaryColor: TarsierPalette.memory,
+                        secondaryColor: TarsierPalette.disk,
+                        maxValue: 0
+                    )
+                    .frame(height: 32)
+                    HStack {
+                        Text(L10n.t(
+                            "可用 \(ByteFormat.storageDecimalCompact(monitor.disk.effectiveAvailableSpaceBytes))",
+                            "\(ByteFormat.storageDecimalCompact(monitor.disk.effectiveAvailableSpaceBytes)) free"
+                        ))
+                        .foregroundStyle(diskAvailableColor)
+                        Spacer()
+                        Text(L10n.t(
+                            "总计 \(ByteFormat.storageDecimalCompact(monitor.disk.totalSpaceBytes))",
+                            "Total \(ByteFormat.storageDecimalCompact(monitor.disk.totalSpaceBytes))"
+                        ))
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    Text(L10n.t("读", "R") + " \(ByteFormat.speedCompact(monitor.disk.readBytesPerSec))")
-                        .font(.system(size: 11.5, weight: .bold).monospacedDigit())
-                        .foregroundStyle(TarsierPalette.memory)
-                    Text(L10n.t("写", "W") + " \(ByteFormat.speedCompact(monitor.disk.writeBytesPerSec))")
-                        .font(.system(size: 11.5, weight: .bold).monospacedDigit())
-                        .foregroundStyle(TarsierPalette.disk)
-                }
-                SmoothWaveChart(
-                    primary: monitor.diskReadHistory,
-                    secondary: monitor.diskWriteHistory,
-                    primaryColor: TarsierPalette.memory,
-                    secondaryColor: TarsierPalette.disk,
-                    maxValue: 0
-                )
-                .frame(height: 32)
-                HStack {
+                    }
+                    .font(.system(size: 11).monospacedDigit())
+                    .lineLimit(1)
+                    .padding(.trailing, 24)
+                } else {
+                    HStack {
+                        Label(L10n.t("磁盘", "Disk"), systemImage: "internaldrive")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text(ByteFormat.speed(monitor.disk.readBytesPerSec + monitor.disk.writeBytesPerSec))
+                            .font(.system(size: 12, weight: .bold).monospacedDigit())
+                    }
+                    SmoothWaveChart(
+                        primary: monitor.diskReadHistory,
+                        secondary: monitor.diskWriteHistory,
+                        primaryColor: TarsierPalette.memory,
+                        secondaryColor: TarsierPalette.disk,
+                        maxValue: 0
+                    )
+                    .frame(height: 28)
                     Text(L10n.t(
                         "可用 \(ByteFormat.storageDecimalCompact(monitor.disk.effectiveAvailableSpaceBytes))",
                         "\(ByteFormat.storageDecimalCompact(monitor.disk.effectiveAvailableSpaceBytes)) free"
                     ))
+                    .font(.system(size: 11).monospacedDigit())
                     .foregroundStyle(diskAvailableColor)
-                    Spacer()
-                    Text(L10n.t(
-                        "总计 \(ByteFormat.storageDecimalCompact(monitor.disk.totalSpaceBytes))",
-                        "Total \(ByteFormat.storageDecimalCompact(monitor.disk.totalSpaceBytes))"
-                    ))
-                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .padding(.trailing, 24)
                 }
-                .font(.system(size: 11).monospacedDigit())
-                .lineLimit(1)
-            } else {
-                HStack {
-                    Label(L10n.t("磁盘", "Disk"), systemImage: "internaldrive")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Text(ByteFormat.speed(monitor.disk.readBytesPerSec + monitor.disk.writeBytesPerSec))
-                        .font(.system(size: 12, weight: .bold).monospacedDigit())
-                }
-                SmoothWaveChart(
-                    primary: monitor.diskReadHistory,
-                    secondary: monitor.diskWriteHistory,
-                    primaryColor: TarsierPalette.memory,
-                    secondaryColor: TarsierPalette.disk,
-                    maxValue: 0
-                )
-                .frame(height: 28)
-                Text(L10n.t(
-                    "可用 \(ByteFormat.storageDecimalCompact(monitor.disk.effectiveAvailableSpaceBytes))",
-                    "\(ByteFormat.storageDecimalCompact(monitor.disk.effectiveAvailableSpaceBytes)) free"
-                ))
-                .font(.system(size: 11).monospacedDigit())
-                .foregroundStyle(diskAvailableColor)
-                .lineLimit(1)
+            }
+            .help(diskSpaceTooltip)
+
+            if !isEditorPreview {
+                PopoverTrashQuickButton(monitor: monitor, storageState: monitor.storageState)
+                    .padding(.trailing, 7)
+                    .padding(.bottom, 6)
             }
         }
-        .help(diskSpaceTooltip)
     }
 
     // MARK: - 2. Lightweight Status Category (4 / 6 / 12)
@@ -940,5 +950,46 @@ struct PopoverAtomicWidgetView: View {
         default:
             return L10n.t("点击执行", "Run")
         }
+    }
+}
+
+/// 悬浮面板磁盘卡片右下角的清空废纸篓快捷图标（独立观察 `StorageState`，避免无关高频重绘）
+private struct PopoverTrashQuickButton: View {
+    let monitor: SystemMonitor
+    @ObservedObject var storageState: SystemMonitor.StorageState
+    @State private var isHovered: Bool = false
+
+    private var isBusy: Bool {
+        storageState.isEmptyingTrashQuick || storageState.isExecutingCleanup
+    }
+
+    var body: some View {
+        Button {
+            monitor.promptAndEmptyTrashFromPopover()
+        } label: {
+            ZStack {
+                if isBusy {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else {
+                    Image(systemName: "trash")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(isHovered ? TarsierPalette.danger : .secondary)
+                }
+            }
+            .frame(width: 20, height: 20)
+            .background(
+                (isHovered ? TarsierPalette.danger.opacity(0.14) : Color.primary.opacity(0.06)),
+                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isBusy)
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .help(L10n.t("清空废纸篓", "Empty Trash"))
+        .accessibilityLabel(L10n.t("清空废纸篓", "Empty Trash"))
     }
 }
