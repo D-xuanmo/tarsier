@@ -134,6 +134,7 @@ final class SystemMonitor: ObservableObject {
         @Published var currentPath: String = ""
         @Published var isScanning: Bool = false
         @Published var isRescanningSubtree: Bool = false
+        @Published var isScanningAsAdmin: Bool = false
         @Published var progress: DiskScanProgress? = nil
         @Published var result: DiskScanResult? = nil
         @Published var treeRevision: Int = 0
@@ -1362,6 +1363,7 @@ final class SystemMonitor: ObservableObject {
     }
 
     func startStorageScan(path rawPath: String, displayName: String? = nil) {
+        guard !storageState.isScanningAsAdmin else { return }
         let normPath = StorageActionService.normalizedPath(rawPath)
         guard !normPath.isEmpty else { return }
 
@@ -1426,7 +1428,7 @@ final class SystemMonitor: ObservableObject {
 
     /// 局部刷新当前浏览目录：若已在某子目录内，只重扫该子目录并增量更新内存树
     func rescanCurrentStorageDirectory() {
-        guard !storageState.isScanning, !storageState.isRescanningSubtree else { return }
+        guard !storageState.isScanning, !storageState.isRescanningSubtree, !storageState.isScanningAsAdmin else { return }
         guard let existingResult = storageState.result else {
             if !storageState.scanTargetPath.isEmpty {
                 startStorageScan(path: storageState.scanTargetPath)
@@ -1471,6 +1473,93 @@ final class SystemMonitor: ObservableObject {
                 self.storageState.treeRevision &+= 1
                 self.refreshStorageVolumes()
                 self.showToast(L10n.t("已刷新当前目录", "Current directory refreshed"))
+            }
+        }
+    }
+
+    /// 以管理员（root）只读权限补扫当前结果中因权限受限而跳过的目录子树，并增量合并回当前内存树
+    func scanRestrictedDirectoriesAsAdmin() {
+        guard !storageState.isScanning, !storageState.isRescanningSubtree, !storageState.isScanningAsAdmin else { return }
+        guard let existingResult = storageState.result else { return }
+
+        let scanID = UUID()
+        activeStorageScanID = scanID
+        storageState.isScanningAsAdmin = true
+        storageState.lastLockedErrorPath = nil
+        storageState.lastActionError = nil
+
+        let rootPath = existingResult.rootPath
+        let targetIndex = existingResult.index
+        let prompt = L10n.t(
+            "Tarsier 需要管理员权限，以只读方式补扫受 POSIX / root 权限限制的系统目录并汇总空间占用。",
+            "Tarsier needs administrator privileges to perform a read-only scan of root-restricted directories and merge their disk usage."
+        )
+
+        storageScanQueue.async { [weak self] in
+            guard let self else { return }
+            let deniedPaths = targetIndex.accessDeniedDirectoryPaths()
+            guard !deniedPaths.isEmpty else {
+                Task { @MainActor in
+                    guard self.activeStorageScanID == scanID else { return }
+                    self.activeStorageScanID = nil
+                    self.storageState.isScanningAsAdmin = false
+                    defer { self.releaseHiddenStorageIfExpired() }
+                    self.showToast(L10n.t("当前扫描结果中没有可补扫的受限目录", "No restricted directories to scan"))
+                }
+                return
+            }
+
+            let outcome = DiskPrivilegedScanService.scanRestrictedDirectories(
+                scanRootPath: rootPath,
+                targetPaths: deniedPaths,
+                prompt: prompt
+            )
+
+            Task { @MainActor in
+                guard self.activeStorageScanID == scanID else { return }
+                self.activeStorageScanID = nil
+                self.storageState.isScanningAsAdmin = false
+                defer { self.releaseHiddenStorageIfExpired() }
+
+                switch outcome {
+                case .cancelled:
+                    self.showToast(L10n.t("已取消管理员补扫", "Admin scan cancelled"))
+                case .failed(let message):
+                    self.storageState.lastActionError = message
+                    self.showToast(L10n.t("管理员补扫失败：\(message)", "Admin scan failed: \(message)"))
+                case .succeeded(let response):
+                    guard let currentResult = self.storageState.result, currentResult.index === targetIndex else {
+                        return
+                    }
+                    let merged = DiskPrivilegedScanService.applyPrivilegedResponse(response, to: currentResult)
+                    self.storageState.result = merged.updatedResult
+                    self.storageState.treeRevision &+= 1
+                    self.refreshStorageVolumes()
+
+                    let unlocked = merged.unlockedCount
+                    let remaining = merged.updatedResult.skippedProtectedDirs
+                    if unlocked > 0 {
+                        let addedText = ByteFormat.storageDecimal(merged.addedBytes)
+                        if remaining > 0 {
+                            self.showToast(L10n.t(
+                                "管理员补扫完成：已解锁 \(unlocked) 个目录（新增 \(addedText)），剩余 \(remaining) 个受 SIP 保护",
+                                "Admin scan done: unlocked \(unlocked) folders (+\(addedText)), \(remaining) SIP-locked remaining"
+                            ))
+                        } else {
+                            self.showToast(L10n.t(
+                                "管理员补扫完成：已解锁全部 \(unlocked) 个受限目录（新增 \(addedText)）",
+                                "Admin scan done: unlocked all \(unlocked) folders (+\(addedText))"
+                            ))
+                        }
+                    } else if remaining > 0 {
+                        self.showToast(L10n.t(
+                            "管理员补扫完成：剩余 \(remaining) 个目录受 macOS SIP / DataVault 保护，无法读取",
+                            "Admin scan done: \(remaining) remaining folders are locked by macOS SIP / DataVault"
+                        ))
+                    } else {
+                        self.showToast(L10n.t("管理员补扫完成", "Admin scan completed"))
+                    }
+                }
             }
         }
     }

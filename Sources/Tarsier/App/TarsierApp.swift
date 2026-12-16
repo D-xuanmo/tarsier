@@ -174,6 +174,10 @@ enum TarsierMain {
         if let exitCode = FanControlService.handleCLIIfNeeded() {
             Foundation.exit(exitCode)
         }
+        // 特权磁盘补扫子命令：只读扫描受限目录并回写临时结果文件后退出
+        if let exitCode = DiskPrivilegedScanService.handleCLIIfNeeded() {
+            Foundation.exit(exitCode)
+        }
         let app = NSApplication.shared
         let delegate = TarsierAppDelegate()
         app.delegate = delegate

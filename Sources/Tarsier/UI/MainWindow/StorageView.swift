@@ -77,6 +77,7 @@ struct StorageView: View {
     @State private var scanHaloExpanded: Bool = false
     @State private var pendingTrashTarget: (name: String, path: String, sizeBytes: UInt64)? = nil
     @State private var showCleanupConfirm: Bool = false
+    @State private var showSkippedDirsPopover: Bool = false
 
     private var chartModeBinding: Binding<DiskChartMode> {
         Binding(
@@ -338,6 +339,16 @@ struct StorageView: View {
                     monitor.scanStorageCleanup()
                 }
                 .disabled(storageState.isScanningCleanup || storageState.isExecutingCleanup)
+            } else if storageState.isScanningAsAdmin {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text(L10n.t("管理员补扫中...", "Admin scanning..."))
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(TarsierPalette.subtleSurface, in: Capsule())
             } else if storageState.isScanning || storageState.isRescanningSubtree {
                 TarsierActionButton(
                     L10n.t("取消扫描", "Cancel"),
@@ -499,8 +510,13 @@ struct StorageView: View {
                     Text(L10n.t("\(formatCount(p.scannedFiles)) 个文件", "\(formatCount(p.scannedFiles)) files"))
                     Text(L10n.t("\(formatCount(p.scannedDirectories)) 个目录", "\(formatCount(p.scannedDirectories)) folders"))
                     if p.skippedProtectedDirs > 0 {
-                        Text(L10n.t("跳过 \(p.skippedProtectedDirs) 个受保护目录", "\(p.skippedProtectedDirs) protected skipped"))
-                            .foregroundStyle(TarsierPalette.warning)
+                        let hasFDA = permissions.fullDiskAccessStatus == .granted
+                        Text(
+                            hasFDA
+                                ? L10n.t("跳过 \(p.skippedProtectedDirs) 个系统受限目录", "\(p.skippedProtectedDirs) system-restricted skipped")
+                                : L10n.t("跳过 \(p.skippedProtectedDirs) 个受保护目录", "\(p.skippedProtectedDirs) protected skipped")
+                        )
+                        .foregroundStyle(hasFDA ? Color.secondary : TarsierPalette.warning)
                     }
                     Spacer()
                 }
@@ -883,20 +899,52 @@ struct StorageView: View {
 
                 Spacer(minLength: 8)
 
-                if storageState.isRescanningSubtree {
-                    ProgressView().controlSize(.mini)
+                if storageState.isRescanningSubtree || storageState.isScanningAsAdmin {
+                    HStack(spacing: 5) {
+                        ProgressView().controlSize(.mini)
+                        if storageState.isScanningAsAdmin {
+                            Text(L10n.t("管理员补扫中...", "Admin scanning..."))
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
 
-                if result.skippedProtectedDirs > 0 {
+                if result.skippedProtectedDirs > 0 && !storageState.isScanningAsAdmin {
+                    let hasFDA = permissions.fullDiskAccessStatus == .granted
                     Button {
-                        permissions.openSystemSettings(for: .fullDiskAccess)
+                        showSkippedDirsPopover.toggle()
                     } label: {
-                        Text(L10n.t("跳过 \(result.skippedProtectedDirs) 个受保护目录", "\(result.skippedProtectedDirs) protected"))
+                        HStack(spacing: 4) {
+                            Image(systemName: hasFDA ? "lock.shield" : "exclamationmark.shield.fill")
+                                .font(.system(size: 10))
+                            Text(
+                                hasFDA
+                                    ? L10n.t("跳过 \(result.skippedProtectedDirs) 个系统受限目录", "\(result.skippedProtectedDirs) system-restricted")
+                                    : L10n.t("跳过 \(result.skippedProtectedDirs) 个受保护目录", "\(result.skippedProtectedDirs) protected")
+                            )
                             .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(TarsierPalette.warning)
+                        }
+                        .foregroundStyle(hasFDA ? Color.secondary : TarsierPalette.warning)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2.5)
+                        .background(
+                            Capsule().fill(
+                                hasFDA
+                                    ? Color.primary.opacity(0.05)
+                                    : TarsierPalette.warning.opacity(0.10)
+                            )
+                        )
                     }
                     .buttonStyle(.plain)
-                    .help(L10n.t("点击前往系统设置授予完全磁盘访问权限", "Click to grant Full Disk Access in System Settings"))
+                    .help(
+                        hasFDA
+                            ? L10n.t("完全磁盘访问权限已生效；这些目录受 macOS root 权限或 SIP/DataVault 保护，点击查看详情", "Full Disk Access is active; these folders are restricted by root permissions or SIP/DataVault. Click for details.")
+                            : L10n.t("部分目录因未授予完全磁盘访问权限被跳过，点击查看详情或前往授权", "Some directories were skipped without Full Disk Access. Click for details or to grant access.")
+                    )
+                    .popover(isPresented: $showSkippedDirsPopover, arrowEdge: .bottom) {
+                        skippedDirectoriesPopover(result: result, hasFullDiskAccess: hasFDA)
+                    }
                 }
 
                 if let cur = snapshot.currentSummary {
@@ -1165,6 +1213,7 @@ struct StorageView: View {
                 DrillDownRowView(
                     row: row,
                     volumeMountPaths: volumeMountPaths,
+                    isFullDiskAccessGranted: permissions.fullDiskAccessStatus == .granted,
                     hoverModel: drillDownHover,
                     onNavigate: { path in
                         navigateDrillDown(to: path)
@@ -1188,6 +1237,199 @@ struct StorageView: View {
                 )
             }
         }
+    }
+
+    // MARK: - Skipped Directories Detail Popover
+
+    private func skippedDirectoriesPopover(result: DiskScanResult, hasFullDiskAccess: Bool) -> some View {
+        let samples = result.skippedProtectedSamples
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: hasFullDiskAccess ? "lock.shield.fill" : "exclamationmark.shield.fill")
+                    .font(.system(size: 13))
+                    .foregroundStyle(hasFullDiskAccess ? Color.secondary : TarsierPalette.warning)
+
+                Text(
+                    hasFullDiskAccess
+                        ? L10n.t("已跳过 \(result.skippedProtectedDirs) 个系统受限目录", "\(result.skippedProtectedDirs) System-Restricted Folders Skipped")
+                        : L10n.t("已跳过 \(result.skippedProtectedDirs) 个受保护目录", "\(result.skippedProtectedDirs) Protected Folders Skipped")
+                )
+                .font(.system(size: 12.5, weight: .semibold))
+
+                Spacer(minLength: 4)
+
+                Text(
+                    hasFullDiskAccess
+                        ? L10n.t("全盘权限已生效", "FDA Active")
+                        : L10n.t("未授全盘权限", "No FDA")
+                )
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(hasFullDiskAccess ? TarsierPalette.success : TarsierPalette.warning)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(
+                    (hasFullDiskAccess ? TarsierPalette.success : TarsierPalette.warning).opacity(0.12),
+                    in: Capsule()
+                )
+            }
+
+            Text(
+                hasFullDiskAccess
+                    ? (
+                        result.didRunPrivilegedSupplementScan && result.skippedPermissionDeniedDirs == 0
+                            ? L10n.t(
+                                "已完成管理员（root）补扫。剩余跳过项受 macOS SIP / DataVault 内核级保护，即使 root 权限也无法读取，通常仅包含系统元数据。",
+                                "Administrator (root) scan has completed. The remaining folders are locked by macOS SIP / DataVault at the kernel level and cannot be read even as root."
+                            )
+                            : L10n.t(
+                                "完全磁盘访问权限已正常生效，个人隐私目录已纳入扫描。其余跳过项为 macOS root 专属权限目录（POSIX / EACCES）或受 SIP / DataVault 保护的系统目录（EPERM）。可通过下方「以管理员补扫」只读扫描 root 目录。",
+                                "Full Disk Access is active and personal protected folders were scanned. The remaining folders are owned by root (POSIX / EACCES) or locked by SIP / DataVault (EPERM). Use Scan as Admin below to read root-owned folders."
+                            )
+                    )
+                    : L10n.t(
+                        "当前尚未获得完全磁盘访问权限，部分隐私目录与系统目录被拦截。授予权限并重启 Tarsier 后可扫描 Mail、Safari、文稿等个人目录。",
+                        "Full Disk Access is not yet granted. Grant access and relaunch Tarsier to scan protected user folders such as Mail, Safari, and Documents."
+                    )
+            )
+            .font(.system(size: 11))
+            .foregroundStyle(.secondary)
+            .lineSpacing(2.5)
+            .fixedSize(horizontal: false, vertical: true)
+
+            if result.skippedPermissionDeniedDirs > 0 || result.skippedOperationNotPermittedDirs > 0 {
+                HStack(spacing: 10) {
+                    if result.skippedPermissionDeniedDirs > 0 {
+                        Label(
+                            L10n.t("root / POSIX 权限：\(result.skippedPermissionDeniedDirs)", "root / POSIX: \(result.skippedPermissionDeniedDirs)"),
+                            systemImage: "key.fill"
+                        )
+                    }
+                    if result.skippedOperationNotPermittedDirs > 0 {
+                        Label(
+                            hasFullDiskAccess
+                                ? L10n.t("SIP / 系统保护：\(result.skippedOperationNotPermittedDirs)", "SIP / System: \(result.skippedOperationNotPermittedDirs)")
+                                : L10n.t("TCC / 系统保护：\(result.skippedOperationNotPermittedDirs)", "TCC / System: \(result.skippedOperationNotPermittedDirs)"),
+                            systemImage: "shield.lefthalf.filled"
+                        )
+                    }
+                }
+                .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                .foregroundStyle(.secondary)
+            }
+
+            if !samples.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 3) {
+                            ForEach(samples) { entry in
+                                HStack(spacing: 6) {
+                                    Text(entry.path)
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                                    Text(
+                                        entry.reason == .permissionDenied
+                                            ? "POSIX"
+                                            : (hasFullDiskAccess ? "SIP" : "TCC/SIP")
+                                    )
+                                    .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 4.5)
+                                    .padding(.vertical, 1)
+                                    .background(Color.primary.opacity(0.06), in: Capsule())
+
+                                    Button {
+                                        StorageActionService.copyPath(entry.path)
+                                        monitor.showToast(L10n.t("已复制路径", "Path copied"))
+                                    } label: {
+                                        Image(systemName: "doc.on.doc")
+                                            .font(.system(size: 9.5))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help(L10n.t("复制路径", "Copy path"))
+                                }
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 3)
+                                .background(TarsierPalette.subtleSurface.opacity(0.45), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            }
+                        }
+                        .padding(4)
+                    }
+                    .frame(maxHeight: 170)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color.primary.opacity(0.03))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(TarsierPalette.hairline, lineWidth: 1)
+                    )
+
+                    if result.skippedProtectedDirs > samples.count {
+                        Text(L10n.t("仅展示前 \(samples.count) 个目录（共 \(result.skippedProtectedDirs) 个）", "Showing first \(samples.count) of \(result.skippedProtectedDirs) folders"))
+                            .font(.system(size: 10))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+            }
+
+            HStack(spacing: 8) {
+                if !samples.isEmpty {
+                    TarsierActionButton(
+                        L10n.t("复制路径列表", "Copy Paths"),
+                        systemImage: "doc.on.doc",
+                        variant: .secondary,
+                        size: .compact
+                    ) {
+                        let text = samples.map(\.path).joined(separator: "\n")
+                        StorageActionService.copyPath(text)
+                        monitor.showToast(L10n.t("已复制 \(samples.count) 条受限路径", "Copied \(samples.count) paths"))
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                let canScanAsAdmin = result.skippedPermissionDeniedDirs > 0
+                    || (hasFullDiskAccess && !result.didRunPrivilegedSupplementScan)
+
+                if canScanAsAdmin {
+                    TarsierActionButton(
+                        storageState.isScanningAsAdmin
+                            ? L10n.t("补扫中...", "Scanning...")
+                            : (
+                                result.skippedPermissionDeniedDirs > 0
+                                    ? L10n.t("以管理员补扫 (\(result.skippedPermissionDeniedDirs))", "Scan as Admin (\(result.skippedPermissionDeniedDirs))")
+                                    : L10n.t("以管理员补扫", "Scan as Admin")
+                            ),
+                        systemImage: "key.fill",
+                        variant: hasFullDiskAccess ? .primary() : .secondary,
+                        size: .compact
+                    ) {
+                        showSkippedDirsPopover = false
+                        monitor.scanRestrictedDirectoriesAsAdmin()
+                    }
+                    .disabled(storageState.isScanning || storageState.isRescanningSubtree || storageState.isScanningAsAdmin)
+                }
+
+                if !hasFullDiskAccess {
+                    TarsierActionButton(
+                        L10n.t("前往授予全盘权限", "Grant Full Disk Access"),
+                        systemImage: "lock.open.fill",
+                        variant: .primary(),
+                        size: .compact
+                    ) {
+                        showSkippedDirsPopover = false
+                        permissions.openSystemSettings(for: .fullDiskAccess, showDragGuide: true)
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .frame(width: 400)
     }
 
     // MARK: - 2. Clean Table-Style Large Files Workspace
@@ -1955,6 +2197,7 @@ private final class DrillDownSnapshotCache: ObservableObject {
 private struct DrillDownRowView: View, Equatable {
     let row: DrillDownRowModel
     let volumeMountPaths: [String]
+    let isFullDiskAccessGranted: Bool
     let hoverModel: DiskDrillDownHoverModel
     let onNavigate: (String) -> Void
     let onUninstallApp: (String) -> Void
@@ -1968,7 +2211,9 @@ private struct DrillDownRowView: View, Equatable {
     @State private var isVisualHighlighted: Bool = false
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.row == rhs.row && lhs.volumeMountPaths == rhs.volumeMountPaths
+        lhs.row == rhs.row
+            && lhs.volumeMountPaths == rhs.volumeMountPaths
+            && lhs.isFullDiskAccessGranted == rhs.isFullDiskAccessGranted
     }
 
     var body: some View {
@@ -2008,12 +2253,19 @@ private struct DrillDownRowView: View, Equatable {
                             .truncationMode(.middle)
 
                         if item.isAccessDenied {
-                            Text(L10n.t("无权限", "Protected"))
-                                .font(.system(size: 9.5, weight: .semibold))
-                                .foregroundStyle(TarsierPalette.warning)
-                                .padding(.horizontal, 5.5)
-                                .padding(.vertical, 1)
-                                .background(TarsierPalette.warning.opacity(0.13), in: Capsule())
+                            Text(
+                                isFullDiskAccessGranted
+                                    ? L10n.t("系统受限", "Restricted")
+                                    : L10n.t("无权限", "Protected")
+                            )
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(isFullDiskAccessGranted ? Color.secondary : TarsierPalette.warning)
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 1)
+                            .background(
+                                (isFullDiskAccessGranted ? Color.primary.opacity(0.07) : TarsierPalette.warning.opacity(0.13)),
+                                in: Capsule()
+                            )
                         }
                     }
 

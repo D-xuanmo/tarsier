@@ -33,6 +33,8 @@ Tarsier lives in your menu bar. Check load and temperature at a glance, then ope
 
 Drop a folder into **Storage** or select a volume to scan. Bubbles, a sunburst and a treemap show the space allocated on disk. Click a folder to drill down, or open **Large Files** to see the 100 largest files that occupy at least 1 MiB each.
 
+Click the skipped folder count to see why folders were skipped and copy their paths. Approve **Scan as Admin** to retry those folders in read-only mode and merge the results into the original scan. Some system-protected folders may remain inaccessible.
+
 - **Review cleanup candidates.** Compare Xcode build products, package and browser caches, logs and old installers in **Cleanup**. Each entry shows its size and what happens if you remove it. Rebuildable caches and release archives have different review labels.
 - **Uninstall an app.** In **Uninstaller**, review the app bundle, preferences, containers, caches and startup items together. Check shared containers and items with uncertain ownership individually. If you already removed the app, use **Orphan Leftovers** to look for remaining files.
 

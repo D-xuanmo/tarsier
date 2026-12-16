@@ -133,6 +133,36 @@ struct DiskScanProgress: Sendable, Equatable {
     var elapsedSeconds: TimeInterval
 }
 
+/// 目录扫描被跳过的原因分类
+enum DiskSkipReason: UInt8, Codable, Sendable, Equatable {
+    /// POSIX 权限不足（EACCES，通常为 root 或其他系统账号专属的 0700/0750 目录）
+    case permissionDenied = 0
+    /// 系统策略拦截（EPERM，未授完全磁盘访问时的 TCC 隐私目录，或 SIP / DataVault 受保护目录）
+    case operationNotPermitted = 1
+}
+
+/// 被跳过目录的轻量样本记录（供扫描结果详情气泡查看）
+struct DiskSkippedDirectory: Identifiable, Codable, Sendable, Equatable {
+    var id: String { path }
+    var path: String
+    var reason: DiskSkipReason
+}
+
+/// 可跨进程序列化的目录树节点快照（供特权补扫子进程回传并合并到主索引）
+struct DiskTreeNodeSnapshot: Codable, Sendable, Equatable {
+    var name: String
+    var allocatedBytes: UInt64
+    var logicalBytes: UInt64
+    var fileCount: Int
+    var directoryCount: Int
+    var modifiedAt: TimeInterval
+    var flagsRaw: UInt8
+    var categoryRaw: UInt8
+    var omittedSmallFileCount: Int
+    var omittedSmallFileBytes: UInt64
+    var children: [DiskTreeNodeSnapshot]
+}
+
 /// 扫描结果汇总
 struct DiskScanResult: Sendable {
     var index: DiskTreeIndex
@@ -142,6 +172,10 @@ struct DiskScanResult: Sendable {
     var totalFiles: Int
     var totalDirectories: Int
     var skippedProtectedDirs: Int
+    var skippedPermissionDeniedDirs: Int = 0
+    var skippedOperationNotPermittedDirs: Int = 0
+    var skippedProtectedSamples: [DiskSkippedDirectory] = []
+    var didRunPrivilegedSupplementScan: Bool = false
     var durationSeconds: TimeInterval
     var completedAt: Date
     var wasCancelled: Bool
@@ -203,6 +237,78 @@ final class DiskTreeIndex: @unchecked Sendable {
     fileprivate init(rootPath: String, rootNode: Node) {
         self.rootPath = StorageActionService.normalizedPath(rootPath)
         self.rootNode = rootNode
+    }
+
+    convenience init(rootPath: String, snapshot: DiskTreeNodeSnapshot) {
+        func buildNode(_ snap: DiskTreeNodeSnapshot, parent: Node?) -> Node {
+            let node = Node(
+                name: snap.name,
+                allocatedBytes: snap.allocatedBytes,
+                logicalBytes: snap.logicalBytes,
+                fileCount: snap.fileCount,
+                directoryCount: snap.directoryCount,
+                modifiedAt: snap.modifiedAt,
+                flags: DiskNodeFlags(rawValue: snap.flagsRaw),
+                category: StorageCategory(rawValue: snap.categoryRaw) ?? .general,
+                omittedSmallFileCount: snap.omittedSmallFileCount,
+                omittedSmallFileBytes: snap.omittedSmallFileBytes,
+                parent: parent
+            )
+            node.children = snap.children.map { buildNode($0, parent: node) }
+            return node
+        }
+        let root = buildNode(snapshot, parent: nil)
+        self.init(rootPath: rootPath, rootNode: root)
+    }
+
+    /// 导出整棵索引树的可序列化快照（用于特权扫描子进程向主进程回传子树）
+    func exportSnapshot() -> DiskTreeNodeSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        func encode(_ node: Node) -> DiskTreeNodeSnapshot {
+            DiskTreeNodeSnapshot(
+                name: node.name,
+                allocatedBytes: node.allocatedBytes,
+                logicalBytes: node.logicalBytes,
+                fileCount: node.fileCount,
+                directoryCount: node.directoryCount,
+                modifiedAt: node.modifiedAt,
+                flagsRaw: node.flags.rawValue,
+                categoryRaw: node.category.rawValue,
+                omittedSmallFileCount: node.omittedSmallFileCount,
+                omittedSmallFileBytes: node.omittedSmallFileBytes,
+                children: node.children.map(encode)
+            )
+        }
+        return encode(rootNode)
+    }
+
+    /// 收集指定子树下所有因权限受限而跳过的目录路径（仅遍历目录节点，返回互不包含的叶子受限路径）
+    func accessDeniedDirectoryPaths(underPath path: String? = nil) -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        let startNode: Node
+        if let path, let located = locateNodeLocked(path: path) {
+            startNode = located
+        } else {
+            startNode = rootNode
+        }
+        let startPath = fullPathLocked(for: startNode)
+        var denied: [String] = []
+
+        func visit(_ node: Node, currentPath: String) {
+            guard node.flags.contains(.isDirectory) else { return }
+            if node.flags.contains(.isAccessDenied) {
+                denied.append(currentPath)
+                return
+            }
+            for child in node.children where child.flags.contains(.isDirectory) {
+                visit(child, currentPath: joinPath(base: currentPath, name: child.name))
+            }
+        }
+
+        visit(startNode, currentPath: startPath)
+        return denied.sorted()
     }
 
     /// 获取指定路径节点的摘要（若未找到则返回 nil）
@@ -480,6 +586,8 @@ final class DiskScanEngine: @unchecked Sendable {
     /// 单目录内最多保留的直接文件节点数（所有子目录与 >= 1MB 文件一律保留；超出此上限的极小文件聚合到目录统计，控制全盘内存占用）
     static let maxRetainedSmallFilesPerDirectory = 120
     static let alwaysRetainFileMinBytes: UInt64 = 1_048_576 // 1 MB
+    /// 扫描结果中保留的被跳过受限目录样本上限
+    static let maxRetainedSkippedSamples = 200
 
     /// 扫描根卷 `/` 时必须跳过的重复挂载/虚拟文件系统入口（避免重复统计 `/System/Volumes/Data` 与外接卷）
     static let rootExcludedPaths: Set<String> = [
@@ -536,6 +644,9 @@ final class DiskScanEngine: @unchecked Sendable {
         private var scannedFiles: Int = 0
         private var scannedDirs: Int = 0
         private var skippedProtectedDirs: Int = 0
+        private var skippedPermissionDeniedDirs: Int = 0
+        private var skippedOperationNotPermittedDirs: Int = 0
+        private var skippedSamples: [DiskSkippedDirectory] = []
         private var lastProgressEmitTime: TimeInterval = 0
 
         init(
@@ -560,13 +671,31 @@ final class DiskScanEngine: @unchecked Sendable {
             return seenHardLinks.insert(HardLinkKey(dev: dev, ino: ino)).inserted
         }
 
-        func addStats(bytes: UInt64, files: Int, dirs: Int, skippedProtected: Int, samplePath: String) {
+        func addStats(
+            bytes: UInt64,
+            files: Int,
+            dirs: Int,
+            skippedProtected: Int,
+            skipReason: DiskSkipReason? = nil,
+            samplePath: String
+        ) {
             var progressToEmit: DiskScanProgress? = nil
             stateLock.lock()
             scannedBytes &+= bytes
             scannedFiles += files
             scannedDirs += dirs
             skippedProtectedDirs += skippedProtected
+            if skippedProtected > 0, let skipReason {
+                switch skipReason {
+                case .permissionDenied:
+                    skippedPermissionDeniedDirs += skippedProtected
+                case .operationNotPermitted:
+                    skippedOperationNotPermittedDirs += skippedProtected
+                }
+                if skippedSamples.count < DiskScanEngine.maxRetainedSkippedSamples {
+                    skippedSamples.append(DiskSkippedDirectory(path: samplePath, reason: skipReason))
+                }
+            }
 
             let now = Date().timeIntervalSinceReferenceDate
             if onProgress != nil && (now - lastProgressEmitTime) >= 0.14 {
@@ -588,10 +717,27 @@ final class DiskScanEngine: @unchecked Sendable {
             }
         }
 
-        func snapshotTotals() -> (bytes: UInt64, files: Int, dirs: Int, skipped: Int) {
+        func snapshotTotals() -> (
+            bytes: UInt64,
+            files: Int,
+            dirs: Int,
+            skipped: Int,
+            skippedPermissionDenied: Int,
+            skippedOperationNotPermitted: Int,
+            skippedSamples: [DiskSkippedDirectory]
+        ) {
             stateLock.lock()
             defer { stateLock.unlock() }
-            return (scannedBytes, scannedFiles, scannedDirs, skippedProtectedDirs)
+            let sortedSamples = skippedSamples.sorted { $0.path < $1.path }
+            return (
+                scannedBytes,
+                scannedFiles,
+                scannedDirs,
+                skippedProtectedDirs,
+                skippedPermissionDeniedDirs,
+                skippedOperationNotPermittedDirs,
+                sortedSamples
+            )
         }
     }
 
@@ -599,6 +745,8 @@ final class DiskScanEngine: @unchecked Sendable {
     func scan(
         rootPath rawPath: String,
         displayName: String? = nil,
+        excludedPathsOverride: Set<String>? = nil,
+        extraAllowedDevices: Set<dev_t> = [],
         token: CancellationToken = CancellationToken(),
         onProgress: (@Sendable (DiskScanProgress) -> Void)? = nil
     ) -> DiskScanResult {
@@ -613,9 +761,10 @@ final class DiskScanEngine: @unchecked Sendable {
         // `/` 是只读 Sealed System Volume，而 `/Users`、`/Applications`、`/Library` 等通过 Firmlink 映射到 `/System/Volumes/Data`（不同 st_dev）。
         // 因此扫描 `/` 时需要允许根卷与 Data 卷两个 st_dev，同时排除 `/System/Volumes` 与 `/Volumes` 防止双算。
         var allowedDevices: Set<dev_t> = hasRootStat ? [rootDev] : []
-        var excludedPaths: Set<String> = []
+        allowedDevices.formUnion(extraAllowedDevices)
+        var excludedPaths: Set<String> = excludedPathsOverride ?? []
         if rootPath == "/" {
-            excludedPaths = Self.rootExcludedPaths
+            excludedPaths.formUnion(Self.rootExcludedPaths)
             var dataStat = stat()
             if stat("/System/Volumes/Data", &dataStat) == 0 {
                 allowedDevices.insert(dataStat.st_dev)
@@ -657,6 +806,9 @@ final class DiskScanEngine: @unchecked Sendable {
             totalFiles: rootNode.fileCount,
             totalDirectories: rootNode.directoryCount,
             skippedProtectedDirs: totals.skipped,
+            skippedPermissionDeniedDirs: totals.skippedPermissionDenied,
+            skippedOperationNotPermittedDirs: totals.skippedOperationNotPermitted,
+            skippedProtectedSamples: totals.skippedSamples,
             durationSeconds: elapsed,
             completedAt: Date(),
             wasCancelled: token.isCancelled
@@ -681,7 +833,8 @@ final class DiskScanEngine: @unchecked Sendable {
             let err = errno
             if err == EACCES || err == EPERM {
                 rootNode.flags.insert(.isAccessDenied)
-                shared.addStats(bytes: 0, files: 0, dirs: 0, skippedProtected: 1, samplePath: rootPath)
+                let reason: DiskSkipReason = err == EACCES ? .permissionDenied : .operationNotPermitted
+                shared.addStats(bytes: 0, files: 0, dirs: 0, skippedProtected: 1, skipReason: reason, samplePath: rootPath)
             }
             return rootNode
         }
@@ -818,7 +971,8 @@ final class DiskScanEngine: @unchecked Sendable {
             let err = errno
             if err == EACCES || err == EPERM {
                 node.flags.insert(.isAccessDenied)
-                shared.addStats(bytes: 0, files: 0, dirs: 1, skippedProtected: 1, samplePath: path)
+                let reason: DiskSkipReason = err == EACCES ? .permissionDenied : .operationNotPermitted
+                shared.addStats(bytes: 0, files: 0, dirs: 1, skippedProtected: 1, skipReason: reason, samplePath: path)
             }
             return node
         }

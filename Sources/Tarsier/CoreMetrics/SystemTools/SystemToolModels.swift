@@ -426,11 +426,15 @@ extension SystemToolCommandRunner {
     }
 
     /// 复用 Tarsier 现有的受控 `/usr/bin/osascript` 管理员提权方式执行固定系统命令
-    static func runAdministratorShell(_ command: String, prompt: String) -> (exitCode: Int32, output: String, cancelled: Bool) {
+    static func runAdministratorShell(
+        _ command: String,
+        prompt: String,
+        timeout: TimeInterval = 60
+    ) -> (exitCode: Int32, output: String, cancelled: Bool) {
         let escapedCmd = appleScriptEscape(command)
         let escapedPrompt = appleScriptEscape(prompt)
         let script = "do shell script \"\(escapedCmd)\" with prompt \"\(escapedPrompt)\" with administrator privileges"
-        let res = run("/usr/bin/osascript", arguments: ["-e", script], timeout: 60)
+        let res = run("/usr/bin/osascript", arguments: ["-e", script], timeout: timeout)
         if res.exitCode == 0 {
             return (0, res.stdout, false)
         }

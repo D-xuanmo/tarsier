@@ -338,4 +338,126 @@ struct DiskStorageTests {
         #expect(!criticalBySpare.isSpareHealthy)
         #expect(criticalBySpare.overallHealthLevel == .critical)
     }
+
+    @Test func scanEngineRecordsSkippedDirectoryReasonsAndSamples() throws {
+        // root 账号不受 000 POSIX 权限限制，仅在非 root 环境下验证 EACCES 分类与样本采集
+        guard geteuid() != 0 else { return }
+
+        let root = try makeTempDirectory()
+        let locked = root.appendingPathComponent("LockedDir", isDirectory: true)
+        let readable = root.appendingPathComponent("ReadableDir", isDirectory: true)
+        try FileManager.default.createDirectory(at: locked, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: readable, withIntermediateDirectories: true)
+        try writeFile(at: readable.appendingPathComponent("ok.bin"), bytes: 8 * 1024)
+
+        defer {
+            _ = chmod(locked.path, 0o755)
+            try? FileManager.default.removeItem(at: root)
+        }
+        #expect(chmod(locked.path, 0o000) == 0)
+
+        let result = DiskScanEngine().scan(rootPath: root.path)
+        #expect(result.skippedProtectedDirs == 1)
+        #expect(result.skippedPermissionDeniedDirs == 1)
+        #expect(result.skippedOperationNotPermittedDirs == 0)
+        #expect(result.skippedProtectedSamples == [
+            DiskSkippedDirectory(
+                path: StorageActionService.normalizedPath(locked.path),
+                reason: .permissionDenied
+            )
+        ])
+
+        let children = result.index.children(atPath: result.rootPath)
+        let lockedNode = children.first(where: { $0.name == "LockedDir" })
+        #expect(lockedNode?.isAccessDenied == true)
+    }
+
+    @Test func privilegedSupplementScanMergesUnlockedSubtreeAndUpdatesTotals() throws {
+        guard geteuid() != 0 else { return }
+
+        let root = try makeTempDirectory()
+        let locked = root.appendingPathComponent("RootOwnedMock", isDirectory: true)
+        let nested = locked.appendingPathComponent("Inner", isDirectory: true)
+        let readable = root.appendingPathComponent("Public", isDirectory: true)
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: readable, withIntermediateDirectories: true)
+
+        try writeFile(at: nested.appendingPathComponent("secret.bin"), bytes: 128 * 1024)
+        try writeFile(at: readable.appendingPathComponent("pub.bin"), bytes: 16 * 1024)
+
+        defer {
+            _ = chmod(locked.path, 0o755)
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        // 1. 普通用户扫描阶段：Locked 目录无权限被跳过
+        #expect(chmod(locked.path, 0o000) == 0)
+        let initial = DiskScanEngine().scan(rootPath: root.path)
+        let deniedPaths = initial.index.accessDeniedDirectoryPaths()
+        #expect(deniedPaths == [StorageActionService.normalizedPath(locked.path)])
+        #expect(initial.skippedProtectedDirs == 1)
+        #expect(initial.skippedPermissionDeniedDirs == 1)
+        #expect(initial.totalFiles == 1)
+        #expect(!initial.didRunPrivilegedSupplementScan)
+
+        // 2. 模拟 root 补扫（恢复可读权限后通过 CLI 文件协议执行并回写结果）
+        #expect(chmod(locked.path, 0o755) == 0)
+
+        let reqURL = root.appendingPathComponent("priv-req.json")
+        let outURL = root.appendingPathComponent("priv-out.json")
+        let request = PrivilegedDiskScanRequest(scanRootPath: root.path, targetPaths: deniedPaths)
+        try JSONEncoder().encode(request).write(to: reqURL)
+        try Data().write(to: outURL)
+
+        let exitCode = DiskPrivilegedScanService.handleCLIIfNeeded(arguments: [
+            "Tarsier",
+            DiskPrivilegedScanService.cliFlag,
+            reqURL.path,
+            outURL.path
+        ])
+        #expect(exitCode == 0)
+
+        let responseData = try DiskPrivilegedScanService.readRegularFileNoFollow(atPath: outURL.path)
+        let response = try JSONDecoder().decode(PrivilegedDiskScanResponse.self, from: responseData)
+        #expect(response.unlockedCount == 1)
+        #expect(response.remainingSkippedDirs == 0)
+
+        // 3. 合并回原内存树，验证大小、文件数、跳过计数与访问标记全部正确更新
+        let merged = DiskPrivilegedScanService.applyPrivilegedResponse(response, to: initial)
+        #expect(merged.unlockedCount == 1)
+        #expect(merged.addedBytes >= 128 * 1024)
+        #expect(merged.updatedResult.didRunPrivilegedSupplementScan)
+        #expect(merged.updatedResult.skippedProtectedDirs == 0)
+        #expect(merged.updatedResult.skippedPermissionDeniedDirs == 0)
+        #expect(merged.updatedResult.skippedProtectedSamples.isEmpty)
+        #expect(merged.updatedResult.totalFiles == 2)
+        #expect(merged.updatedResult.index.accessDeniedDirectoryPaths().isEmpty)
+
+        let unlockedSummary = merged.updatedResult.index.summary(atPath: locked.path)
+        #expect(unlockedSummary?.isAccessDenied == false)
+        #expect((unlockedSummary?.allocatedBytes ?? 0) >= 128 * 1024)
+        #expect(merged.updatedResult.index.children(atPath: nested.path).map(\.name) == ["secret.bin"])
+    }
+
+    @Test func privilegedCLIRefusesSymlinkOutputPath() throws {
+        let root = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let target = root.appendingPathComponent("victim.txt")
+        let symlinkOut = root.appendingPathComponent("evil-out.json")
+        let reqURL = root.appendingPathComponent("req.json")
+        try Data("DO_NOT_OVERWRITE".utf8).write(to: target)
+        try FileManager.default.createSymbolicLink(at: symlinkOut, withDestinationURL: target)
+        let request = PrivilegedDiskScanRequest(scanRootPath: root.path, targetPaths: [root.path])
+        try JSONEncoder().encode(request).write(to: reqURL)
+
+        let exitCode = DiskPrivilegedScanService.handleCLIIfNeeded(arguments: [
+            "Tarsier",
+            DiskPrivilegedScanService.cliFlag,
+            reqURL.path,
+            symlinkOut.path
+        ])
+        #expect(exitCode == 1)
+        #expect(try String(contentsOf: target, encoding: .utf8) == "DO_NOT_OVERWRITE")
+    }
 }
