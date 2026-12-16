@@ -388,14 +388,6 @@ struct SettingsView: View {
                                             .foregroundStyle(.secondary)
                                     }
                                     Spacer()
-                                    Button {
-                                        updateManager.openReleasePage(for: release)
-                                    } label: {
-                                        Text(L10n.t("查看发布说明 →", "Release Notes →"))
-                                            .font(.system(size: 11, weight: .medium))
-                                            .foregroundStyle(TarsierPalette.cpu)
-                                    }
-                                    .buttonStyle(.plain)
                                 }
 
                                 let cleanedNotes = ReleaseNotesFormatter.cleanedMarkdown(from: release.notes)
@@ -943,54 +935,20 @@ struct SettingsView: View {
                 updateManager.presentRestartConfirmation()
             }
 
-        case .updateAvailable(let release, _):
+        case .updateAvailable(let release, _), .installFailed(let release, _):
             HStack(spacing: 6) {
                 TarsierIconButton(systemImage: "arrow.clockwise", size: 26) {
                     updateManager.checkForUpdates(userInitiated: true)
                 }
                 .help(L10n.t("重新检查更新", "Check Again"))
 
-                if release.supportsInAppUpdate {
-                    TarsierActionButton(
-                        L10n.t("立即更新", "Update Now"),
-                        systemImage: "arrow.down.circle.fill",
-                        variant: .primary(accent: TarsierPalette.accentSolid),
-                        size: .compact
-                    ) {
-                        updateManager.startUpdate(for: release)
-                    }
-                } else {
-                    TarsierActionButton(
-                        L10n.t("查看发布页", "View Release"),
-                        systemImage: "arrow.up.right.square",
-                        variant: .secondary,
-                        size: .compact
-                    ) {
-                        updateManager.openReleasePage(for: release)
-                    }
-                }
-            }
-
-        case .installFailed(let release, _):
-            HStack(spacing: 6) {
                 TarsierActionButton(
-                    L10n.t("手动下载", "Manual"),
-                    systemImage: "arrow.up.right.square",
-                    variant: .secondary,
+                    updateButtonTitle,
+                    systemImage: "arrow.down.circle.fill",
+                    variant: .primary(accent: TarsierPalette.accentSolid),
                     size: .compact
                 ) {
-                    updateManager.openDownload(for: release)
-                }
-
-                if release.supportsInAppUpdate {
-                    TarsierActionButton(
-                        L10n.t("重试更新", "Retry"),
-                        systemImage: "arrow.clockwise",
-                        variant: .primary(accent: TarsierPalette.accentSolid),
-                        size: .compact
-                    ) {
-                        updateManager.startUpdate(for: release)
-                    }
+                    updateManager.startUpdate(for: release)
                 }
             }
 
@@ -1004,6 +962,11 @@ struct SettingsView: View {
                 updateManager.checkForUpdates(userInitiated: true)
             }
         }
+    }
+
+    private var updateButtonTitle: String {
+        if case .installFailed = updateManager.status { return L10n.t("重试更新", "Retry") }
+        return L10n.t("立即更新", "Update Now")
     }
 
     private func statusProgressPill(_ title: String) -> some View {

@@ -81,7 +81,9 @@ Requires **macOS 13 Ventura or later** on Apple Silicon or Intel.
 1. Download `Tarsier-<version>-universal.dmg` or `.zip` from [GitHub Releases](https://github.com/D-xuanmo/tarsier/releases). Verify its SHA256 digest against `SHA256SUMS.txt` from the same release.
 2. Open the disk image or extract the archive, drag **Tarsier.app** into **Applications** and launch it. Click the eyes in the menu bar to open the panel.
 
-Public releases currently use ad hoc signatures. Verify the download source and stop if macOS displays a security warning. Ad hoc builds notify you of updates and direct you to the release page for manual installation. In-app installation checks the checksum manifest, app identifier, version and a trusted signing identity matching the running app. Installation stops if any check fails.
+Check for and download updates in the menu bar panel or Settings. Confirm the restart to install. If you're running an ad hoc build of v0.1.0 or v0.1.1, follow the steps above for one manual upgrade first.
+
+Public releases currently use ad hoc signatures, which cannot verify the publisher's identity. Check the download source and stop if macOS displays a security warning. In-app updates verify the package SHA256, app identifier, version and signature integrity. Ad hoc builds require the package to match both the GitHub release asset digest and `SHA256SUMS.txt`. Builds signed with a developer identity also verify that the publisher matches. If verification fails, Tarsier stops the update and shows the error in the app.
 
 <details>
 <summary>Build from source and run tests</summary>

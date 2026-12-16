@@ -991,11 +991,9 @@ struct MenuBarPopoverView: View {
         case .readyToInstall:
             updateManager.presentRestartConfirmation()
         case .updateAvailable(let release, _), .installFailed(let release, _):
-            if release.supportsInAppUpdate {
+            updateManager.startUpdate(for: release)
+            if updateManager.isDownloading {
                 monitor.showToast(L10n.t("正在下载新版本 v\(release.version)...", "Downloading v\(release.version)..."))
-                updateManager.startUpdate(for: release)
-            } else {
-                updateManager.openReleasePage(for: release)
             }
         case .downloading, .preparing, .installing:
             onOpenMainWindow(.settings, nil)
@@ -1025,10 +1023,7 @@ struct MenuBarPopoverView: View {
         case .installing(let release):
             return L10n.t("正在安装 v\(release.version) 并重启...", "Installing v\(release.version) & restarting...")
         case .updateAvailable(let release, _):
-            if release.supportsInAppUpdate {
-                return L10n.t("发现新版本 v\(release.version)，点击自动下载并更新", "Update v\(release.version) available — click to download & update")
-            }
-            return L10n.t("发现新版本 v\(release.version)，点击查看发布页", "Update v\(release.version) available — click to view release")
+            return L10n.t("发现新版本 v\(release.version)，点击下载", "Update v\(release.version) available — click to download")
         case .installFailed(let release, _):
             return L10n.t("v\(release.version) 更新失败，点击重试", "v\(release.version) update failed — click to retry")
         default:

@@ -4,28 +4,48 @@ import AppKit
 import CryptoKit
 import Security
 
-enum UpdateTrust {
-    // 以运行中应用的签名要求为信任来源。临时签名版本保留发布页手动更新。
-    private static let publisher: String? = {
+enum UpdateTrust: Equatable, Sendable {
+    case adHoc
+    case publisher(String)
+
+    static let current: UpdateTrust? = {
         var code: SecCode?
         var signed: SecStaticCode?
+        guard SecCodeCopySelf([], &code) == errSecSuccess, let code,
+              SecCodeCopyStaticCode(code, [], &signed) == errSecSuccess, let signed else { return nil }
+        return identity(of: signed)
+    }()
+
+    static func identity(of signed: SecStaticCode) -> UpdateTrust? {
         var info: CFDictionary?
+        guard SecCodeCopySigningInformation(signed, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+              let metadata = info as? [String: Any],
+              metadata[kSecCodeInfoIdentifier as String] as? String == "com.tarsier.monitor",
+              let flags = metadata[kSecCodeInfoFlags as String] as? NSNumber else { return nil }
+
+        // 只有系统明确标为临时签名的构建可使用此路径。读取失败或缺少团队信息不能降级。
+        if SecCodeSignatureFlags(rawValue: flags.uint32Value).contains(.adhoc),
+           metadata[kSecCodeInfoTeamIdentifier as String] == nil {
+            return .adHoc
+        }
+
         var requirement: SecRequirement?
         var expression: CFString?
-        guard SecCodeCopySelf([], &code) == errSecSuccess, let code,
-              SecCodeCopyStaticCode(code, [], &signed) == errSecSuccess, let signed,
-              SecCodeCopySigningInformation(signed, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
-              let team = (info as? [String: Any])?[kSecCodeInfoTeamIdentifier as String] as? String,
+        guard let team = metadata[kSecCodeInfoTeamIdentifier as String] as? String,
               team.count == 10, team.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }),
               SecCodeCopyDesignatedRequirement(signed, [], &requirement) == errSecSuccess, let requirement,
               SecRequirementCopyString(requirement, [], &expression) == errSecSuccess, let expression else { return nil }
-        return "(\(expression)) and anchor apple generic and certificate leaf[subject.OU] = \"\(team)\" and identifier \"com.tarsier.monitor\""
-    }()
+        return .publisher("(\(expression)) and anchor apple generic and certificate leaf[subject.OU] = \"\(team)\"")
+    }
 
-    static func requirement(for version: String) -> String? {
-        guard let publisher, !version.isEmpty,
+    func requirement(for version: String) -> String? {
+        guard version.first?.isNumber == true,
               version.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || ".+-".contains($0)) }) else { return nil }
-        return publisher + " and info[CFBundleShortVersionString] = \"\(version)\""
+        let app = "identifier \"com.tarsier.monitor\" and info[CFBundleShortVersionString] = \"\(version)\""
+        switch self {
+        case .adHoc: return app
+        case .publisher(let publisher): return "\(publisher) and \(app)"
+        }
     }
 
     static func checksum(in manifest: String, for asset: String) -> String? {
@@ -44,22 +64,13 @@ enum UpdateTrust {
 }
 
 enum TarsierLinks {
-    static let repoOwner = "D-xuanmo"
-    static let repoName = "tarsier"
     static let repositoryURLString = "https://github.com/D-xuanmo/tarsier"
-    static let repositoryURL = URL(string: "https://github.com/D-xuanmo/tarsier")!
-    static let releasesURL = URL(string: "https://github.com/D-xuanmo/tarsier/releases")!
+    static let repositoryURL = URL(string: repositoryURLString)!
     static let latestReleaseAPIURL = URL(string: "https://api.github.com/repos/D-xuanmo/tarsier/releases/latest")!
-    static let tagsAPIURL = URL(string: "https://api.github.com/repos/D-xuanmo/tarsier/tags?per_page=10")!
 
     @MainActor
     static func openRepository() {
         NSWorkspace.shared.open(repositoryURL)
-    }
-
-    @MainActor
-    static func openReleases() {
-        NSWorkspace.shared.open(releasesURL)
     }
 }
 
@@ -69,25 +80,18 @@ struct AppReleaseInfo: Equatable, Sendable {
     let title: String
     let notes: String
     let publishedAt: Date?
-    let pageURL: URL
-    let downloadURL: URL?
-    let downloadAssetName: String?
+    let downloadURL: URL
     let downloadAssetSize: Int64?
-    let checksumURL: URL?
-
-    var supportsInAppUpdate: Bool {
-        guard let name = downloadAssetName?.lowercased(), !name.contains("/"),
-              downloadURL?.scheme == "https", checksumURL?.scheme == "https", UpdateTrust.requirement(for: version) != nil else {
-            return false
-        }
-        return name.hasSuffix(".zip") || name.hasSuffix(".dmg")
-    }
+    let assetDigest: String?
+    let checksumURL: URL
+    let signatureRequirement: String
 }
 
 struct StagedAppUpdate: Equatable, Sendable {
     let release: AppReleaseInfo
     let stagingDirectory: URL
     let appBundleURL: URL
+    let executableSHA256: String
     let targetInstallURL: URL
     let replacesCurrentBundle: Bool
 }
@@ -324,7 +328,7 @@ final class AppUpdateManager: ObservableObject {
                     self.lastCheckedAt = now
                     self.defaults.set(now.timeIntervalSince1970, forKey: self.lastCheckKey)
                     if let existingStaged,
-                       existingStaged.release.version == release.version,
+                       existingStaged.release == release,
                        FileManager.default.fileExists(atPath: existingStaged.appBundleURL.path) {
                         self.status = .readyToInstall(existingStaged)
                     } else {
@@ -364,13 +368,6 @@ final class AppUpdateManager: ObservableObject {
 
         if isUpdating { return }
 
-        guard release.supportsInAppUpdate,
-              let downloadURL = release.downloadURL,
-              let assetName = release.downloadAssetName else {
-            openReleasePage(for: release)
-            return
-        }
-
         if let existingStaged = stagedUpdate {
             restartWindowController?.close()
             restartWindowController = nil
@@ -388,7 +385,7 @@ final class AppUpdateManager: ObservableObject {
             return
         }
 
-        let destinationArchiveURL = stagingRoot.appendingPathComponent(assetName)
+        let destinationArchiveURL = stagingRoot.appendingPathComponent(release.downloadURL.lastPathComponent)
         status = .downloading(
             release,
             progress: 0,
@@ -404,7 +401,7 @@ final class AppUpdateManager: ObservableObject {
         activeUpdateTask = Task { [weak self] in
             do {
                 try await downloader.download(
-                    from: downloadURL,
+                    from: release.downloadURL,
                     to: destinationArchiveURL,
                     expectedBytes: release.downloadAssetSize
                 ) { [weak self] received, total in
@@ -432,11 +429,12 @@ final class AppUpdateManager: ObservableObject {
                 }
 
                 let staged = try await Task.detached(priority: .userInitiated) {
-                    try await Self.verifyAndExtractUpdate(
+                    let checksum = try await Self.fetchExpectedSHA256(for: release, currentVersion: currentVer)
+                    return try Self.verifyAndExtractUpdate(
                         release: release,
                         archiveURL: destinationArchiveURL,
                         stagingDirectory: stagingRoot,
-                        currentVersion: currentVer
+                        expectedSHA256: checksum
                     )
                 }.value
 
@@ -509,9 +507,6 @@ final class AppUpdateManager: ObservableObject {
         controller.show(
             staged: staged,
             currentVersion: currentVersion,
-            onOpenReleasePage: { [weak self] in
-                self?.openReleasePage(for: staged.release)
-            },
             onConfirmRestart: { [weak self] in
                 self?.installAndRelaunch(staged)
             },
@@ -527,10 +522,6 @@ final class AppUpdateManager: ObservableObject {
             return
         }
 
-        guard let requirement = UpdateTrust.requirement(for: staged.release.version) else {
-            status = .installFailed(staged.release, error: .invalidPublisher)
-            return
-        }
         // 在替换应用或启动独立更新脚本前完成温控确认。取消时保留待安装的更新。
         guard !isInstalling, TarsierAppDelegate.confirmFanControlBeforeQuit() == .terminateNow else { return }
         status = .installing(staged.release)
@@ -541,13 +532,7 @@ final class AppUpdateManager: ObservableObject {
 
         if canDirect {
             do {
-                try Self.launchDetachedSwapAndRelaunch(
-                    oldPID: currentPID,
-                    stagedAppURL: staged.appBundleURL,
-                    requirement: requirement,
-                    targetAppURL: targetURL,
-                    stagingDirectory: staged.stagingDirectory
-                )
+                try Self.launchDetachedSwapAndRelaunch(oldPID: currentPID, staged: staged)
                 quitForRelaunch()
             } catch {
                 status = .installFailed(staged.release, error: .installFailed(error.localizedDescription))
@@ -556,11 +541,7 @@ final class AppUpdateManager: ObservableObject {
             // 目标路径需要管理员权限（如 root 所有的 /Applications/Tarsier.app）：先通过系统授权替换，再重启
             Task { [weak self] in
                 let result = await Task.detached(priority: .userInitiated) {
-                    Self.performPrivilegedInstall(
-                        stagedAppURL: staged.appBundleURL,
-                        requirement: requirement,
-                        targetAppURL: targetURL
-                    )
+                    Self.performPrivilegedInstall(staged)
                 }.value
 
                 await MainActor.run {
@@ -593,17 +574,9 @@ final class AppUpdateManager: ObservableObject {
         NSApp.terminate(nil)
     }
 
-    func openDownload(for release: AppReleaseInfo) {
-        NSWorkspace.shared.open(release.downloadURL ?? release.pageURL)
-    }
-
-    func openReleasePage(for release: AppReleaseInfo) {
-        NSWorkspace.shared.open(release.pageURL)
-    }
-
     // MARK: - Networking & Parsing
 
-    private enum FetchOutcome: Sendable {
+    enum FetchOutcome: Equatable, Sendable {
         case upToDate(latestVersion: String, note: AppUpdateNote?)
         case updateAvailable(AppReleaseInfo)
         case failed(AppUpdateFailure)
@@ -614,18 +587,18 @@ final class AppUpdateManager: ObservableObject {
             let name: String
             let browserDownloadURL: String
             let size: Int64?
+            let digest: String?
 
             enum CodingKeys: String, CodingKey {
                 case name
                 case browserDownloadURL = "browser_download_url"
-                case size
+                case size, digest
             }
         }
 
         let tagName: String
         let name: String?
         let body: String?
-        let htmlURL: String
         let publishedAt: String?
         let draft: Bool?
         let prerelease: Bool?
@@ -635,16 +608,11 @@ final class AppUpdateManager: ObservableObject {
             case tagName = "tag_name"
             case name
             case body
-            case htmlURL = "html_url"
             case publishedAt = "published_at"
             case draft
             case prerelease
             case assets
         }
-    }
-
-    private struct GitHubTagDTO: Decodable {
-        let name: String
     }
 
     nonisolated fileprivate static func makeRequest(url: URL, currentVersion: String, acceptGitHubJSON: Bool = true) -> URLRequest {
@@ -669,35 +637,10 @@ final class AppUpdateManager: ObservableObject {
 
             switch http.statusCode {
             case 200:
-                let dto = try JSONDecoder().decode(GitHubReleaseDTO.self, from: data)
-                let remoteVersion = normalizeVersion(dto.tagName)
-                let pageURL = URL(string: dto.htmlURL) ?? TarsierLinks.releasesURL
-                let assets = dto.assets ?? []
-                let preferredAsset = pickPreferredAsset(from: assets)
-                let checksumURL = pickChecksumAssetURL(from: assets)
-                let publishedDate = parseISO8601(dto.publishedAt)
-                let info = AppReleaseInfo(
-                    version: remoteVersion,
-                    tagName: dto.tagName,
-                    title: (dto.name?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty) ?? dto.tagName,
-                    notes: (dto.body ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
-                    publishedAt: publishedDate,
-                    pageURL: pageURL,
-                    downloadURL: preferredAsset.flatMap { URL(string: $0.browserDownloadURL) },
-                    downloadAssetName: preferredAsset?.name,
-                    downloadAssetSize: preferredAsset?.size,
-                    checksumURL: checksumURL
-                )
-                if compareVersions(remoteVersion, currentVersion) > 0 {
-                    return .updateAvailable(info)
-                } else {
-                    return .upToDate(latestVersion: remoteVersion, note: nil)
-                }
-
+                return try parseRelease(data, currentVersion: currentVersion, trust: UpdateTrust.current)
             case 404:
-                // 仓库尚无正式 Release 时回退检查 Git Tags
-                return await fetchFromTagsFallback(currentVersion: currentVersion, session: session)
-
+                // 单独的 Git 标签没有可验证的安装包。
+                return .upToDate(latestVersion: currentVersion, note: .noPublishedRelease)
             case 403:
                 return .failed(.rateLimited)
 
@@ -713,71 +656,54 @@ final class AppUpdateManager: ObservableObject {
         }
     }
 
-    private static func fetchFromTagsFallback(currentVersion: String, session: URLSession) async -> FetchOutcome {
-        let tagReq = makeRequest(url: TarsierLinks.tagsAPIURL, currentVersion: currentVersion)
-        do {
-            let (data, response) = try await session.data(for: tagReq)
-            guard let http = response as? HTTPURLResponse else {
-                return .upToDate(latestVersion: currentVersion, note: .noPublishedRelease)
-            }
-            guard http.statusCode == 200 else {
-                return .upToDate(latestVersion: currentVersion, note: .noPublishedRelease)
-            }
-
-            let tags = try JSONDecoder().decode([GitHubTagDTO].self, from: data)
-            let semverTags = tags.filter { isLikelySemver($0.name) }
-            guard let best = semverTags.max(by: { compareVersions($0.name, $1.name) < 0 }) else {
-                return .upToDate(latestVersion: currentVersion, note: .noPublishedRelease)
-            }
-
-            let remoteVersion = normalizeVersion(best.name)
-            if compareVersions(remoteVersion, currentVersion) > 0 {
-                let encodedTag = best.name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? best.name
-                let tagURL = URL(string: "\(TarsierLinks.repositoryURLString)/releases/tag/\(encodedTag)") ?? TarsierLinks.releasesURL
-                let info = AppReleaseInfo(
-                    version: remoteVersion,
-                    tagName: best.name,
-                    title: best.name,
-                    notes: "",
-                    publishedAt: nil,
-                    pageURL: tagURL,
-                    downloadURL: nil,
-                    downloadAssetName: nil,
-                    downloadAssetSize: nil,
-                    checksumURL: nil
-                )
-                return .updateAvailable(info)
-            }
-            return .upToDate(latestVersion: remoteVersion, note: nil)
-        } catch {
-            return .upToDate(latestVersion: currentVersion, note: .noPublishedRelease)
+    static func parseRelease(_ data: Data, currentVersion: String, trust: UpdateTrust?) throws -> FetchOutcome {
+        let dto = try JSONDecoder().decode(GitHubReleaseDTO.self, from: data)
+        let version = normalizeVersion(dto.tagName)
+        guard dto.draft != true, dto.prerelease != true, version.first?.isNumber == true else {
+            return .failed(.invalidResponse)
         }
-    }
-
-    /// 应用内更新优先选用 .zip（可直接 ditto 解压），其次回退 .dmg，最后 .pkg
-    private static func pickPreferredAsset(from assets: [GitHubReleaseDTO.Asset]) -> GitHubReleaseDTO.Asset? {
-        let matchers: [(String) -> Bool] = [
-            { $0.hasSuffix(".zip") },
-            { $0.hasSuffix(".dmg") },
-            { $0.hasSuffix(".pkg") }
-        ]
-        for matcher in matchers {
-            if let asset = assets.first(where: { matcher($0.name.lowercased()) }),
-               URL(string: asset.browserDownloadURL) != nil {
-                return asset
-            }
+        guard compareVersions(version, currentVersion) > 0 else {
+            return .upToDate(latestVersion: version, note: nil)
         }
-        return nil
-    }
+        guard let trust, let requirement = trust.requirement(for: version) else {
+            return .failed(.invalidPublisher)
+        }
 
-    private static func pickChecksumAssetURL(from assets: [GitHubReleaseDTO.Asset]) -> URL? {
-        if let asset = assets.first(where: {
-            let lower = $0.name.lowercased()
-            return lower == "sha256sums.txt"
-        }) {
+        // 安装包和校验清单必须来自本仓库的同一发布版本。
+        let assets = dto.assets ?? []
+        let base = "\(TarsierLinks.repositoryURLString)/releases/download/\(dto.tagName)/"
+        func assetURL(_ asset: GitHubReleaseDTO.Asset) -> URL? {
+            guard asset.name.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "._+-".contains($0)) }),
+                  asset.browserDownloadURL == base + asset.name else { return nil }
             return URL(string: asset.browserDownloadURL)
         }
-        return nil
+
+        guard let package = assets.first(where: { $0.name.lowercased().hasSuffix(".zip") })
+                ?? assets.first(where: { $0.name.lowercased().hasSuffix(".dmg") }),
+              let downloadURL = assetURL(package) else { return .failed(.noDownloadableAsset) }
+        guard let manifest = assets.first(where: { $0.name.lowercased() == "sha256sums.txt" }),
+              let checksumURL = assetURL(manifest) else { return .failed(.missingChecksum) }
+
+        // 临时签名没有可跨版本验证的团队身份，同时要求 Release API 的独立摘要字段。
+        if let digest = package.digest {
+            guard digest.hasPrefix("sha256:"), digest.utf8.count == 71,
+                  digest.dropFirst(7).allSatisfy(\.isHexDigit) else { return .failed(.missingChecksum) }
+        } else if trust == .adHoc {
+            return .failed(.missingChecksum)
+        }
+
+        return .updateAvailable(AppReleaseInfo(
+            version: version,
+            tagName: dto.tagName,
+            title: dto.name?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty ?? dto.tagName,
+            notes: (dto.body ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+            publishedAt: parseISO8601(dto.publishedAt),
+            downloadURL: downloadURL,
+            downloadAssetSize: package.size,
+            assetDigest: package.digest?.lowercased(),
+            checksumURL: checksumURL,
+            signatureRequirement: requirement
+        ))
     }
 
     nonisolated fileprivate static func mapURLError(_ urlError: URLError) -> AppUpdateFailure {
@@ -806,22 +732,19 @@ final class AppUpdateManager: ObservableObject {
 
     // MARK: - Verify, Extract & Install
 
-    nonisolated private static func verifyAndExtractUpdate(
+    nonisolated static func verifyAndExtractUpdate(
         release: AppReleaseInfo,
         archiveURL: URL,
         stagingDirectory: URL,
-        currentVersion: String
-    ) async throws -> StagedAppUpdate {
+        expectedSHA256: String
+    ) throws -> StagedAppUpdate {
         try Task.checkCancellation()
 
-        guard let checksumURL = release.checksumURL, let assetName = release.downloadAssetName,
-              let expected = await fetchExpectedSHA256(from: checksumURL, assetName: assetName, currentVersion: currentVersion)
-        else { throw AppUpdateFailure.missingChecksum }
-        guard try computeSHA256(for: archiveURL).lowercased() == expected else {
+        if let digest = release.assetDigest, digest != "sha256:" + expectedSHA256 {
             throw AppUpdateFailure.checksumMismatch
         }
-        guard let requirement = UpdateTrust.requirement(for: release.version) else {
-            throw AppUpdateFailure.invalidPublisher
+        guard try computeSHA256(for: archiveURL) == expectedSHA256 else {
+            throw AppUpdateFailure.checksumMismatch
         }
 
         try Task.checkCancellation()
@@ -871,7 +794,7 @@ final class AppUpdateManager: ObservableObject {
         }
 
         let check = runProcess("/usr/bin/codesign", arguments: [
-            "--verify", "--strict", "--deep", "-R=\(requirement)", extractedApp.path
+            "--verify", "--strict", "--deep", "-R=\(release.signatureRequirement)", extractedApp.path
         ])
         guard check.exitCode == 0 else { throw AppUpdateFailure.invalidPublisher }
 
@@ -883,26 +806,24 @@ final class AppUpdateManager: ObservableObject {
             release: release,
             stagingDirectory: stagingDirectory,
             appBundleURL: extractedApp,
+            executableSHA256: try computeSHA256(for: extractedApp.appendingPathComponent("Contents/MacOS/Tarsier")),
             targetInstallURL: targetURL,
             replacesCurrentBundle: replacesCurrent
         )
     }
 
-    nonisolated private static func fetchExpectedSHA256(
-        from checksumURL: URL,
-        assetName: String,
-        currentVersion: String
-    ) async -> String? {
-        let req = makeRequest(url: checksumURL, currentVersion: currentVersion, acceptGitHubJSON: false)
+    nonisolated private static func fetchExpectedSHA256(for release: AppReleaseInfo, currentVersion: String) async throws -> String {
+        let req = makeRequest(url: release.checksumURL, currentVersion: currentVersion, acceptGitHubJSON: false)
         do {
             let (data, response) = try await URLSession.shared.data(for: req)
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
-                  let content = String(data: data, encoding: .utf8) else {
-                return nil
-            }
-            return UpdateTrust.checksum(in: content, for: assetName)
-        } catch {
-            return nil
+            guard let http = response as? HTTPURLResponse else { throw AppUpdateFailure.invalidResponse }
+            guard (200...299).contains(http.statusCode) else { throw AppUpdateFailure.httpStatus(http.statusCode) }
+            guard let content = String(data: data, encoding: .utf8),
+                  let hash = UpdateTrust.checksum(in: content, for: release.downloadURL.lastPathComponent)
+            else { throw AppUpdateFailure.missingChecksum }
+            return hash
+        } catch let error as URLError {
+            throw mapURLError(error)
         }
     }
 
@@ -992,23 +913,40 @@ final class AppUpdateManager: ObservableObject {
         return true
     }
 
-    private static func launchDetachedSwapAndRelaunch(
-        oldPID: Int32,
-        stagedAppURL: URL,
-        requirement: String,
-        targetAppURL: URL,
-        stagingDirectory: URL
-    ) throws {
+    // 临时签名可由其他构建重签。普通和授权安装都要确认落盘的主程序与校验时完全一致。
+    nonisolated static func replacementScript(for staged: StagedAppUpdate) -> String {
+        let target = staged.targetInstallURL.path
+        return """
+        STAGED_APP=\(shellQuote(staged.appBundleURL.path))
+        TARGET_APP=\(shellQuote(target))
+        BACKUP_APP=\(shellQuote(target + ".tarsier-backup-" + UUID().uuidString))
+        if [ -d "$TARGET_APP" ]; then
+            /bin/mv "$TARGET_APP" "$BACKUP_APP" || exit 1
+        fi
+        if /usr/bin/ditto "$STAGED_APP" "$TARGET_APP" &&
+            /usr/bin/codesign --verify --strict --deep \(shellQuote("-R=" + staged.release.signatureRequirement)) "$TARGET_APP" &&
+            [ "$(/usr/bin/shasum -a 256 < "$TARGET_APP/Contents/MacOS/Tarsier")" = \(shellQuote(staged.executableSHA256 + "  -")) ]; then
+            /usr/bin/touch "$TARGET_APP" >/dev/null 2>&1 || true
+            /bin/rm -rf "$BACKUP_APP"
+        else
+            /bin/rm -rf "$TARGET_APP"
+            if [ -d "$BACKUP_APP" ]; then
+                /bin/mv "$BACKUP_APP" "$TARGET_APP"
+            fi
+            exit 1
+        fi
+        """
+    }
+
+    private static func launchDetachedSwapAndRelaunch(oldPID: Int32, staged: StagedAppUpdate) throws {
         let scriptURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("tarsier-updater-\(UUID().uuidString).sh")
 
         let script = """
         #!/bin/sh
         OLD_PID="$1"
-        STAGED_APP="$2"
-        TARGET_APP="$3"
-        STAGING_DIR="$4"
-        SELF_SCRIPT="$0"
+        STAGING_DIR="$2"
+        trap '/bin/rm -f "$0"' EXIT
 
         i=0
         while kill -0 "$OLD_PID" 2>/dev/null && [ "$i" -lt 150 ]; do
@@ -1017,31 +955,9 @@ final class AppUpdateManager: ObservableObject {
         done
         sleep 0.3
 
-        BACKUP_APP="${TARGET_APP}.tarsier-backup-$$"
-        rm -rf "$BACKUP_APP"
-
-        if [ -d "$TARGET_APP" ]; then
-            if ! mv "$TARGET_APP" "$BACKUP_APP"; then
-                rm -f "$SELF_SCRIPT"
-                exit 1
-            fi
-        fi
-
-        if /usr/bin/ditto "$STAGED_APP" "$TARGET_APP" &&
-            /usr/bin/codesign --verify --strict --deep "-R=$5" "$TARGET_APP"; then
-            /usr/bin/touch "$TARGET_APP" >/dev/null 2>&1 || true
-            rm -rf "$BACKUP_APP" "$STAGING_DIR"
-            /usr/bin/open -n "$TARGET_APP" >/dev/null 2>&1 || /usr/bin/open "$TARGET_APP" >/dev/null 2>&1
-            rm -f "$SELF_SCRIPT"
-            exit 0
-        else
-            rm -rf "$TARGET_APP"
-            if [ -d "$BACKUP_APP" ]; then
-                mv "$BACKUP_APP" "$TARGET_APP"
-            fi
-            rm -f "$SELF_SCRIPT"
-            exit 1
-        fi
+        \(replacementScript(for: staged))
+        /bin/rm -rf "$STAGING_DIR"
+        /usr/bin/open -n "$TARGET_APP" >/dev/null 2>&1 || /usr/bin/open "$TARGET_APP" >/dev/null 2>&1
         """
 
         try script.write(to: scriptURL, atomically: true, encoding: .utf8)
@@ -1052,10 +968,7 @@ final class AppUpdateManager: ObservableObject {
         proc.arguments = [
             scriptURL.path,
             String(oldPID),
-            stagedAppURL.path,
-            targetAppURL.path,
-            stagingDirectory.path,
-            requirement
+            staged.stagingDirectory.path
         ]
         proc.standardInput = FileHandle.nullDevice
         proc.standardOutput = FileHandle.nullDevice
@@ -1114,34 +1027,8 @@ final class AppUpdateManager: ObservableObject {
         case failed(String)
     }
 
-    nonisolated private static func performPrivilegedInstall(
-        stagedAppURL: URL,
-        requirement: String,
-        targetAppURL: URL
-    ) -> PrivilegedInstallOutcome {
-        let stagedQ = shellQuote(stagedAppURL.path)
-        let targetQ = shellQuote(targetAppURL.path)
-        let backupQ = shellQuote("\(targetAppURL.path).tarsier-backup-\(UUID().uuidString)")
-
-        let script = """
-        #!/bin/sh
-        set -e
-        if [ -d \(targetQ) ]; then
-            mv \(targetQ) \(backupQ)
-        fi
-        if /usr/bin/ditto \(stagedQ) \(targetQ) &&
-            /usr/bin/codesign --verify --strict --deep \(shellQuote("-R=" + requirement)) \(targetQ); then
-            /usr/bin/touch \(targetQ) >/dev/null 2>&1 || true
-            rm -rf \(backupQ)
-        else
-            rm -rf \(targetQ)
-            if [ -d \(backupQ) ]; then
-                mv \(backupQ) \(targetQ)
-            fi
-            exit 1
-        fi
-        """
-
+    nonisolated private static func performPrivilegedInstall(_ staged: StagedAppUpdate) -> PrivilegedInstallOutcome {
+        let script = replacementScript(for: staged)
         let cmd = "/bin/sh -c " + shellQuote(script)
         let escapedCmd = cmd
             .replacingOccurrences(of: "\\", with: "\\\\")
@@ -1196,13 +1083,6 @@ final class AppUpdateManager: ObservableObject {
             trimmed.removeFirst()
         }
         return trimmed
-    }
-
-    private static func isLikelySemver(_ raw: String) -> Bool {
-        let core = normalizeVersion(raw).split(separator: "-", maxSplits: 1).first.map(String.init) ?? ""
-        let parts = core.split(separator: ".")
-        guard !parts.isEmpty else { return false }
-        return parts.allSatisfy { Int($0) != nil }
     }
 
     /// 比较两个语义化版本号：lhs > rhs 返回 1，相等返回 0，lhs < rhs 返回 -1

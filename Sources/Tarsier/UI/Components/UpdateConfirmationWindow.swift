@@ -15,7 +15,6 @@ final class UpdateConfirmationWindowController: NSObject, NSWindowDelegate {
     func show(
         staged: StagedAppUpdate,
         currentVersion: String,
-        onOpenReleasePage: @escaping () -> Void,
         onConfirmRestart: @escaping () -> Void,
         onDismiss: @escaping () -> Void
     ) {
@@ -34,7 +33,6 @@ final class UpdateConfirmationWindowController: NSObject, NSWindowDelegate {
             staged: staged,
             currentVersion: currentVersion,
             hasNotes: hasNotes,
-            onOpenReleasePage: onOpenReleasePage,
             onLater: { [weak self] in
                 self?.close()
             },
@@ -128,12 +126,10 @@ final class UpdateConfirmationWindowController: NSObject, NSWindowDelegate {
 
 private struct UpdateConfirmationView: View {
     @ObservedObject private var settings = AppSettings.shared
-    @State private var isReleaseLinkHovered = false
 
     let staged: StagedAppUpdate
     let currentVersion: String
     let hasNotes: Bool
-    let onOpenReleasePage: () -> Void
     let onLater: () -> Void
     let onRestartNow: () -> Void
 
@@ -265,8 +261,6 @@ private struct UpdateConfirmationView: View {
                         }
 
                         Spacer(minLength: 8)
-
-                        releasePageButton
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
@@ -296,17 +290,13 @@ private struct UpdateConfirmationView: View {
                 .frame(height: 1)
 
             HStack(spacing: 10) {
-                if release.checksumURL != nil {
-                    HStack(spacing: 5) {
-                        Image(systemName: "checkmark.shield.fill")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(TarsierPalette.success)
-                        Text(L10n.t("SHA256 校验通过", "SHA256 Verified"))
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.secondary)
-                    }
-                } else if !hasNotes {
-                    releasePageButton
+                HStack(spacing: 5) {
+                    Image(systemName: "checkmark.shield.fill")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(TarsierPalette.success)
+                    Text(L10n.t("SHA256 校验通过", "SHA256 Verified"))
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
                 }
 
                 Spacer(minLength: 8)
@@ -333,22 +323,5 @@ private struct UpdateConfirmationView: View {
             .background(TarsierPalette.sidebarBackground.opacity(0.55))
         }
         .background(TarsierPalette.canvasBackground)
-    }
-
-    private var releasePageButton: some View {
-        Button(action: onOpenReleasePage) {
-            HStack(spacing: 3) {
-                Text(L10n.t("GitHub 发布页", "View on GitHub"))
-                    .font(.system(size: 11, weight: .medium))
-                Image(systemName: "arrow.up.right")
-                    .font(.system(size: 9.5, weight: .semibold))
-            }
-            .foregroundStyle(TarsierPalette.accent)
-            .underline(isReleaseLinkHovered)
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering in
-            isReleaseLinkHovered = hovering
-        }
     }
 }
