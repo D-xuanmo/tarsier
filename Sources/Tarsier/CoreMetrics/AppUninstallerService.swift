@@ -142,6 +142,52 @@ struct UninstallExecutionReport: Sendable, Equatable {
     }
 }
 
+enum OrphanTrashFailureKind: Equatable, Sendable {
+    case permissionDenied
+    case busyOrLocked
+    case protectedPath
+    case other
+}
+
+struct OrphanTrashFailureItem: Identifiable, Equatable, Sendable {
+    var id: String { path }
+    var path: String
+    var name: String
+    var category: AppRemnantCategory
+    var kind: OrphanTrashFailureKind
+    var detail: String
+    var detailZh: String? = nil
+
+    @MainActor
+    var localizedDetail: String {
+        if let detailZh {
+            return L10n.t(detailZh, detail)
+        }
+        return detail
+    }
+}
+
+struct OrphanTrashReport: Equatable, Sendable {
+    var groupID: String
+    var groupDisplayName: String
+    var bundleIdentifier: String
+    var removedCount: Int
+    var freedBytes: UInt64
+    var failedItems: [OrphanTrashFailureItem]
+
+    var hasPermissionFailure: Bool {
+        failedItems.contains { $0.kind == .permissionDenied }
+    }
+
+    var hasContainerPermissionFailure: Bool {
+        failedItems.contains { $0.kind == .permissionDenied && $0.category == .containers }
+    }
+
+    var lockedPaths: [String] {
+        failedItems.filter { $0.kind == .busyOrLocked }.map(\.path)
+    }
+}
+
 // MARK: - App Uninstaller Service
 
 /// 原生 macOS 应用卸载与残留扫描引擎：
@@ -548,6 +594,19 @@ final class AppUninstallerService: @unchecked Sendable {
                 var st = stat()
                 guard lstat(fullPath, &st) == 0 else { continue }
                 let isDir = (st.st_mode & S_IFMT) == S_IFDIR
+
+                // 5. 沙盒容器反向校验：若容器元数据指向的宿主 .app / .appex 实体仍存在于磁盘上（如深层目录或 /Library 扩展），
+                //    则该容器并非孤儿残留，加入已知白名单并跳过（同时过滤后续目录中同 ID 项）
+                if loc.category == .containers,
+                   let ownerBundlePath = Self.readContainerApplicationBundlePath(atPath: fullPath),
+                   Self.isValidInstalledApplicationURL(URL(fileURLWithPath: ownerBundlePath)) {
+                    knownBundleIDs.insert(lowerID)
+                    for enclosingID in Self.collectEnclosingBundleIDs(forPath: ownerBundlePath) {
+                        knownBundleIDs.insert(enclosingID)
+                    }
+                    continue
+                }
+
                 let sizeBytes = isDir ? Self.calculateAllocatedSize(atPath: fullPath) : (UInt64(max(0, st.st_blocks)) &* 512)
 
                 let item = AppRemnantItem(
@@ -605,6 +664,94 @@ final class AppUninstallerService: @unchecked Sendable {
                 if a.totalBytes != b.totalBytes { return a.totalBytes > b.totalBytes }
                 return a.bundleIdentifier.localizedCaseInsensitiveCompare(b.bundleIdentifier) == .orderedAscending
             }
+    }
+
+    /// 根据逐项移至废纸篓结果就地更新孤儿分组列表，保留失败项与明确错误原因，避免触发全量重扫覆盖报错
+    static func applyOrphanTrashOutcomes(
+        groupID: String,
+        in groups: [OrphanRemnantGroup],
+        outcomes: [String: StorageActionOutcome]
+    ) -> (updatedGroups: [OrphanRemnantGroup], report: OrphanTrashReport?) {
+        guard let index = groups.firstIndex(where: { $0.id == groupID }) else {
+            return (groups, nil)
+        }
+
+        let group = groups[index]
+        var removedCount = 0
+        var freedBytes: UInt64 = 0
+        var remainingItems: [AppRemnantItem] = []
+        var failedItems: [OrphanTrashFailureItem] = []
+
+        for item in group.items {
+            guard let outcome = outcomes[item.path] else {
+                remainingItems.append(item)
+                continue
+            }
+            switch outcome {
+            case .succeeded:
+                removedCount += 1
+                freedBytes &+= item.sizeBytes
+            case .notFound:
+                // 目标已在磁盘消失，直接从列表移除，不再滞留为幽灵项
+                removedCount += 1
+            case .permissionDenied(_, let message):
+                remainingItems.append(item)
+                failedItems.append(OrphanTrashFailureItem(
+                    path: item.path,
+                    name: item.name,
+                    category: item.category,
+                    kind: .permissionDenied,
+                    detail: message
+                ))
+            case .busyOrLocked(_, let message):
+                remainingItems.append(item)
+                failedItems.append(OrphanTrashFailureItem(
+                    path: item.path,
+                    name: item.name,
+                    category: item.category,
+                    kind: .busyOrLocked,
+                    detail: message
+                ))
+            case .protectedPath(let reasonZh, let reasonEn):
+                remainingItems.append(item)
+                failedItems.append(OrphanTrashFailureItem(
+                    path: item.path,
+                    name: item.name,
+                    category: item.category,
+                    kind: .protectedPath,
+                    detail: reasonEn,
+                    detailZh: reasonZh
+                ))
+            case .failed(let message):
+                remainingItems.append(item)
+                failedItems.append(OrphanTrashFailureItem(
+                    path: item.path,
+                    name: item.name,
+                    category: item.category,
+                    kind: .other,
+                    detail: message
+                ))
+            }
+        }
+
+        var updated = groups
+        if remainingItems.isEmpty {
+            updated.remove(at: index)
+        } else {
+            var updatedGroup = group
+            updatedGroup.items = remainingItems
+            updated[index] = updatedGroup
+        }
+
+        let report = OrphanTrashReport(
+            groupID: group.id,
+            groupDisplayName: group.displayName,
+            bundleIdentifier: group.bundleIdentifier,
+            removedCount: removedCount,
+            freedBytes: freedBytes,
+            failedItems: failedItems
+        )
+        return (updated, report)
     }
 
     static func runningProcesses(for app: InstalledAppInfo, in processes: [ProcessItem]) -> [ProcessCollector.ProcessIdentity] {
@@ -1162,8 +1309,8 @@ final class AppUninstallerService: @unchecked Sendable {
         return inferDisplayName(fromBundleIdentifier: bundleIdentifier)
     }
 
-    /// 从沙盒容器元数据 plist 中提取原始应用名（支持现代 containermanagerd 与旧版 Container.plist）
-    static func extractAppNameFromContainer(atPath containerPath: String) -> String? {
+    /// 读取沙盒容器元数据 plist 中记录的原始宿主包路径（支持现代 containermanagerd 与旧版 Container.plist）
+    static func readContainerApplicationBundlePath(atPath containerPath: String) -> String? {
         let fm = FileManager.default
         let plistPaths = [
             "\(containerPath)/.com.apple.containermanagerd.metadata.plist",
@@ -1175,15 +1322,21 @@ final class AppUninstallerService: @unchecked Sendable {
                 continue
             }
             if let bundlePath = extractApplicationBundlePath(fromContainerMetadata: dict) {
-                if let existingName = readBundleDisplayNameIfExists(atBundlePath: bundlePath) {
-                    return existingName
-                }
-                if let name = extractAppName(fromBundlePath: bundlePath) {
-                    return name
-                }
+                return bundlePath
             }
         }
         return nil
+    }
+
+    /// 从沙盒容器元数据 plist 中提取原始应用名（支持现代 containermanagerd 与旧版 Container.plist）
+    static func extractAppNameFromContainer(atPath containerPath: String) -> String? {
+        guard let bundlePath = readContainerApplicationBundlePath(atPath: containerPath) else {
+            return nil
+        }
+        if let existingName = readBundleDisplayNameIfExists(atBundlePath: bundlePath) {
+            return existingName
+        }
+        return extractAppName(fromBundlePath: bundlePath)
     }
 
     private static func extractApplicationBundlePath(fromContainerMetadata dict: [String: Any]) -> String? {

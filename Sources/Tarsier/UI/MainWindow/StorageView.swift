@@ -1764,29 +1764,100 @@ struct StorageView: View {
     }
 
     private func cleanupLastReportBanner(_ report: StorageCleanupExecutionReport) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: report.failedTargets.isEmpty ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                .foregroundStyle(report.failedTargets.isEmpty ? TarsierPalette.success : TarsierPalette.warning)
+        let hasFailures = !report.failedTargets.isEmpty
+        let firstLocked = report.lockedPaths.first
+        let firstFailedPath = report.failedTargets.first?.path
+        let hasFDA = permissions.fullDiskAccessStatus == .granted
 
-            Text(report.failedTargets.isEmpty ? L10n.t(
-                "清理完成：处理 \(report.cleanedTargetCount) 项 · 移至废纸篓 \(ByteFormat.storageDecimal(report.movedToTrashBytes)) · 永久释放 \(ByteFormat.storageDecimal(report.permanentlyFreedBytes))",
-                "Cleanup done: \(report.cleanedTargetCount) items · Trashed \(ByteFormat.storageDecimal(report.movedToTrashBytes)) · Freed \(ByteFormat.storageDecimal(report.permanentlyFreedBytes))"
-            ) : L10n.t(
-                "完成 \(report.cleanedTargetCount) 项，\(report.failedTargets.count) 项失败，请检查权限或重新确认扫描结果",
-                "\(report.cleanedTargetCount) completed, \(report.failedTargets.count) failed. Review the refreshed scan and permissions."
-            ))
-            .help(report.failedTargets.map { "\($0.path) — \($0.reason)" }.joined(separator: "\n"))
-            .font(.system(size: 12, weight: .medium).monospacedDigit())
-            Spacer()
-            TarsierIconButton(systemImage: "xmark", size: 22) {
-                storageState.lastCleanupReport = nil
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Image(systemName: hasFailures ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                    .foregroundStyle(hasFailures ? TarsierPalette.warning : TarsierPalette.success)
+
+                Text(hasFailures ? L10n.t(
+                    "完成 \(report.cleanedTargetCount) 项，\(report.failedTargets.count) 项未能清理",
+                    "\(report.cleanedTargetCount) completed, \(report.failedTargets.count) failed"
+                ) : L10n.t(
+                    "清理完成：处理 \(report.cleanedTargetCount) 项 · 移至废纸篓 \(ByteFormat.storageDecimal(report.movedToTrashBytes)) · 永久释放 \(ByteFormat.storageDecimal(report.permanentlyFreedBytes))",
+                    "Cleanup done: \(report.cleanedTargetCount) items · Trashed \(ByteFormat.storageDecimal(report.movedToTrashBytes)) · Freed \(ByteFormat.storageDecimal(report.permanentlyFreedBytes))"
+                ))
+                .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                Spacer()
+                TarsierIconButton(systemImage: "xmark", size: 22) {
+                    storageState.lastCleanupReport = nil
+                }
+            }
+
+            if hasFailures {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(Array(report.failedTargets.prefix(3).enumerated()), id: \.offset) { _, failed in
+                        HStack(spacing: 8) {
+                            Text("\(failed.name) — \(failed.reason)")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer(minLength: 4)
+                            TarsierIconButton(systemImage: "folder", size: 20) {
+                                StorageActionService.revealInFinder(path: failed.path)
+                            }
+                            .help(L10n.t("在访达中显示", "Reveal in Finder"))
+                        }
+                    }
+                    if report.failedTargets.count > 3 {
+                        Text(L10n.t(
+                            "其余 \(report.failedTargets.count - 3) 项同样失败，已刷新列表",
+                            "\(report.failedTargets.count - 3) more item(s) failed; list refreshed"
+                        ))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.tertiary)
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    if !hasFDA {
+                        TarsierActionButton(
+                            L10n.t("授予全盘权限", "Grant Disk Access"),
+                            systemImage: "lock.open.fill",
+                            variant: .primary(),
+                            size: .compact
+                        ) {
+                            permissions.openSystemSettings(for: .fullDiskAccess, showDragGuide: true)
+                        }
+                    }
+                    if let firstLocked {
+                        TarsierActionButton(
+                            L10n.t("排查文件占用", "Inspect Locks"),
+                            systemImage: "lock.doc",
+                            variant: .destructive,
+                            size: .compact
+                        ) {
+                            monitor.openFileLocksForPath(firstLocked)
+                        }
+                    }
+                    if let firstFailedPath {
+                        TarsierActionButton(
+                            L10n.t("访达定位", "Reveal in Finder"),
+                            systemImage: "folder",
+                            variant: .secondary,
+                            size: .compact
+                        ) {
+                            StorageActionService.revealInFinder(path: firstFailedPath)
+                        }
+                    }
+                    Spacer()
+                }
             }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
         .background(
-            (report.failedTargets.isEmpty ? TarsierPalette.success.opacity(0.10) : TarsierPalette.warningPillFill),
+            (hasFailures ? TarsierPalette.warningPillFill : TarsierPalette.success.opacity(0.10)),
             in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(hasFailures ? TarsierPalette.warningPillBorder : Color.clear, lineWidth: 0.75)
         )
     }
 

@@ -206,21 +206,156 @@ enum StorageActionService {
                 detailEn: "Moved to Trash: \(name)"
             )
         } catch let error as NSError {
-            let msg = error.localizedDescription
-            let code = error.code
-            if error.domain == NSCocoaErrorDomain && (code == NSFileWriteNoPermissionError || code == NSFileReadNoPermissionError) {
-                return .permissionDenied(path: norm, message: msg)
+            return classifyTrashError(error, path: norm)
+        }
+    }
+
+    /// 异步安全移至废纸篓：优先在后台走进程内 `FileManager.trashItem`，
+    /// 当遇到权限拒绝（常见于 `~/Library/Containers` 受 macOS App 数据保护限制）时，
+    /// 自动回退至访达委托 (`NSWorkspace.shared.recycle`) 并在返回后核验文件是否确已移除。
+    static func moveToTrashResilient(
+        path: String,
+        volumeMountPaths: [String] = [],
+        recycleFallback: (@Sendable (URL) async -> Error?)? = nil
+    ) async -> StorageActionOutcome {
+        let norm = normalizedPath(path)
+        let primaryOutcome = await Task.detached(priority: .userInitiated) {
+            moveToTrash(path: norm, volumeMountPaths: volumeMountPaths)
+        }.value
+
+        guard case .permissionDenied(_, let originalMessage) = primaryOutcome else {
+            return primaryOutcome
+        }
+
+        let targetURL = URL(fileURLWithPath: norm)
+        let fallbackError: Error?
+        if let recycleFallback {
+            fallbackError = await recycleFallback(targetURL)
+        } else {
+            fallbackError = await recycleViaFinder(url: targetURL)
+        }
+
+        // 核验磁盘实况：仅当目标确实不再存在时才判定成功，避免假阳性
+        var st = stat()
+        if lstat(norm, &st) != 0 && errno == ENOENT {
+            let name = (norm as NSString).lastPathComponent
+            return .succeeded(
+                detailZh: "已移至废纸篓：\(name)",
+                detailEn: "Moved to Trash: \(name)"
+            )
+        }
+
+        if let nsError = fallbackError as NSError? {
+            if isUserCancelledError(nsError) {
+                return .permissionDenied(path: norm, message: originalMessage)
             }
-            if error.domain == NSPOSIXErrorDomain && (code == Int(EACCES) || code == Int(EPERM)) {
-                return .permissionDenied(path: norm, message: msg)
+            let classified = classifyTrashError(nsError, path: norm)
+            if case .failed = classified {
+                return .permissionDenied(path: norm, message: originalMessage)
             }
-            if error.domain == NSPOSIXErrorDomain && (code == Int(EBUSY) || code == Int(ETXTBSY)) {
-                return .busyOrLocked(path: norm, message: msg)
+            return classified
+        }
+
+        return .permissionDenied(path: norm, message: originalMessage)
+    }
+
+    /// 解析 `FileManager.trashItem` / `NSWorkspace.recycle` 抛出的错误链（含 `NSUnderlyingErrorKey`）
+    static func classifyTrashError(_ error: NSError, path: String) -> StorageActionOutcome {
+        let topMessage = error.localizedDescription
+        var chain: [NSError] = []
+        var cursor: NSError? = error
+        var depth = 0
+        while let current = cursor, depth < 5 {
+            chain.append(current)
+            cursor = current.userInfo[NSUnderlyingErrorKey] as? NSError
+            depth += 1
+        }
+
+        for err in chain {
+            let code = err.code
+            if err.domain == NSPOSIXErrorDomain && (code == Int(EBUSY) || code == Int(ETXTBSY)) {
+                return .busyOrLocked(path: path, message: topMessage)
             }
-            if msg.localizedCaseInsensitiveContains("in use") || msg.localizedCaseInsensitiveContains("busy") || msg.contains("正在使用") {
-                return .busyOrLocked(path: norm, message: msg)
+            if err.domain == NSOSStatusErrorDomain && code == -47 { // fBsyErr
+                return .busyOrLocked(path: path, message: topMessage)
             }
-            return .failed(message: msg)
+            if err.domain == NSCocoaErrorDomain && code == NSFileNoSuchFileError {
+                return .notFound(path: path)
+            }
+            if err.domain == NSPOSIXErrorDomain && code == Int(ENOENT) {
+                return .notFound(path: path)
+            }
+        }
+
+        for err in chain {
+            let code = err.code
+            if err.domain == NSCocoaErrorDomain && (code == NSFileWriteNoPermissionError || code == NSFileReadNoPermissionError) {
+                return .permissionDenied(path: path, message: topMessage)
+            }
+            if err.domain == NSPOSIXErrorDomain && (code == Int(EACCES) || code == Int(EPERM)) {
+                return .permissionDenied(path: path, message: topMessage)
+            }
+            if err.domain == NSOSStatusErrorDomain && (code == -5000 || code == -54) { // afpAccessDenied / permErr
+                return .permissionDenied(path: path, message: topMessage)
+            }
+        }
+
+        if topMessage.localizedCaseInsensitiveContains("in use")
+            || topMessage.localizedCaseInsensitiveContains("busy")
+            || topMessage.contains("正在使用") {
+            return .busyOrLocked(path: path, message: topMessage)
+        }
+        if topMessage.localizedCaseInsensitiveContains("permission")
+            || topMessage.localizedCaseInsensitiveContains("not permitted")
+            || topMessage.contains("没有权限")
+            || topMessage.contains("无权限") {
+            return .permissionDenied(path: path, message: topMessage)
+        }
+        return .failed(message: topMessage)
+    }
+
+    private static func isUserCancelledError(_ error: NSError) -> Bool {
+        if error.domain == NSCocoaErrorDomain && error.code == NSUserCancelledError { return true }
+        if error.domain == NSOSStatusErrorDomain && error.code == -128 { return true }
+        if let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError {
+            return isUserCancelledError(underlying)
+        }
+        return false
+    }
+
+    private final class OneShotContinuation<T>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<T, Never>?
+
+        init(_ continuation: CheckedContinuation<T, Never>) {
+            self.continuation = continuation
+        }
+
+        func resumeOnce(returning value: T) {
+            lock.lock()
+            let cont = continuation
+            continuation = nil
+            lock.unlock()
+            cont?.resume(returning: value)
+        }
+    }
+
+    private static func recycleViaFinder(url: URL, timeoutSeconds: Double = 20) async -> Error? {
+        await withCheckedContinuation { continuation in
+            let gate = OneShotContinuation(continuation)
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeoutSeconds) {
+                let timeoutError = NSError(
+                    domain: NSPOSIXErrorDomain,
+                    code: Int(ETIMEDOUT),
+                    userInfo: [NSLocalizedDescriptionKey: "Finder recycle timed out"]
+                )
+                gate.resumeOnce(returning: timeoutError)
+            }
+            DispatchQueue.main.async {
+                NSWorkspace.shared.recycle([url]) { _, error in
+                    gate.resumeOnce(returning: error)
+                }
+            }
         }
     }
 

@@ -159,6 +159,8 @@ final class SystemMonitor: ObservableObject {
         @Published var isLoadingPlan: Bool = false
         @Published var orphanGroups: [OrphanRemnantGroup] = []
         @Published var isScanningOrphans: Bool = false
+        @Published var trashingOrphanGroupIDs: Set<String> = []
+        @Published var lastOrphanReport: OrphanTrashReport? = nil
         @Published var isExecutingUninstall: Bool = false
         @Published var lastReport: UninstallExecutionReport? = nil
     }
@@ -1251,6 +1253,9 @@ final class SystemMonitor: ObservableObject {
                     ))
                 }
                 if failedItems.isEmpty { self.uninstallerState.selectedAppPath = nil }
+                if removedCount > 0 {
+                    self.invalidateStaleCleanupSnapshot()
+                }
                 self.refreshInstalledApps()
                 self.refreshStartupItems()
                 self.refreshStorageVolumes()
@@ -1261,6 +1266,8 @@ final class SystemMonitor: ObservableObject {
     func scanOrphanAppRemnants() {
         guard !uninstallerState.isScanningOrphans else { return }
         uninstallerState.isScanningOrphans = true
+        uninstallerState.lastOrphanReport = nil
+        SystemPermissionCenter.shared.refresh(.fullDiskAccess)
         let knownApps = uninstallerState.apps
         let currentProcs = processes
         let cachedStartups = startupItems
@@ -1292,35 +1299,78 @@ final class SystemMonitor: ObservableObject {
     }
 
     func trashOrphanGroup(_ group: OrphanRemnantGroup) {
-        let mountPaths = (storageState.volumes.isEmpty ? disk.volumes : storageState.volumes).map(\.mountPath)
-        var removedCount = 0
-        var freedBytes: UInt64 = 0
-        var failedCount = 0
+        guard !uninstallerState.trashingOrphanGroupIDs.contains(group.id) else { return }
+        uninstallerState.trashingOrphanGroupIDs.insert(group.id)
+        if uninstallerState.lastOrphanReport?.groupID == group.id {
+            uninstallerState.lastOrphanReport = nil
+        }
 
-        for item in group.items {
-            let outcome = StorageActionService.moveToTrash(path: item.path, volumeMountPaths: mountPaths)
-            if outcome.isSuccess {
-                removedCount += 1
-                freedBytes &+= item.sizeBytes
+        let mountPaths = (storageState.volumes.isEmpty ? disk.volumes : storageState.volumes).map(\.mountPath)
+        let targetItems = group.items
+
+        Task { [weak self] in
+            var outcomes: [String: StorageActionOutcome] = [:]
+            for item in targetItems {
+                outcomes[item.path] = await StorageActionService.moveToTrashResilient(
+                    path: item.path,
+                    volumeMountPaths: mountPaths
+                )
+            }
+
+            guard let self else { return }
+            self.uninstallerState.trashingOrphanGroupIDs.remove(group.id)
+
+            let (updatedGroups, report) = AppUninstallerService.applyOrphanTrashOutcomes(
+                groupID: group.id,
+                in: self.uninstallerState.orphanGroups,
+                outcomes: outcomes
+            )
+            self.uninstallerState.orphanGroups = updatedGroups
+
+            guard let report else { return }
+            if report.failedItems.isEmpty {
+                if self.uninstallerState.lastOrphanReport?.groupID == group.id {
+                    self.uninstallerState.lastOrphanReport = nil
+                }
+                self.showToast(L10n.t(
+                    "已清理「\(report.groupDisplayName)」残留（\(report.removedCount) 项 · \(ByteFormat.storageDecimal(report.freedBytes))）",
+                    "Cleaned \"\(report.groupDisplayName)\" leftovers (\(report.removedCount) items · \(ByteFormat.storageDecimal(report.freedBytes)))"
+                ))
             } else {
-                failedCount += 1
+                if report.hasPermissionFailure {
+                    SystemPermissionCenter.shared.refresh(.fullDiskAccess)
+                }
+                self.uninstallerState.lastOrphanReport = report
+                let hasFDA = SystemPermissionCenter.shared.fullDiskAccessStatus == .granted
+                if report.hasContainerPermissionFailure && !hasFDA {
+                    self.showToast(L10n.t(
+                        "「\(report.groupDisplayName)」沙盒容器受系统保护，请授予「完全磁盘访问权限」或前往访达移除",
+                        "\"\(report.groupDisplayName)\" container is protected: grant Full Disk Access or remove in Finder"
+                    ))
+                } else if !report.lockedPaths.isEmpty {
+                    self.showToast(L10n.t(
+                        "「\(report.groupDisplayName)」有 \(report.lockedPaths.count) 项正被进程占用，无法移至废纸篓",
+                        "\"\(report.groupDisplayName)\" has \(report.lockedPaths.count) item(s) in use"
+                    ))
+                } else if report.removedCount > 0 {
+                    self.showToast(L10n.t(
+                        "已移除 \(report.removedCount) 项，另有 \(report.failedItems.count) 项未能移至废纸篓",
+                        "Removed \(report.removedCount) items; \(report.failedItems.count) could not be moved to Trash"
+                    ))
+                } else {
+                    let detail = report.failedItems.first?.localizedDetail ?? ""
+                    self.showToast(L10n.t(
+                        "未能移至废纸篓（\(report.groupDisplayName)）\(detail.isEmpty ? "" : "：\(detail)")",
+                        "Could not move \"\(report.groupDisplayName)\" to Trash\(detail.isEmpty ? "" : ": \(detail)")"
+                    ))
+                }
+            }
+
+            if report.removedCount > 0 {
+                self.invalidateStaleCleanupSnapshot()
+                self.refreshStorageVolumes()
             }
         }
-
-        if failedCount == 0 {
-            uninstallerState.orphanGroups.removeAll { $0.id == group.id }
-            showToast(L10n.t(
-                "已清理「\(group.displayName)」残留（\(removedCount) 项 · \(ByteFormat.storageDecimal(freedBytes))）",
-                "Cleaned \"\(group.displayName)\" leftovers (\(removedCount) items · \(ByteFormat.storageDecimal(freedBytes)))"
-            ))
-        } else {
-            showToast(L10n.t(
-                "已移除 \(removedCount) 项，另有 \(failedCount) 项需要更高权限或正被占用",
-                "Removed \(removedCount) items; \(failedCount) require permission or are in use"
-            ))
-            scanOrphanAppRemnants()
-        }
-        refreshStorageVolumes()
     }
 
     // MARK: - Storage Analysis & Volume Actions
@@ -1360,9 +1410,10 @@ final class SystemMonitor: ObservableObject {
         guard !storageState.isEmptyingTrashQuick, !storageState.isExecutingCleanup else { return }
         storageState.isEmptyingTrashQuick = true
 
+        let initialMountPaths = (storageState.volumes.isEmpty ? disk.volumes : storageState.volumes).map(\.mountPath)
         storageScanQueue.async { [weak self] in
             guard let self else { return }
-            let inspection = self.storageCleanupService.inspectTrash()
+            let inspection = self.storageCleanupService.inspectTrash(volumeMountPaths: initialMountPaths)
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 switch inspection {
@@ -1417,26 +1468,33 @@ final class SystemMonitor: ObservableObject {
                             selectedTargets: [target],
                             volumeMountPaths: mountPaths
                         )
-                        let refreshedCleanup = shouldRefreshCleanup ? self.storageCleanupService.scan() : nil
+                        let refreshedCleanup = shouldRefreshCleanup
+                            ? self.storageCleanupService.scan(volumeMountPaths: mountPaths)
+                            : nil
                         Task { @MainActor [weak self] in
                             guard let self else { return }
                             self.storageState.isEmptyingTrashQuick = false
                             if let refreshedCleanup {
                                 self.storageState.cleanupResult = refreshedCleanup
                             }
+                            if let firstLocked = report.lockedPaths.first {
+                                self.storageState.lastLockedErrorPath = firstLocked
+                            }
                             self.refreshStorageVolumes()
 
                             if !report.failedTargets.isEmpty {
-                                let detail = report.failedTargets.first?.reason ?? ""
+                                let detail = report.failedTargets.first.map { "\($0.name)：\($0.reason)" } ?? ""
                                 self.showToast(L10n.t(
-                                    "部分废纸篓项目未能清空（\(report.failedTargets.count) 项）\(detail.isEmpty ? "" : "：\(detail)")",
-                                    "Failed to remove \(report.failedTargets.count) Trash items\(detail.isEmpty ? "" : ": \(detail)")"
+                                    "部分废纸篓项目未能清空（\(report.failedTargets.count) 项）\(detail.isEmpty ? "" : " · \(detail)")",
+                                    "Failed to remove \(report.failedTargets.count) Trash items\(detail.isEmpty ? "" : " · \(detail)")"
                                 ))
-                            } else {
+                            } else if report.permanentlyFreedBytes > 0 {
                                 self.showToast(L10n.t(
                                     "已清空废纸篓，释放 \(ByteFormat.storageDecimal(report.permanentlyFreedBytes))",
                                     "Emptied Trash and freed \(ByteFormat.storageDecimal(report.permanentlyFreedBytes))"
                                 ))
+                            } else {
+                                self.showToast(L10n.t("已清空废纸篓", "Trash emptied"))
                             }
                         }
                     }
@@ -1713,6 +1771,7 @@ final class SystemMonitor: ObservableObject {
                 }
                 storageState.treeRevision &+= 1
             }
+            invalidateStaleCleanupSnapshot()
             refreshStorageVolumes()
             showToast(outcome.localizedMessage)
         case .busyOrLocked(let lockedPath, _):
@@ -1728,15 +1787,23 @@ final class SystemMonitor: ObservableObject {
 
     // MARK: - Storage Cleanup Actions (M4)
 
+    /// 当应用卸载/孤儿清理/目录浏览将文件移至废纸篓后，使已缓存的空间清理快照失效，避免切换过去点击「清空废纸篓」命中陈旧快照。
+    func invalidateStaleCleanupSnapshot() {
+        if storageState.cleanupResult != nil && !storageState.isScanningCleanup && !storageState.isExecutingCleanup {
+            storageState.cleanupResult = nil
+        }
+    }
+
     func scanStorageCleanup() {
         guard !storageState.isScanningCleanup, !storageState.isExecutingCleanup else { return }
         storageState.isScanningCleanup = true
         storageState.lastCleanupReport = nil
         SystemPermissionCenter.shared.refresh(.fullDiskAccess)
+        let mountPaths = (storageState.volumes.isEmpty ? disk.volumes : storageState.volumes).map(\.mountPath)
 
         storageScanQueue.async { [weak self] in
             guard let self else { return }
-            let result = self.storageCleanupService.scan()
+            let result = self.storageCleanupService.scan(volumeMountPaths: mountPaths)
             Task { @MainActor in
                 self.storageState.cleanupResult = result
                 self.storageState.isScanningCleanup = false
@@ -1780,13 +1847,14 @@ final class SystemMonitor: ObservableObject {
         storageState.lastLockedErrorPath = nil
         let mountPaths = (storageState.volumes.isEmpty ? disk.volumes : storageState.volumes).map(\.mountPath)
 
+        let wasTrashSelected = selected.contains(where: \.isPermanentTrashEmpty)
         storageScanQueue.async { [weak self] in
             guard let self else { return }
             let report = self.storageCleanupService.execute(
                 selectedTargets: selected,
                 volumeMountPaths: mountPaths
             )
-            let refreshed = self.storageCleanupService.scan()
+            let refreshed = self.storageCleanupService.scan(volumeMountPaths: mountPaths)
             Task { @MainActor in
                 self.storageState.isExecutingCleanup = false
                 self.storageState.lastCleanupReport = report
@@ -1797,15 +1865,20 @@ final class SystemMonitor: ObservableObject {
                 self.refreshStorageVolumes()
 
                 if !report.failedTargets.isEmpty {
+                    let detail = report.failedTargets.first.map { "\($0.name)：\($0.reason)" } ?? ""
                     self.showToast(L10n.t(
-                        "\(report.failedTargets.count) 项未清理，请检查权限或重新确认扫描结果",
-                        "\(report.failedTargets.count) failed. Check permissions or review the refreshed scan."
+                        "\(report.failedTargets.count) 项未清理\(detail.isEmpty ? "，请检查权限或重新确认扫描结果" : " · \(detail)")",
+                        "\(report.failedTargets.count) failed\(detail.isEmpty ? ". Check permissions or review the refreshed scan." : " · \(detail)")"
                     ))
-                } else if report.permanentlyFreedBytes > 0 {
-                    self.showToast(L10n.t(
-                        "已清空废纸篓，释放 \(ByteFormat.storageDecimal(report.permanentlyFreedBytes))",
-                        "Emptied Trash and freed \(ByteFormat.storageDecimal(report.permanentlyFreedBytes))"
-                    ))
+                } else if wasTrashSelected {
+                    if report.permanentlyFreedBytes > 0 {
+                        self.showToast(L10n.t(
+                            "已清空废纸篓，释放 \(ByteFormat.storageDecimal(report.permanentlyFreedBytes))",
+                            "Emptied Trash and freed \(ByteFormat.storageDecimal(report.permanentlyFreedBytes))"
+                        ))
+                    } else {
+                        self.showToast(L10n.t("已清空废纸篓", "Trash emptied"))
+                    }
                 } else if report.movedToTrashBytes > 0 {
                     self.showToast(L10n.t(
                         "已将 \(ByteFormat.storageDecimal(report.movedToTrashBytes)) 清理项移至废纸篓（清空废纸篓可立即释放容量）",
@@ -1821,6 +1894,7 @@ final class SystemMonitor: ObservableObject {
         let outcome = StorageActionService.ejectVolume(at: volume.mountPath)
         switch outcome {
         case .succeeded:
+            invalidateStaleCleanupSnapshot()
             refreshStorageVolumes()
             showToast(outcome.localizedMessage)
         case .busyOrLocked:

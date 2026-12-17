@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import Testing
 @testable import Tarsier
 
@@ -208,6 +209,99 @@ struct StorageCleanupTests {
         #expect(report.failedTargets.isEmpty)
         #expect(report.permanentlyFreedBytes > 0)
         #expect(!fm.fileExists(atPath: sample.path))
+        #expect(service.inspectTrash(homeDirectory: home.path) == .empty)
+    }
+
+    @Test func emptyTrashRemovesReadOnlyLockedAndUnreadableItemsAndIgnoresDSStoreChange() throws {
+        let fm = FileManager.default
+        let home = fm.temporaryDirectory.appendingPathComponent("tarsier-trash-hard-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            // 清理前确保测试目录可删
+            let trash = home.appendingPathComponent(".Trash")
+            if let enumerator = fm.enumerator(atPath: trash.path) {
+                for case let rel as String in enumerator {
+                    let full = trash.appendingPathComponent(rel).path
+                    _ = chflags(full, 0)
+                    _ = chmod(full, 0o700)
+                }
+            }
+            try? fm.removeItem(at: home)
+        }
+
+        let trash = home.appendingPathComponent(".Trash", isDirectory: true)
+        try fm.createDirectory(at: trash, withIntermediateDirectories: true)
+
+        // 1. 只读目录 (0555) + 内部只读且带 uchg 锁定的文件
+        let roDir = trash.appendingPathComponent("ReadOnlyBundle.app/Contents", isDirectory: true)
+        try fm.createDirectory(at: roDir, withIntermediateDirectories: true)
+        let lockedFile = roDir.appendingPathComponent("locked.dat")
+        try Data(repeating: 0xAB, count: 16 * 1024).write(to: lockedFile)
+        #expect(chmod(lockedFile.path, 0o444) == 0)
+        #expect(chflags(lockedFile.path, UInt32(UF_IMMUTABLE)) == 0)
+        #expect(chmod(roDir.path, 0o555) == 0)
+        #expect(chmod(roDir.deletingLastPathComponent().path, 0o555) == 0)
+
+        // 2. 0000 不可读子目录（以往会让 TrashSnapshot 直接返回 nil）
+        let unreadableParent = trash.appendingPathComponent("BrokenPermDir", isDirectory: true)
+        let unreadableChild = unreadableParent.appendingPathComponent("secret", isDirectory: true)
+        try fm.createDirectory(at: unreadableChild, withIntermediateDirectories: true)
+        try Data(repeating: 0xCD, count: 8 * 1024).write(to: unreadableChild.appendingPathComponent("inside.bin"))
+        #expect(chmod(unreadableChild.path, 0o000) == 0)
+
+        // 3. 指向废纸篓外部文件的符号链接（清空废纸篓只删链接，绝不修改或删除外部目标）
+        let outsideFile = home.appendingPathComponent("outside-keep.txt")
+        try Data("keep".utf8).write(to: outsideFile)
+        let trashLink = trash.appendingPathComponent("link-to-outside")
+        try fm.createSymbolicLink(atPath: trashLink.path, withDestinationPath: outsideFile.path)
+
+        let service = StorageCleanupService()
+        let inspection = service.inspectTrash(homeDirectory: home.path)
+        guard case .ready(let target) = inspection else {
+            Issue.record("Expected .ready trash target even with unreadable/locked items, got \(inspection)")
+            return
+        }
+        #expect(target.itemCount == 3)
+
+        // 模拟访达在确认清空前写入 .DS_Store（会修改 .Trash 目录的 ctime，不应误拒清空）
+        try Data([0x01, 0x02, 0x03]).write(to: trash.appendingPathComponent(".DS_Store"))
+
+        let report = service.execute(selectedTargets: [target], homeDirectory: home.path)
+        #expect(report.failedTargets.isEmpty)
+        #expect(report.cleanedTargetCount == 1)
+        #expect(service.inspectTrash(homeDirectory: home.path) == .empty)
+        // 确认外部目标文件完好无损
+        #expect(fm.fileExists(atPath: outsideFile.path))
+    }
+
+    @Test func emptyTrashIncludesZeroByteItemsAndICloudTrash() throws {
+        let fm = FileManager.default
+        let home = fm.temporaryDirectory.appendingPathComponent("tarsier-trash-icloud-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: home) }
+
+        let localTrash = home.appendingPathComponent(".Trash", isDirectory: true)
+        let icloudTrash = home.appendingPathComponent("Library/Mobile Documents/.Trash", isDirectory: true)
+        try fm.createDirectory(at: localTrash.appendingPathComponent("EmptyFolderOnly", isDirectory: true), withIntermediateDirectories: true)
+        try fm.createDirectory(at: icloudTrash, withIntermediateDirectories: true)
+
+        // 1. 仅含 0 字节空目录时，scan() 也应收录废纸篓项而非隐藏
+        let service = StorageCleanupService()
+        let scanEmptyDirOnly = service.scan(homeDirectory: home.path)
+        let zeroByteTrash = try #require(scanEmptyDirOnly.targets.first { $0.isPermanentTrashEmpty })
+        #expect(zeroByteTrash.itemCount == 1)
+
+        // 2. 加入 iCloud 云盘废纸篓文件后，应合并统计并一次清空两个目录
+        let icloudFile = icloudTrash.appendingPathComponent("SyncedDoc.pdf")
+        try Data(repeating: 0xEF, count: 16 * 1024).write(to: icloudFile)
+
+        let combinedScan = service.scan(homeDirectory: home.path)
+        var combinedTrash = try #require(combinedScan.targets.first { $0.isPermanentTrashEmpty })
+        #expect(combinedTrash.itemCount == 2)
+        combinedTrash.isSelected = true
+
+        let report = service.execute(selectedTargets: [combinedTrash], homeDirectory: home.path)
+        #expect(report.failedTargets.isEmpty)
+        #expect(!fm.fileExists(atPath: localTrash.appendingPathComponent("EmptyFolderOnly").path))
+        #expect(!fm.fileExists(atPath: icloudFile.path))
         #expect(service.inspectTrash(homeDirectory: home.path) == .empty)
     }
 }

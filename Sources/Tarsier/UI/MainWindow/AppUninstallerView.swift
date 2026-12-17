@@ -36,6 +36,7 @@ struct AppUninstallerView: View {
     let monitor: SystemMonitor
     @ObservedObject var state: SystemMonitor.UninstallerState
     @ObservedObject private var settings = AppSettings.shared
+    @ObservedObject private var permissions = SystemPermissionCenter.shared
 
     @State private var mode: WorkspaceMode = .installedApps
     @State private var searchText: String = ""
@@ -99,6 +100,11 @@ struct AppUninstallerView: View {
         .onAppear {
             if state.apps.isEmpty && !state.isLoadingApps {
                 monitor.refreshInstalledApps()
+            }
+        }
+        .onChange(of: state.lastOrphanReport) { report in
+            if let report, !report.failedItems.isEmpty {
+                expandedOrphanIDs.insert(report.groupID)
             }
         }
         .alert(
@@ -682,6 +688,10 @@ struct AppUninstallerView: View {
                 .padding(14)
                 .tarsierGlassCard(cornerRadius: 12)
 
+                if let report = state.lastOrphanReport, !report.failedItems.isEmpty {
+                    orphanFailureBanner(report)
+                }
+
                 if state.isScanningOrphans {
                     HStack(spacing: 10) {
                         ProgressView().controlSize(.small)
@@ -740,8 +750,157 @@ struct AppUninstallerView: View {
         }
     }
 
+    private func orphanFailureBanner(_ report: OrphanTrashReport) -> some View {
+        let hasFDA = permissions.fullDiskAccessStatus == .granted
+        let needsFDAAction = report.hasPermissionFailure && !hasFDA
+        let firstLocked = report.lockedPaths.first
+        let firstFailedPath = report.failedItems.first?.path
+
+        let headline: String = {
+            if report.hasContainerPermissionFailure && !hasFDA {
+                return L10n.t(
+                    "「\(report.groupDisplayName)」沙盒容器受系统保护，未能移至废纸篓",
+                    "\"\(report.groupDisplayName)\" container is protected by macOS and could not be moved to Trash"
+                )
+            } else if !report.lockedPaths.isEmpty {
+                return L10n.t(
+                    "「\(report.groupDisplayName)」有 \(report.lockedPaths.count) 项正被进程占用，未能移至废纸篓",
+                    "\"\(report.groupDisplayName)\" has \(report.lockedPaths.count) item(s) currently in use"
+                )
+            } else if report.removedCount > 0 {
+                return L10n.t(
+                    "「\(report.groupDisplayName)」已移除 \(report.removedCount) 项，另有 \(report.failedItems.count) 项未能移至废纸篓",
+                    "Removed \(report.removedCount) item(s) for \"\(report.groupDisplayName)\"; \(report.failedItems.count) failed"
+                )
+            } else {
+                return L10n.t(
+                    "「\(report.groupDisplayName)」有 \(report.failedItems.count) 项未能移至废纸篓",
+                    "\(report.failedItems.count) item(s) for \"\(report.groupDisplayName)\" could not be moved to Trash"
+                )
+            }
+        }()
+
+        let explanation: String = {
+            if report.hasContainerPermissionFailure && !hasFDA {
+                return L10n.t(
+                    "~/Library/Containers 下的沙盒容器受 macOS App 数据保护限制。请先授予 Tarsier「完全磁盘访问权限」并重启，或点击「访达定位」手动拖入废纸篓。",
+                    "Containers under ~/Library/Containers are protected by macOS App Data privacy controls. Grant Full Disk Access and relaunch Tarsier, or reveal in Finder to move to Trash manually."
+                )
+            } else if report.hasContainerPermissionFailure {
+                let raw = report.failedItems.first?.localizedDetail ?? ""
+                return L10n.t(
+                    "该沙盒容器仍受系统权限/锁定限制（可能属主为 root、带系统锁或正被 containermanagerd 管控）\(raw.isEmpty ? "" : "：\(raw)")。可前往访达手动移除。",
+                    "This sandbox container is restricted by macOS (possibly root-owned, locked, or managed by containermanagerd)\(raw.isEmpty ? "" : ": \(raw)"). Try removing it in Finder."
+                )
+            } else if !report.lockedPaths.isEmpty {
+                return L10n.t(
+                    "目标文件或目录正被系统/后台进程占用，可前往「文件占用」定位并结束对应进程后再试。",
+                    "Target files are held open by a running process. Inspect File Locks to release them and retry."
+                )
+            } else {
+                let raw = report.failedItems.first?.localizedDetail ?? ""
+                return raw.isEmpty
+                    ? L10n.t("请检查文件权限或在访达中手动处理。", "Check file permissions or handle it manually in Finder.")
+                    : raw
+            }
+        }()
+
+        return VStack(alignment: .leading, spacing: 9) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: needsFDAAction ? "exclamationmark.shield.fill" : "lock.fill")
+                    .font(.system(size: 14))
+                    .foregroundStyle(needsFDAAction ? TarsierPalette.warning : TarsierPalette.danger)
+                    .padding(.top, 1)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(headline)
+                        .font(.system(size: 12.5, weight: .semibold))
+                    Text(explanation)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer(minLength: 6)
+
+                Button {
+                    state.lastOrphanReport = nil
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(.plain)
+                .help(L10n.t("关闭提示", "Dismiss"))
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(report.failedItems.prefix(3)) { item in
+                    HStack(spacing: 8) {
+                        Text(item.path)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer(minLength: 4)
+                        TarsierIconButton(systemImage: "folder", size: 20) {
+                            StorageActionService.revealInFinder(path: item.path)
+                        }
+                        .help(L10n.t("在访达中显示", "Reveal in Finder"))
+                    }
+                }
+            }
+
+            HStack(spacing: 8) {
+                if needsFDAAction {
+                    TarsierActionButton(
+                        L10n.t("授予全盘权限", "Grant Disk Access"),
+                        systemImage: "lock.open.fill",
+                        variant: .primary(),
+                        size: .compact
+                    ) {
+                        permissions.openSystemSettings(for: .fullDiskAccess, showDragGuide: true)
+                    }
+                }
+                if let firstLocked {
+                    TarsierActionButton(
+                        L10n.t("排查文件占用", "Inspect Locks"),
+                        systemImage: "lock.doc",
+                        variant: .destructive,
+                        size: .compact
+                    ) {
+                        monitor.openFileLocksForPath(firstLocked)
+                    }
+                }
+                if let firstFailedPath {
+                    TarsierActionButton(
+                        L10n.t("访达定位", "Reveal in Finder"),
+                        systemImage: "folder",
+                        variant: .secondary,
+                        size: .compact
+                    ) {
+                        StorageActionService.revealInFinder(path: firstFailedPath)
+                    }
+                }
+                Spacer()
+            }
+        }
+        .padding(12)
+        .background(
+            (needsFDAAction ? TarsierPalette.warningPillFill : TarsierPalette.dangerPillFill),
+            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(needsFDAAction ? TarsierPalette.warningPillBorder : TarsierPalette.dangerPillBorder, lineWidth: 0.75)
+        )
+    }
+
     private func orphanGroupCard(_ group: OrphanRemnantGroup) -> some View {
         let isExpanded = expandedOrphanIDs.contains(group.id)
+        let isTrashing = state.trashingOrphanGroupIDs.contains(group.id)
+        let hasRecentFailure = state.lastOrphanReport?.groupID == group.id && !(state.lastOrphanReport?.failedItems.isEmpty ?? true)
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
                 Button {
@@ -763,6 +922,9 @@ struct AppUninstallerView: View {
                         Text(group.displayName)
                             .font(.system(size: 13, weight: .bold))
                         miniPill(L10n.t("\(group.items.count) 项", "\(group.items.count) items"), color: TarsierPalette.memory)
+                        if hasRecentFailure {
+                            miniPill(L10n.t("未能移除", "Failed"), color: TarsierPalette.danger)
+                        }
                     }
                     Text(group.bundleIdentifier)
                         .font(.system(size: 11, design: .monospaced))
@@ -775,13 +937,23 @@ struct AppUninstallerView: View {
                     .font(.system(size: 13.5, weight: .bold).monospacedDigit())
                     .foregroundStyle(TarsierPalette.disk)
 
-                TarsierActionButton(
-                    L10n.t("移至废纸篓", "Move to Trash"),
-                    systemImage: "trash",
-                    variant: .destructive,
-                    size: .compact
-                ) {
-                    pendingOrphanGroup = group
+                if isTrashing {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text(L10n.t("移除中...", "Moving..."))
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 8)
+                } else {
+                    TarsierActionButton(
+                        L10n.t("移至废纸篓", "Move to Trash"),
+                        systemImage: "trash",
+                        variant: .destructive,
+                        size: .compact
+                    ) {
+                        pendingOrphanGroup = group
+                    }
                 }
             }
 

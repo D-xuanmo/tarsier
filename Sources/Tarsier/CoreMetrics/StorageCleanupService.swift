@@ -50,8 +50,21 @@ enum CleanupRiskLevel: String, Sendable, Equatable {
     }
 }
 
-/// 只删除扫描时预览过的废纸篓项目，重新验证目录以及每个直接子项。
+/// 只删除扫描时预览过的废纸篓项目，重新验证废纸篓目录实体以及每个直接子项。
 struct TrashSnapshot: Sendable, Equatable {
+    /// 废纸篓根目录标识：只校验设备号与 inode（允许访达更新 `.DS_Store` 引起目录 ctime 变动，但防目录替换/符号链接劫持）
+    struct DirectoryIdentity: Sendable, Equatable {
+        let device: dev_t
+        let inode: ino_t
+
+        init?(_ path: String) {
+            var info = stat()
+            guard lstat(path, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR else { return nil }
+            device = info.st_dev
+            inode = info.st_ino
+        }
+    }
+
     struct Identity: Sendable, Equatable {
         let device: dev_t
         let inode: ino_t
@@ -85,9 +98,14 @@ struct TrashSnapshot: Sendable, Equatable {
                 let stamp = info.st_ctimespec
                 hash.update(data: Data("\(info.st_ino):\(stamp.tv_sec):\(stamp.tv_nsec):\(current)\0".utf8))
                 if info.st_mode & S_IFMT == S_IFDIR {
-                    guard let names = try? FileManager.default.contentsOfDirectory(atPath: current) else { return nil }
-                    for name in names.sorted() {
-                        pending.append((current as NSString).appendingPathComponent(name))
+                    if let names = try? FileManager.default.contentsOfDirectory(atPath: current) {
+                        for name in names.sorted() {
+                            pending.append((current as NSString).appendingPathComponent(name))
+                        }
+                    } else {
+                        // 子目录如为 0000/0111 等不可读权限，记录不可读标记而非令整份废纸篓快照失效；
+                        // 真正删除阶段会在废纸篓边界内先补齐属主读写权限再移除。
+                        hash.update(data: Data("UNREADABLE:\(info.st_ino):\(stamp.tv_sec):\(stamp.tv_nsec):\(current)\0".utf8))
                     }
                 } else {
                     size &+= UInt64(max(0, info.st_blocks)) &* 512
@@ -104,21 +122,53 @@ struct TrashSnapshot: Sendable, Equatable {
         (items.values.reduce(0) { $0 &+ $1.allocatedBytes }, items.count)
     }
 
-    let directory: Identity
+    let directories: [String: DirectoryIdentity]
     let items: [String: Entry]
 
     init?(path: String) {
-        guard let root = Identity(path, directory: true),
-              let names = try? FileManager.default.contentsOfDirectory(atPath: path) else { return nil }
-        var entries = [String: Entry]()
-        for name in names where name != ".DS_Store" {
-            let child = (path as NSString).appendingPathComponent(name)
-            guard let entry = Entry(child) else { return nil }
-            entries[child] = entry
+        let norm = StorageActionService.normalizedPath(path)
+        self.init(directories: [norm], requirePrimaryPath: norm)
+    }
+
+    init?(directories rawPaths: [String], requirePrimaryPath: String? = nil) {
+        let normPrimary = requirePrimaryPath.map(StorageActionService.normalizedPath)
+        var seenDirs = Set<String>()
+        var dirIdentities: [String: DirectoryIdentity] = [:]
+        var entries: [String: Entry] = [:]
+
+        for raw in rawPaths {
+            let dir = StorageActionService.normalizedPath(raw)
+            guard !dir.isEmpty, seenDirs.insert(dir).inserted else { continue }
+            let isRequired = (normPrimary != nil && dir == normPrimary)
+
+            guard let dirID = DirectoryIdentity(dir),
+                  let names = try? FileManager.default.contentsOfDirectory(atPath: dir) else {
+                if isRequired { return nil }
+                continue
+            }
+
+            for name in names where name != ".DS_Store" {
+                let child = StorageActionService.normalizedPath((dir as NSString).appendingPathComponent(name))
+                guard let entry = Entry(child) else {
+                    if isRequired { return nil }
+                    continue
+                }
+                entries[child] = entry
+            }
+
+            guard DirectoryIdentity(dir) == dirID else {
+                if isRequired { return nil }
+                continue
+            }
+            dirIdentities[dir] = dirID
         }
-        guard Identity(path, directory: true) == root else { return nil }
-        directory = root
-        items = entries
+
+        if let normPrimary, dirIdentities[normPrimary] == nil {
+            return nil
+        }
+        guard !dirIdentities.isEmpty else { return nil }
+        self.directories = dirIdentities
+        self.items = entries
     }
 }
 
@@ -497,39 +547,104 @@ final class StorageCleanupService: @unchecked Sendable {
         case unavailable(reasonZh: String, reasonEn: String)
     }
 
-    /// 轻量检查用户废纸篓（`~/.Trash`）并生成安全快照，供浮窗一键清空前确认使用
-    func inspectTrash(homeDirectory: String = NSHomeDirectory()) -> TrashInspectionResult {
+    /// 发现当前用户关联的全部有效废纸篓目录：
+    /// 1) 本地主废纸篓 `<home>/.Trash`
+    /// 2) iCloud 云盘废纸篓 `<home>/Library/Mobile Documents/.Trash`（开启 iCloud 桌面/文稿后删除的文件在此）
+    /// 3) 已挂载外接卷的当前用户废纸篓 `/Volumes/<Vol>/.Trashes/<uid>`（仅在真实主目录或显式开启时扫描，确保单测隔离）
+    static func discoverTrashDirectories(
+        homeDirectory: String = NSHomeDirectory(),
+        volumeMountPaths: [String] = [],
+        includeExternalVolumes: Bool? = nil
+    ) -> [String] {
+        let normHome = StorageActionService.normalizedPath(homeDirectory)
+        let primaryTrash = StorageActionService.normalizedPath((normHome as NSString).appendingPathComponent(".Trash"))
+        var dirs: [String] = [primaryTrash]
+        var seen: Set<String> = [primaryTrash]
+
+        let icloudTrash = StorageActionService.normalizedPath((normHome as NSString).appendingPathComponent("Library/Mobile Documents/.Trash"))
+        var st = stat()
+        if lstat(icloudTrash, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR, seen.insert(icloudTrash).inserted {
+            dirs.append(icloudTrash)
+        }
+
+        let shouldScanExternal = includeExternalVolumes ?? (normHome == StorageActionService.normalizedPath(NSHomeDirectory()))
+        if shouldScanExternal {
+            let uid = getuid()
+            var candidateMounts: [String] = volumeMountPaths.map(StorageActionService.normalizedPath)
+            if let volumeEntries = try? FileManager.default.contentsOfDirectory(atPath: "/Volumes") {
+                for entry in volumeEntries where !entry.hasPrefix(".") {
+                    candidateMounts.append(StorageActionService.normalizedPath("/Volumes/\(entry)"))
+                }
+            }
+            var seenMounts = Set<String>()
+            for mount in candidateMounts {
+                guard !mount.isEmpty, mount != "/", seenMounts.insert(mount).inserted else { continue }
+                var mountStat = stat()
+                // 跳过指向启动盘的符号链接（如 /Volumes/Macintosh HD -> /）
+                guard lstat(mount, &mountStat) == 0, (mountStat.st_mode & S_IFMT) == S_IFDIR else { continue }
+                let volTrash = StorageActionService.normalizedPath((mount as NSString).appendingPathComponent(".Trashes/\(uid)"))
+                var volTrashStat = stat()
+                if lstat(volTrash, &volTrashStat) == 0,
+                   (volTrashStat.st_mode & S_IFMT) == S_IFDIR,
+                   seen.insert(volTrash).inserted {
+                    dirs.append(volTrash)
+                }
+            }
+        }
+        return dirs
+    }
+
+    /// 轻量检查用户废纸篓（`~/.Trash`、iCloud 云盘及外接卷废纸篓）并生成安全快照，供浮窗一键清空前确认使用
+    func inspectTrash(
+        homeDirectory: String = NSHomeDirectory(),
+        volumeMountPaths: [String] = [],
+        includeExternalVolumes: Bool? = nil
+    ) -> TrashInspectionResult {
         let normHome = StorageActionService.normalizedPath(homeDirectory)
         let trashPath = StorageActionService.normalizedPath((normHome as NSString).appendingPathComponent(".Trash"))
+        let allTrashDirs = Self.discoverTrashDirectories(
+            homeDirectory: normHome,
+            volumeMountPaths: volumeMountPaths,
+            includeExternalVolumes: includeExternalVolumes
+        )
 
         var st = stat()
-        guard lstat(trashPath, &st) == 0 else {
+        var primaryAccessible = false
+        if lstat(trashPath, &st) == 0 {
+            if (st.st_mode & S_IFMT) == S_IFDIR {
+                do {
+                    _ = try FileManager.default.contentsOfDirectory(atPath: trashPath)
+                    primaryAccessible = true
+                } catch let error as NSError {
+                    if (error.domain == NSCocoaErrorDomain && (error.code == NSFileReadNoPermissionError || error.code == NSFileWriteNoPermissionError))
+                        || (error.domain == NSPOSIXErrorDomain && (error.code == Int(EACCES) || error.code == Int(EPERM))) {
+                        return .permissionDenied
+                    }
+                    return .unavailable(reasonZh: error.localizedDescription, reasonEn: error.localizedDescription)
+                }
+            } else {
+                return .unavailable(
+                    reasonZh: "废纸篓目录异常或已被替换",
+                    reasonEn: "Trash directory is invalid or replaced"
+                )
+            }
+        } else {
             let code = errno
-            if code == ENOENT { return .empty }
             if code == EACCES || code == EPERM { return .permissionDenied }
-            let message = String(cString: strerror(code))
-            return .unavailable(reasonZh: message, reasonEn: message)
-        }
-        guard (st.st_mode & S_IFMT) == S_IFDIR else {
-            return .empty
+            if code != ENOENT {
+                let message = String(cString: strerror(code))
+                return .unavailable(reasonZh: message, reasonEn: message)
+            }
         }
 
-        do {
-            let names = try FileManager.default.contentsOfDirectory(atPath: trashPath)
-            let visible = names.filter { $0 != ".DS_Store" }
-            if visible.isEmpty {
+        let snapshot = TrashSnapshot(
+            directories: allTrashDirs,
+            requirePrimaryPath: primaryAccessible ? trashPath : nil
+        )
+        guard let snapshot else {
+            if !primaryAccessible && allTrashDirs.count == 1 {
                 return .empty
             }
-        } catch let error as NSError {
-            if (error.domain == NSCocoaErrorDomain && (error.code == NSFileReadNoPermissionError || error.code == NSFileWriteNoPermissionError))
-                || (error.domain == NSPOSIXErrorDomain && (error.code == Int(EACCES) || error.code == Int(EPERM))) {
-                return .permissionDenied
-            }
-            return .unavailable(reasonZh: error.localizedDescription, reasonEn: error.localizedDescription)
-        }
-
-        guard let snapshot = TrashSnapshot(path: trashPath) else {
-            // 若部分子项无权限或正在写入，二次判断是否因权限导致
             if access(trashPath, R_OK | X_OK) != 0 && (errno == EACCES || errno == EPERM) {
                 return .permissionDenied
             }
@@ -563,6 +678,8 @@ final class StorageCleanupService: @unchecked Sendable {
     /// 扫描全部清理规则、动态大体积第三方应用缓存以及下载目录中的旧安装包
     func scan(
         homeDirectory: String = NSHomeDirectory(),
+        volumeMountPaths: [String] = [],
+        includeExternalVolumes: Bool? = nil,
         minDynamicAppCacheBytes: UInt64 = StorageCleanupService.minDynamicAppCacheBytes,
         minOldInstallerBytes: UInt64 = StorageCleanupService.minOldInstallerBytes,
         oldInstallerAgeSeconds: TimeInterval = StorageCleanupService.oldInstallerAgeSeconds,
@@ -583,10 +700,23 @@ final class StorageCleanupService: @unchecked Sendable {
                 ? [StorageActionService.normalizedPath((normHome as NSString).appendingPathComponent("Library/Logs/DiagnosticReports"))]
                 : []
 
-            let snapshot = rule.isTrash ? TrashSnapshot(path: fullPath) : nil
+            let snapshot: TrashSnapshot?
+            if rule.isTrash {
+                let trashDirs = Self.discoverTrashDirectories(
+                    homeDirectory: normHome,
+                    volumeMountPaths: volumeMountPaths,
+                    includeExternalVolumes: includeExternalVolumes
+                )
+                var primaryStat = stat()
+                let requirePrimary: String? = (lstat(fullPath, &primaryStat) != 0 && errno == ENOENT) ? nil : fullPath
+                snapshot = TrashSnapshot(directories: trashDirs, requirePrimaryPath: requirePrimary)
+            } else {
+                snapshot = nil
+            }
             guard !rule.isTrash || snapshot != nil else { continue }
             let stats = snapshot?.stats ?? Self.measureDirectory(atPath: fullPath, excludingPaths: excludedSubpaths)
-            guard stats.allocatedBytes > 0, stats.itemCount > 0 else { continue }
+            // 废纸篓里即使只剩空文件夹、符号链接或 0 字节文件（itemCount > 0），也必须展示以便彻底清空
+            guard stats.itemCount > 0, (rule.isTrash || stats.allocatedBytes > 0) else { continue }
 
             targets.append(StorageCleanupTarget(
                 nameZh: rule.nameZh,
@@ -690,11 +820,12 @@ final class StorageCleanupService: @unchecked Sendable {
 
     /// 执行清理计划：
     /// - 普通目标严格经 `StorageActionService.moveToTrash` 移至废纸篓（安全可逆）。
-    /// - 仅显式勾选且路径严格位于 `<home>/.Trash` 内的条目才执行永久删除以释放空间。
+    /// - 仅显式勾选且路径严格位于受验废纸篓目录（`<home>/.Trash`、iCloud 云盘及外接卷当前用户 `.Trashes/<uid>`）内的条目才执行永久删除。
     func execute(
         selectedTargets: [StorageCleanupTarget],
         volumeMountPaths: [String] = [],
-        homeDirectory: String = NSHomeDirectory()
+        homeDirectory: String = NSHomeDirectory(),
+        includeExternalVolumes: Bool? = nil
     ) -> StorageCleanupExecutionReport {
         let normHome = StorageActionService.normalizedPath(homeDirectory)
         let expectedTrashDir = StorageActionService.normalizedPath((normHome as NSString).appendingPathComponent(".Trash"))
@@ -788,37 +919,72 @@ final class StorageCleanupService: @unchecked Sendable {
             }
         }
 
-        // 受严格路径边界保护的废纸篓永久清空（仅允许删除 `<home>/.Trash` 内部直接子项）
+        // 受严格路径边界保护的废纸篓永久清空（仅允许删除经快照确认的各废纸篓目录直接子项）
+        let allowedTrashDirs = Self.discoverTrashDirectories(
+            homeDirectory: normHome,
+            volumeMountPaths: volumeMountPaths,
+            includeExternalVolumes: includeExternalVolumes
+        )
+        let allowedTrashDirSet = Set(allowedTrashDirs)
+
         for target in trashTargets {
             let normPath = StorageActionService.normalizedPath(target.path)
             guard normPath == expectedTrashDir else {
                 failedTargets.append((target.nameEn, normPath, "Refused permanent delete outside Trash"))
                 continue
             }
-            guard let snapshot = target.trashSnapshot, snapshot.items.count == target.itemCount,
-                  TrashSnapshot(path: expectedTrashDir) == snapshot else {
+            guard let snapshot = target.trashSnapshot,
+                  snapshot.items.count == target.itemCount,
+                  !snapshot.directories.isEmpty,
+                  snapshot.directories.keys.allSatisfy({ allowedTrashDirSet.contains($0) }),
+                  TrashSnapshot(directories: allowedTrashDirs, requirePrimaryPath: snapshot.directories[expectedTrashDir] != nil ? expectedTrashDir : nil) == snapshot else {
                 failedTargets.append((target.nameEn, normPath, "Trash changed or unavailable. Review the new scan."))
                 continue
             }
             var freed: UInt64 = 0
             var hadFailure = false
             for (childPath, entry) in snapshot.items {
-                let child = (childPath as NSString).lastPathComponent
-                guard TrashSnapshot.Entry(childPath) == entry else {
+                let normChild = StorageActionService.normalizedPath(childPath)
+                let parentDir = StorageActionService.normalizedPath((normChild as NSString).deletingLastPathComponent)
+                let child = (normChild as NSString).lastPathComponent
+                guard let expectedParentID = snapshot.directories[parentDir],
+                      TrashSnapshot.DirectoryIdentity(parentDir) == expectedParentID else {
                     hadFailure = true
-                    failedTargets.append((child, childPath, "Item changed since scan"))
+                    failedTargets.append((child, normChild, "Trash directory changed or replaced"))
                     continue
                 }
-                do {
-                    try FileManager.default.removeItem(atPath: childPath)
-                    freed &+= entry.allocatedBytes
-                } catch {
+                guard TrashSnapshot.Entry(normChild) == entry else {
                     hadFailure = true
-                    let msg = error.localizedDescription
-                    if msg.localizedCaseInsensitiveContains("in use") || msg.localizedCaseInsensitiveContains("busy") {
-                        lockedPaths.append(childPath)
+                    failedTargets.append((child, normChild, "Item changed since scan"))
+                    continue
+                }
+                let removalError = Self.removeTrashItemReliably(
+                    atPath: normChild,
+                    expectedDevice: entry.identity.device
+                )
+                if let removalError {
+                    let outcome = StorageActionService.classifyTrashError(removalError, path: normChild)
+                    switch outcome {
+                    case .notFound:
+                        freed &+= entry.allocatedBytes
+                    case .busyOrLocked(let p, let msg):
+                        hadFailure = true
+                        lockedPaths.append(p)
+                        failedTargets.append((child, p, msg))
+                    case .permissionDenied(let p, let msg):
+                        hadFailure = true
+                        failedTargets.append((child, p, msg))
+                    case .protectedPath(_, let en):
+                        hadFailure = true
+                        failedTargets.append((child, normChild, en))
+                    case .failed(let msg):
+                        hadFailure = true
+                        failedTargets.append((child, normChild, msg))
+                    case .succeeded:
+                        freed &+= entry.allocatedBytes
                     }
-                    failedTargets.append((child, childPath, msg))
+                } else {
+                    freed &+= entry.allocatedBytes
                 }
             }
             permanentlyFreedBytes &+= freed
@@ -837,6 +1003,80 @@ final class StorageCleanupService: @unchecked Sendable {
     }
 
     // MARK: - Helper
+
+    /// 安全删除已验证位于废纸篓内的单个条目：
+    /// 首次直接删除；若因只读目录（0555/0000）或用户锁定标志（UF_IMMUTABLE / uchg）报权限失败，
+    /// 则在不跟随符号链接且严格校验同设备的前提下解除只读/锁定标志后再重试删除。
+    private static func removeTrashItemReliably(atPath path: String, expectedDevice: dev_t) -> NSError? {
+        let fm = FileManager.default
+        do {
+            try fm.removeItem(atPath: path)
+            return nil
+        } catch let firstError as NSError {
+            var st = stat()
+            if lstat(path, &st) != 0 && errno == ENOENT {
+                return nil
+            }
+            let classified = StorageActionService.classifyTrashError(firstError, path: path)
+            guard case .permissionDenied = classified else {
+                return firstError
+            }
+
+            prepareTrashSubtreeForRemoval(atPath: path, expectedDevice: expectedDevice)
+
+            do {
+                try fm.removeItem(atPath: path)
+                return nil
+            } catch let retryError as NSError {
+                var retryStat = stat()
+                if lstat(path, &retryStat) != 0 && errno == ENOENT {
+                    return nil
+                }
+                return retryError
+            }
+        }
+    }
+
+    /// 迭代解除废纸篓子树内的用户锁定标志（`UF_IMMUTABLE`/`UF_APPEND`）与只读目录权限（`u+rwx`/`u+w`），
+    /// 绝不跟随符号链接且始终校验 `st_dev == expectedDevice`。
+    private static func prepareTrashSubtreeForRemoval(atPath rootPath: String, expectedDevice: dev_t) {
+        let unlockMask = UInt32(UF_IMMUTABLE | UF_APPEND)
+        var stack: [String] = [rootPath]
+
+        while let current = stack.popLast() {
+            var st = stat()
+            guard lstat(current, &st) == 0, st.st_dev == expectedDevice else { continue }
+            let fileType = st.st_mode & S_IFMT
+            // 符号链接本身由父目录删除即可，绝不对符号链接执行 chflags/chmod 以防影响目标文件
+            if fileType == S_IFLNK { continue }
+
+            if (st.st_flags & unlockMask) != 0 {
+                _ = chflags(current, st.st_flags & ~unlockMask)
+            }
+
+            if fileType == S_IFDIR {
+                if (st.st_mode & 0o700) != 0o700 {
+                    _ = chmod(current, (st.st_mode & 0o7777) | 0o700)
+                }
+                guard let dir = opendir(current) else { continue }
+                while let entryPtr = readdir(dir) {
+                    let nameLen = Int(entryPtr.pointee.d_namlen)
+                    let name = withUnsafePointer(to: &entryPtr.pointee.d_name) { ptr in
+                        ptr.withMemoryRebound(to: UInt8.self, capacity: nameLen) { buf in
+                            String(decoding: UnsafeBufferPointer(start: buf, count: nameLen), as: UTF8.self)
+                        }
+                    }
+                    if name == "." || name == ".." { continue }
+                    stack.append((current as NSString).appendingPathComponent(name))
+                }
+                closedir(dir)
+            } else if fileType == S_IFREG {
+                if (st.st_mode & 0o200) == 0 {
+                    _ = chmod(current, (st.st_mode & 0o7777) | 0o200)
+                }
+            }
+        }
+    }
 
     private static func measureDirectory(
         atPath path: String,

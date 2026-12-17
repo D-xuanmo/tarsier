@@ -460,4 +460,180 @@ struct AppUninstallerTests {
         #expect(AppUninstallerService.inferDisplayName(fromBundleIdentifier: "com.acme.my-cool-tool") == "My Cool Tool")
         #expect(AppUninstallerService.extractAppName(fromBundlePath: "/Users/demo/.Trash/OldApp 14.32.10.app") == "OldApp")
     }
+
+    @Test func orphanScannerExcludesContainerWhoseOwnerBundleStillExists() throws {
+        let fm = FileManager.default
+        let tempHome = fm.temporaryDirectory.appendingPathComponent("tarsier-active-container-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tempHome) }
+
+        let containers = tempHome.appendingPathComponent("Library/Containers", isDirectory: true)
+        let caches = tempHome.appendingPathComponent("Library/Caches", isDirectory: true)
+        try fm.createDirectory(at: containers, withIntermediateDirectories: true)
+        try fm.createDirectory(at: caches, withIntermediateDirectories: true)
+
+        func writeContainerMetadata(at containerURL: URL, bundleID: String, applicationBundle: String) throws {
+            try fm.createDirectory(at: containerURL, withIntermediateDirectories: true)
+            try Data(repeating: 1, count: 8 * 1024).write(to: containerURL.appendingPathComponent("data.bin"))
+            let plist: [String: Any] = [
+                "MCMMetadataIdentifier": bundleID,
+                "MCMMetadataInfo": [
+                    "SandboxProfileDataValidationInfo": [
+                        "SandboxProfileDataValidationParametersKey": [
+                            "application_bundle": applicationBundle
+                        ]
+                    ]
+                ]
+            ]
+            try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+                .write(to: containerURL.appendingPathComponent(".com.apple.containermanagerd.metadata.plist"))
+        }
+
+        // 1. 宿主包仍存在于磁盘（模拟深层目录的在用扩展，如 Adobe Sync 下的 .appex）：应连同同 ID 缓存一并排除
+        let activeID = "com.adobe.accmac.ACCFinderSync"
+        try writeContainerMetadata(
+            at: containers.appendingPathComponent(activeID, isDirectory: true),
+            bundleID: activeID,
+            applicationBundle: "/System/Applications"
+        )
+        let activeCache = caches.appendingPathComponent(activeID, isDirectory: true)
+        try fm.createDirectory(at: activeCache, withIntermediateDirectories: true)
+        try Data(repeating: 2, count: 8 * 1024).write(to: activeCache.appendingPathComponent("cache.bin"))
+
+        // 2. 宿主包已不存在：仍应识别为孤儿残留
+        let removedID = "com.vendor.deletedext"
+        try writeContainerMetadata(
+            at: containers.appendingPathComponent(removedID, isDirectory: true),
+            bundleID: removedID,
+            applicationBundle: "/Applications/DeletedSuite.app/Contents/PlugIns/DeletedExt.appex"
+        )
+
+        let orphans = AppUninstallerService().scanOrphanRemnants(
+            installedApps: [],
+            homeDirectory: tempHome.path,
+            includeSystemAppsInWhitelist: false
+        )
+
+        let foundIDs = Set(orphans.map(\.bundleIdentifier))
+        #expect(!foundIDs.contains(activeID))
+        #expect(foundIDs.contains(removedID))
+        #expect(orphans.count == 1)
+    }
+
+    @Test func applyOrphanTrashOutcomesUpdatesInPlaceWithoutDroppingFailedItems() {
+        let containerItem = AppRemnantItem(
+            name: "com.adobe.accmac.ACCFinderSync",
+            path: "/Users/demo/Library/Containers/com.adobe.accmac.ACCFinderSync",
+            category: .containers,
+            sizeBytes: 2_000_000,
+            isDirectory: true,
+            isSystemScope: false
+        )
+        let cacheItem = AppRemnantItem(
+            name: "com.adobe.accmac.ACCFinderSync",
+            path: "/Users/demo/Library/Caches/com.adobe.accmac.ACCFinderSync",
+            category: .caches,
+            sizeBytes: 500_000,
+            isDirectory: true,
+            isSystemScope: false
+        )
+        let staleItem = AppRemnantItem(
+            name: "com.adobe.accmac.ACCFinderSync.plist",
+            path: "/Users/demo/Library/Preferences/com.adobe.accmac.ACCFinderSync.plist",
+            category: .preferences,
+            sizeBytes: 4_096,
+            isDirectory: false,
+            isSystemScope: false
+        )
+        let otherGroup = OrphanRemnantGroup(
+            bundleIdentifier: "com.other.orphan",
+            displayName: "Other",
+            items: [
+                AppRemnantItem(
+                    name: "com.other.orphan",
+                    path: "/Users/demo/Library/Caches/com.other.orphan",
+                    category: .caches,
+                    sizeBytes: 100_000,
+                    isDirectory: true,
+                    isSystemScope: false
+                )
+            ]
+        )
+        let targetGroup = OrphanRemnantGroup(
+            bundleIdentifier: "com.adobe.accmac.ACCFinderSync",
+            displayName: "ACCFinderSync",
+            items: [containerItem, cacheItem, staleItem]
+        )
+
+        // 部分失败：容器权限不足保留在原位，成功与已不存在项就地移除
+        let partial = AppUninstallerService.applyOrphanTrashOutcomes(
+            groupID: targetGroup.id,
+            in: [targetGroup, otherGroup],
+            outcomes: [
+                containerItem.path: .permissionDenied(path: containerItem.path, message: "Operation not permitted"),
+                cacheItem.path: .succeeded(detailZh: "已移至废纸篓", detailEn: "Moved to Trash"),
+                staleItem.path: .notFound(path: staleItem.path)
+            ]
+        )
+        #expect(partial.updatedGroups.count == 2)
+        #expect(partial.updatedGroups[0].items == [containerItem])
+        #expect(partial.report?.removedCount == 2)
+        #expect(partial.report?.freedBytes == 500_000)
+        #expect(partial.report?.failedItems.count == 1)
+        #expect(partial.report?.hasContainerPermissionFailure == true)
+
+        // 全部成功：整组移除，不影响其他分组
+        let full = AppUninstallerService.applyOrphanTrashOutcomes(
+            groupID: otherGroup.id,
+            in: partial.updatedGroups,
+            outcomes: [
+                otherGroup.items[0].path: .succeeded(detailZh: "已移至废纸篓", detailEn: "Moved to Trash")
+            ]
+        )
+        #expect(full.updatedGroups.count == 1)
+        #expect(full.updatedGroups[0].id == targetGroup.id)
+        #expect(full.report?.failedItems.isEmpty == true)
+        #expect(full.report?.removedCount == 1)
+    }
+
+    @Test func classifyTrashErrorInspectsUnderlyingErrors() {
+        let permUnderlying = NSError(domain: NSPOSIXErrorDomain, code: Int(EPERM), userInfo: nil)
+        let wrappedPerm = NSError(
+            domain: NSCocoaErrorDomain,
+            code: NSFileWriteUnknownError,
+            userInfo: [
+                NSLocalizedDescriptionKey: "Failed to move item",
+                NSUnderlyingErrorKey: permUnderlying
+            ]
+        )
+        let permOutcome = StorageActionService.classifyTrashError(wrappedPerm, path: "/Users/demo/Library/Containers/com.test.app")
+        if case .permissionDenied = permOutcome {
+            // expected
+        } else {
+            Issue.record("Expected .permissionDenied, got \(permOutcome)")
+        }
+
+        let busyUnderlying = NSError(domain: NSPOSIXErrorDomain, code: Int(EBUSY), userInfo: nil)
+        let wrappedBusy = NSError(
+            domain: NSCocoaErrorDomain,
+            code: NSFileWriteUnknownError,
+            userInfo: [
+                NSLocalizedDescriptionKey: "Resource busy",
+                NSUnderlyingErrorKey: busyUnderlying
+            ]
+        )
+        let busyOutcome = StorageActionService.classifyTrashError(wrappedBusy, path: "/Users/demo/Library/Caches/com.test.app")
+        if case .busyOrLocked = busyOutcome {
+            // expected
+        } else {
+            Issue.record("Expected .busyOrLocked, got \(busyOutcome)")
+        }
+
+        let finderBusy = NSError(domain: NSOSStatusErrorDomain, code: -47, userInfo: [NSLocalizedDescriptionKey: "File is busy"])
+        let finderBusyOutcome = StorageActionService.classifyTrashError(finderBusy, path: "/Users/demo/Library/Caches/com.test.app")
+        if case .busyOrLocked = finderBusyOutcome {
+            // expected
+        } else {
+            Issue.record("Expected .busyOrLocked for fBsyErr, got \(finderBusyOutcome)")
+        }
+    }
 }
