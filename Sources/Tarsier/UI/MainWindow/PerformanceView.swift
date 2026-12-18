@@ -1491,44 +1491,33 @@ private struct PerformanceContent: View {
 
     private var networkDetail: some View {
         let net = monitor.network
-
-        return VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .center) {
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 8) {
-                        Text(L10n.t("网络", "Network"))
-                            .font(.system(size: 20, weight: .bold))
-                        Text(net.localizedPrimaryInterface)
-                            .font(.system(size: 13.5, weight: .medium))
-                            .foregroundStyle(.secondary)
-                    }
-                    HStack(spacing: 8) {
-                        infoChip("IPv4 \(net.primaryIPv4)", accent: TarsierPalette.network)
-                        if net.primaryIPv6 != "--" {
-                            infoChip("IPv6 \(net.primaryIPv6)", accent: .secondary)
-                        }
-                    }
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                Text(L10n.t("网络", "Network"))
+                    .font(.system(size: 20, weight: .bold))
+                Text(net.localizedPrimaryInterface)
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                if net.primaryIPv4 != "--" {
+                    infoChip(net.primaryIPv4, accent: TarsierPalette.network)
                 }
                 Spacer()
+                legendItem(color: TarsierPalette.network, label: L10n.t("下载", "Download"))
                 Text("↓ \(ByteFormat.speed(net.downBytesPerSec))")
-                    .font(.system(size: 22, weight: .bold).monospacedDigit())
+                    .font(.system(size: 20, weight: .bold).monospacedDigit())
                     .foregroundStyle(TarsierPalette.network)
+                legendItem(color: TarsierPalette.cpu, label: L10n.t("上传", "Upload"), dashed: true)
+                    .padding(.leading, 10)
+                Text("↑ \(ByteFormat.speed(net.upBytesPerSec))")
+                    .font(.system(size: 20, weight: .bold).monospacedDigit())
+                    .foregroundStyle(TarsierPalette.cpu)
             }
+            .font(.system(size: 12, weight: .medium))
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
+            .help(L10n.t("整机速率按 en 系列网卡汇总。", "System rates combine the en interfaces."))
 
-            // 下载 / 上传双折线图
             VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text(L10n.t("实时吞吐量 (MB/s)", "Live Throughput (MB/s)"))
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    HStack(spacing: 14) {
-                        legendItem(color: TarsierPalette.network, label: L10n.t("接收 ↓ \(ByteFormat.speed(net.downBytesPerSec))", "Recv ↓ \(ByteFormat.speed(net.downBytesPerSec))"))
-                        legendItem(color: TarsierPalette.cpu, label: L10n.t("发送 ↑ \(ByteFormat.speed(net.upBytesPerSec))", "Send ↑ \(ByteFormat.speed(net.upBytesPerSec))"), dashed: true)
-                    }
-                    .font(.system(size: 11).monospacedDigit())
-                }
-
                 SmoothWaveChart(
                     axis: charts.axis,
                     primary: charts.values { $0.netDown },
@@ -1548,32 +1537,32 @@ private struct PerformanceContent: View {
                     primaryLabel: L10n.t("下载", "Recv"),
                     secondaryLabel: L10n.t("上传", "Send")
                 )
-                .frame(height: 175)
-            }
-            .padding(14)
-            .tarsierGlassCard(cornerRadius: 12)
+                .frame(height: 120)
 
-            // 关键吞吐指标
-            LazyVGrid(columns: [
-                GridItem(.flexible(), spacing: 8),
-                GridItem(.flexible(), spacing: 8),
-                GridItem(.flexible(), spacing: 8)
-            ], spacing: 8) {
-                statTile(L10n.t("实时下载", "Download"), ByteFormat.speed(net.downBytesPerSec), TarsierPalette.network, help: L10n.t("全部活跃网卡汇总的实时下行速率", "Combined real-time download rate across active network interfaces"))
-                statTile(L10n.t("实时上传", "Upload"), ByteFormat.speed(net.upBytesPerSec), TarsierPalette.cpu, help: L10n.t("全部活跃网卡汇总的实时上行速率", "Combined real-time upload rate across active network interfaces"))
-                statTile(L10n.t("收 / 发包速率", "Packets In / Out"), String(format: "%.0f / %.0f pkt/s", net.packetsInPerSec, net.packetsOutPerSec), .primary, help: L10n.t("每秒接收与发送的网络数据包数量", "Incoming and outgoing network packets per second"))
-                statTile(L10n.t("本次开机累计下载", "Total Down (Boot)"), ByteFormat.memory(net.totalDownBytes), .primary, help: L10n.t("自本次系统启动以来累计下行流量", "Total downloaded bytes since boot"))
-                statTile(L10n.t("本次开机累计上传", "Total Up (Boot)"), ByteFormat.memory(net.totalUpBytes), .primary, help: L10n.t("自本次系统启动以来累计上行流量", "Total uploaded bytes since boot"))
-                statTile(L10n.t("活跃网络接口", "Active Interfaces"), L10n.t("\(net.interfaces.count) 个", "\(net.interfaces.count)"), .secondary, help: L10n.t("当前处于 UP 状态且具备流量的物理/虚拟网络接口数", "Number of active UP network interfaces"))
+                HStack(spacing: 10) {
+                    Text(L10n.t("本次开机累计", "Since boot")).foregroundStyle(.secondary)
+                    if let down = net.totalDownBytes, let up = net.totalUpBytes {
+                        Text("↓ \(ByteFormat.memory(down))　↑ \(ByteFormat.memory(up))")
+                    } else {
+                        Text(L10n.t("暂不可用", "Unavailable")).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Text(L10n.t("收包 / 发包", "Packets in / out")).foregroundStyle(.secondary)
+                    Text(verbatim: String(format: "%.0f / %.0f pkt/s", net.packetsInPerSec, net.packetsOutPerSec))
+                }
+                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
             }
-            .padding(14)
+            .padding(12)
             .tarsierGlassCard(cornerRadius: 12)
 
             // 活跃接口明细
             VStack(alignment: .leading, spacing: 8) {
-                Text(L10n.t("活跃网络适配器", "Active Network Adapters"))
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(.secondary)
+                Text(L10n.t("网络接口（\(net.interfaces.count)）", "Network Interfaces (\(net.interfaces.count))"))
+                    .font(.system(size: 13, weight: .semibold))
+                if net.interfaces.isEmpty {
+                    Text(L10n.t("未获取到活跃网络接口", "No active network interfaces reported"))
+                        .font(.system(size: 12)).foregroundStyle(.secondary)
+                }
                 ForEach(net.interfaces) { iface in
                     HStack(spacing: 12) {
                         VStack(alignment: .leading, spacing: 3) {
@@ -1612,12 +1601,17 @@ private struct PerformanceContent: View {
                         VStack(alignment: .trailing, spacing: 2) {
                             Text("↓ \(ByteFormat.speed(iface.downBytesPerSec)) · ↑ \(ByteFormat.speed(iface.upBytesPerSec))")
                                 .font(.system(size: 12, weight: .semibold).monospacedDigit())
-                            Text(L10n.t(
-                                "累计 ↓ \(ByteFormat.memoryCompact(iface.totalDownBytes)) · ↑ \(ByteFormat.memoryCompact(iface.totalUpBytes)) · \(String(format: "%.0f", iface.packetsInPerSec + iface.packetsOutPerSec)) pkt/s",
-                                "Total ↓ \(ByteFormat.memoryCompact(iface.totalDownBytes)) · ↑ \(ByteFormat.memoryCompact(iface.totalUpBytes)) · \(String(format: "%.0f", iface.packetsInPerSec + iface.packetsOutPerSec)) pkt/s"
-                            ))
-                                .font(.system(size: 10).monospacedDigit())
-                                .foregroundStyle(.tertiary)
+                            HStack(spacing: 5) {
+                                Text(L10n.t("累计", "Total"))
+                                if let down = iface.totalDownBytes, let up = iface.totalUpBytes {
+                                    Text("↓ \(ByteFormat.memoryCompact(down)) · ↑ \(ByteFormat.memoryCompact(up))")
+                                } else {
+                                    Text("—")
+                                }
+                                Text(verbatim: String(format: "· %.0f pkt/s", iface.packetsInPerSec + iface.packetsOutPerSec))
+                            }
+                            .font(.system(size: 10).monospacedDigit())
+                            .foregroundStyle(.secondary)
                         }
                     }
                     .padding(10)

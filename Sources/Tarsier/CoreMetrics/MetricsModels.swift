@@ -346,8 +346,8 @@ struct NetworkInterfaceStats: Identifiable, Sendable {
     var upBytesPerSec: Double
     var packetsInPerSec: Double = 0
     var packetsOutPerSec: Double = 0
-    var totalDownBytes: UInt64
-    var totalUpBytes: UInt64
+    var totalDownBytes: UInt64?
+    var totalUpBytes: UInt64?
     var isUp: Bool
 
     @MainActor
@@ -361,8 +361,8 @@ struct NetworkMetrics: Sendable {
     var upBytesPerSec: Double = 0
     var packetsInPerSec: Double = 0
     var packetsOutPerSec: Double = 0
-    var totalDownBytes: UInt64 = 0
-    var totalUpBytes: UInt64 = 0
+    var totalDownBytes: UInt64?
+    var totalUpBytes: UInt64?
     var primaryInterfaceName: String = "en0"
     var primaryInterface: String = "en0"
     var primaryIPv4: String = "--"

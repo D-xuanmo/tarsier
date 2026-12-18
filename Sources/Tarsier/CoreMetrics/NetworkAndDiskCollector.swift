@@ -56,7 +56,17 @@ enum NVMeSMARTParser {
 }
 
 final class NetworkAndDiskCollector {
-    private var prevNetBytes: [String: (down: UInt64, up: UInt64, pktsIn: UInt64, pktsOut: UInt64)] = [:]
+    private struct Link {
+        let index: UInt16
+        let isUp: Bool
+        let full: if_data64?
+        let basic: if_data
+        var down: UInt64 { full?.ifi_ibytes ?? UInt64(basic.ifi_ibytes) }
+        var up: UInt64 { full?.ifi_obytes ?? UInt64(basic.ifi_obytes) }
+        var pktsIn: UInt64 { full?.ifi_ipackets ?? UInt64(basic.ifi_ipackets) }
+        var pktsOut: UInt64 { full?.ifi_opackets ?? UInt64(basic.ifi_opackets) }
+    }
+    private var previousLinks: [String: Link] = [:]
     private var prevNetTimestamp: TimeInterval = 0
 
     private var prevDiskRead: UInt64 = 0
@@ -81,6 +91,28 @@ final class NetworkAndDiskCollector {
         set { volumeCollector.onImportantCapacityUpdated = newValue }
     }
 
+    // getifaddrs 的 if_data 字节计数每 4 GiB 回绕。批量读取 IFMIB 的 64 位计数，按接口名关联地址。
+    private static func linkCounters() -> [String: if_data64] {
+        var mib: [Int32] = [CTL_NET, PF_LINK, NETLINK_GENERIC, IFMIB_IFALLDATA, 0, IFDATA_GENERAL]
+        let stride = MemoryLayout<ifmibdata>.stride
+        var size = 0
+        guard sysctl(&mib, 6, nil, &size, nil, 0) == 0, size > 0, size.isMultiple(of: stride) else { return [:] }
+        var data = [ifmibdata](repeating: ifmibdata(), count: size / stride)
+        guard sysctl(&mib, 6, &data, &size, nil, 0) == 0 else { return [:] }
+        return linkCounters(from: data.prefix(size / stride))
+    }
+
+    static func linkCounters(from records: ArraySlice<ifmibdata>) -> [String: if_data64] {
+        var result: [String: if_data64] = [:]
+        for record in records {
+            let name = withUnsafeBytes(of: record.ifmd_name) {
+                String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self)
+            }
+            if !name.isEmpty { result[name] = record.ifmd_data }
+        }
+        return result
+    }
+
     func collectNetwork() -> NetworkMetrics {
         let now = Date().timeIntervalSinceReferenceDate
         var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
@@ -91,7 +123,8 @@ final class NetworkAndDiskCollector {
 
         var ipv4Map: [String: String] = [:]
         var ipv6Map: [String: String] = [:]
-        var dataMap: [String: (down: UInt64, up: UInt64, pktsIn: UInt64, pktsOut: UInt64, mtu: UInt32, baud: UInt64, isUp: Bool)] = [:]
+        let counters = Self.linkCounters()
+        var dataMap: [String: Link] = [:]
 
         var cursor: UnsafeMutablePointer<ifaddrs>? = first
         while let addr = cursor {
@@ -117,17 +150,9 @@ final class NetworkAndDiskCollector {
                         }
                     }
                 } else if family == UInt8(AF_LINK), let rawData = addr.pointee.ifa_data {
-                    let ifData = rawData.assumingMemoryBound(to: if_data.self).pointee
-                    let prev = dataMap[name] ?? (0, 0, 0, 0, 0, 0, false)
-                    dataMap[name] = (
-                        down: prev.down + UInt64(ifData.ifi_ibytes),
-                        up: prev.up + UInt64(ifData.ifi_obytes),
-                        pktsIn: prev.pktsIn + UInt64(ifData.ifi_ipackets),
-                        pktsOut: prev.pktsOut + UInt64(ifData.ifi_opackets),
-                        mtu: max(prev.mtu, UInt32(ifData.ifi_mtu)),
-                        baud: max(prev.baud, UInt64(ifData.ifi_baudrate)),
-                        isUp: prev.isUp || isUp
-                    )
+                    let index = UnsafeRawPointer(sa).assumingMemoryBound(to: sockaddr_dl.self).pointee.sdl_index
+                    dataMap[name] = Link(index: index, isUp: isUp, full: counters[name],
+                                         basic: rawData.assumingMemoryBound(to: if_data.self).pointee)
                 }
             }
             cursor = addr.pointee.ifa_next
@@ -140,6 +165,7 @@ final class NetworkAndDiskCollector {
         var totalPktsOutRate = 0.0
         var totalDownCum: UInt64 = 0
         var totalUpCum: UInt64 = 0
+        var completeTotals = true
         var interfaces: [NetworkInterfaceStats] = []
 
         for (name, stats) in dataMap {
@@ -152,14 +178,14 @@ final class NetworkAndDiskCollector {
             var upRate = 0.0
             var pktsInRate = 0.0
             var pktsOutRate = 0.0
-            if prevNetTimestamp > 0, let prev = prevNetBytes[name] {
+            // 64 位读数不可用时仅保留短间隔速率。切换计数来源或接口重建后重新建立基线。
+            if prevNetTimestamp > 0, let prev = previousLinks[name], prev.index == stats.index,
+               (prev.full == nil) == (stats.full == nil) {
                 if stats.down >= prev.down { downRate = Double(stats.down - prev.down) / dt }
                 if stats.up >= prev.up { upRate = Double(stats.up - prev.up) / dt }
                 if stats.pktsIn >= prev.pktsIn { pktsInRate = Double(stats.pktsIn - prev.pktsIn) / dt }
                 if stats.pktsOut >= prev.pktsOut { pktsOutRate = Double(stats.pktsOut - prev.pktsOut) / dt }
             }
-            prevNetBytes[name] = (stats.down, stats.up, stats.pktsIn, stats.pktsOut)
-
             if name.hasPrefix("en") {
                 totalDownRate += downRate
                 totalUpRate += upRate
@@ -167,6 +193,7 @@ final class NetworkAndDiskCollector {
                 totalPktsOutRate += pktsOutRate
                 totalDownCum += stats.down
                 totalUpCum += stats.up
+                if stats.full == nil { completeTotals = false }
             }
 
             if stats.isUp && (ip != "--" || stats.down > 0 || stats.up > 0) {
@@ -175,18 +202,19 @@ final class NetworkAndDiskCollector {
                     displayName: Self.friendlyInterfaceName(name),
                     ipv4: ip,
                     ipv6: ip6,
-                    mtu: stats.mtu,
-                    linkSpeedMbps: stats.baud / 1_000_000,
+                    mtu: stats.basic.ifi_mtu,
+                    linkSpeedMbps: (stats.full?.ifi_baudrate ?? UInt64(stats.basic.ifi_baudrate)) / 1_000_000,
                     downBytesPerSec: downRate,
                     upBytesPerSec: upRate,
                     packetsInPerSec: pktsInRate,
                     packetsOutPerSec: pktsOutRate,
-                    totalDownBytes: stats.down,
-                    totalUpBytes: stats.up,
+                    totalDownBytes: stats.full?.ifi_ibytes,
+                    totalUpBytes: stats.full?.ifi_obytes,
                     isUp: stats.isUp
                 ))
             }
         }
+        previousLinks = dataMap
         prevNetTimestamp = now
 
         interfaces.sort { a, b in
@@ -200,8 +228,8 @@ final class NetworkAndDiskCollector {
             upBytesPerSec: totalUpRate,
             packetsInPerSec: totalPktsInRate,
             packetsOutPerSec: totalPktsOutRate,
-            totalDownBytes: totalDownCum,
-            totalUpBytes: totalUpCum,
+            totalDownBytes: completeTotals ? totalDownCum : nil,
+            totalUpBytes: completeTotals ? totalUpCum : nil,
             primaryInterfaceName: primary?.name ?? "en0",
             primaryInterface: primary?.displayName ?? "en0",
             primaryIPv4: primary?.ipv4 ?? "--",
