@@ -5,6 +5,11 @@ enum SystemConnectionTable {
     struct Traffic: Sendable, Equatable {
         let received: UInt64
         let sent: UInt64
+
+        func change(since start: Traffic) -> Traffic? {
+            guard received >= start.received, sent >= start.sent else { return nil }
+            return Traffic(received: received - start.received, sent: sent - start.sent)
+        }
     }
 
     struct Snapshot: Sendable {
@@ -14,10 +19,30 @@ enum SystemConnectionTable {
         var counters: [Traffic?] = []
 
         var transfer: Traffic? {
-            guard counters.count == 2, let start = counters[0], let end = counters[1],
-                  end.received >= start.received, end.sent >= start.sent else { return nil }
-            return Traffic(received: end.received - start.received, sent: end.sent - start.sent)
+            guard counters.count == 2, let start = counters[0] else { return nil }
+            return counters[1]?.change(since: start)
         }
+    }
+
+    // 进程名可能含空格、点或逗号。先从右侧剥离流量列及可选的空 state 列，再取最后一个 .PID。
+    static func processRow(_ line: Substring, traffic: Bool) -> (pid: Int32, name: String, counters: Traffic?)? {
+        guard line.last == ",", !line.contains("<->") else { return nil }
+        var label = line.dropLast()
+        var counters: Traffic?
+        if traffic {
+            guard let sent = label.lastIndex(of: ","),
+                  let received = label[..<sent].lastIndex(of: ",") else { return nil }
+            if let down = UInt64(label[label.index(after: received)..<sent]),
+               let up = UInt64(label[label.index(after: sent)...]) {
+                counters = Traffic(received: down, sent: up)
+            }
+            label = label[..<received]
+        }
+        if label.last == "," { label = label.dropLast() }
+        guard let dot = label.lastIndex(of: "."),
+              let pid = Int32(label[label.index(after: dot)...]), pid >= 0 else { return nil }
+        let name = String(label[..<dot])
+        return (pid, name.isEmpty ? "PID \(pid)" : name, counters)
     }
 
     static func read(processNames: [Int32: String], onlyPID: Int32?) throws -> Snapshot {
@@ -63,33 +88,13 @@ enum SystemConnectionTable {
                 snapshot.incomplete = true
                 continue
             }
-            // 进程名可以包含空格、点或逗号，从行尾解析最后一个 .PID。
             let kind = line.prefix(while: { !$0.isWhitespace })
             let unknownFamilySocket = kind == "tcp?" || kind == "udp?" || kind == "quic?"
             let ipv6 = kind == "tcp6" || kind == "udp6" || kind == "quic6"
             let ipv4 = kind == "tcp4" || kind == "udp4" || kind == "quic4"
             guard (ipv4 || ipv6 || unknownFamilySocket) && line.contains("<->") else {
                 owner = nil
-                var row = line
-                var counters: Traffic?
-                if !snapshot.counters.isEmpty {
-                    // 从右侧剥离 bytes_out、bytes_in，保留名称中的逗号和空的 state 列。
-                    guard row.last == "," else { snapshot.incomplete = true; continue }
-                    row = row.dropLast()
-                    guard let sent = row.lastIndex(of: ","),
-                          let received = row[..<sent].lastIndex(of: ",") else {
-                        snapshot.incomplete = true
-                        continue
-                    }
-                    if let down = UInt64(row[row.index(after: received)..<sent]),
-                       let up = UInt64(row[row.index(after: sent)...]) {
-                        counters = Traffic(received: down, sent: up)
-                    }
-                    row = row[...received]
-                }
-                let label = row.dropLast(row.hasSuffix(",,") ? 2 : 1)
-                guard !line.contains("<->"), line.hasSuffix(","), let dot = label.lastIndex(of: "."),
-                      let pid = Int32(label[label.index(after: dot)...]), pid >= 0 else {
+                guard let (pid, parsedName, counters) = processRow(line, traffic: !snapshot.counters.isEmpty) else {
                     snapshot.incomplete = true
                     continue
                 }
@@ -101,8 +106,7 @@ enum SystemConnectionTable {
                 if let name = processNames[pid] {
                     owner = (pid, name)
                 } else if processNames.isEmpty {
-                    let parsedName = String(label[..<dot])
-                    owner = (pid, parsedName.isEmpty ? "PID \(pid)" : parsedName)
+                    owner = (pid, parsedName)
                 }
                 continue
             }

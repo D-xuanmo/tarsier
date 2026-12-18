@@ -1555,6 +1555,8 @@ private struct PerformanceContent: View {
             .padding(12)
             .tarsierGlassCard(cornerRadius: 12)
 
+            AppNetworkRankingCard(monitor: monitor, interval: monitor.isMainWindowVisible ? settings.refreshInterval : nil)
+
             // 活跃接口明细
             VStack(alignment: .leading, spacing: 8) {
                 Text(L10n.t("网络接口（\(net.interfaces.count)）", "Network Interfaces (\(net.interfaces.count))"))
@@ -3265,7 +3267,7 @@ private struct AppEnergyRankingCard: View {
 /// - 悬停状态完全局部化（仅重绘进出两行，不触发整页/排序/其他行刷新）；
 /// - 遵循 `Equatable` 且按最终显示精度比较，数值未变动的静默行在 2 秒刷新时直接跳过 `body`；
 /// - 固定行高 32pt，配合 `LazyVStack` 实现零抖动虚拟化滚动；
-/// - 去掉逐行 `Canvas`，改用纯 GPU 变换的 `EnergyShareBar`。
+/// - 去掉逐行 `Canvas`，改用纯 GPU 变换的 `MetricShareBar`。
 private struct AppEnergyRowView: View, Equatable {
     let groupKey: String
     let appName: String
@@ -3431,7 +3433,7 @@ private struct AppEnergyRowView: View, Equatable {
             .clipped()
 
             HStack(spacing: 6) {
-                EnergyShareBar(share: shareRatio, tint: barTint)
+                MetricShareBar(share: shareRatio, tint: barTint)
 
                 Text(verbatim: shareText)
                     .font(.system(size: 10.5, weight: .medium).monospacedDigit())
@@ -3513,7 +3515,7 @@ private struct AppEnergyRowView: View, Equatable {
 }
 
 /// 零 Canvas 的轻量级占比进度条（纯 GPU scaleEffect，适合百行级虚拟化列表）
-private struct EnergyShareBar: View, Equatable {
+struct MetricShareBar: View, Equatable {
     let share: Double
     let tint: Color
 
@@ -3534,7 +3536,7 @@ private struct EnergyShareBar: View, Equatable {
 }
 
 /// 缓存优先 + 后台异步光栅化的应用图标视图，避免展开全部或快速滚动时阻塞主线程
-private struct AsyncAppIconView: View {
+struct AsyncAppIconView: View {
     let monitor: SystemMonitor
     let bundlePath: String?
     let executablePath: String

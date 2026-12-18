@@ -87,6 +87,15 @@ struct MemoryRegion: Sendable, Equatable {
 
 enum DiagnosisToolError: Error {
     case unavailable, timedOut, outputLimit, invalidOutput
+
+    @MainActor var localizedReason: String {
+        switch self {
+        case .unavailable: return L10n.t("工具执行失败或权限不足", "Tool failed or access was denied")
+        case .timedOut: return L10n.t("采样超时", "Sampling timed out")
+        case .outputLimit: return L10n.t("报告超过大小限制", "Output exceeded the size limit")
+        case .invalidOutput: return L10n.t("无法解析系统报告", "Unrecognized system report")
+        }
+    }
 }
 
 enum DiagnosisTools {

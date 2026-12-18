@@ -340,14 +340,7 @@ struct DiagnosisReportView: View {
     }
 
     private func toolError(_ tool: String, _ error: DiagnosisToolError) -> some View {
-        let reason: String
-        switch error {
-        case .unavailable: reason = L10n.t("工具执行失败或权限不足", "Tool failed or access was denied")
-        case .timedOut: reason = L10n.t("采样超时", "Sampling timed out")
-        case .outputLimit: reason = L10n.t("报告超过大小限制", "Output exceeded the size limit")
-        case .invalidOutput: reason = L10n.t("无法解析系统报告", "Unrecognized system report")
-        }
-        return Text(verbatim: "\(tool) · \(reason)").foregroundStyle(TarsierPalette.warning)
+        Text(verbatim: "\(tool) · \(error.localizedReason)").foregroundStyle(TarsierPalette.warning)
     }
 
     private func metric(_ title: String, _ value: String, _ tint: Color) -> some View {

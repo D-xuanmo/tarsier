@@ -406,7 +406,7 @@ final class SystemMonitor: ObservableObject {
     }
 
     // Visibility state (used to throttle/skip off-screen heavy collectors)
-    private var isMainWindowVisible: Bool = false
+    @Published private(set) var isMainWindowVisible = false
     private var isPopoverVisible: Bool = false
     private var popoverTab: PopoverTab = .procs
 
