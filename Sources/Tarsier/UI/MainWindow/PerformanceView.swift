@@ -1517,45 +1517,8 @@ private struct PerformanceContent: View {
             .minimumScaleFactor(0.8)
             .help(L10n.t("整机速率按 en 系列网卡汇总。", "System rates combine the en interfaces."))
 
-            VStack(alignment: .leading, spacing: 8) {
-                SmoothWaveChart(
-                    axis: charts.axis,
-                    primary: charts.values { $0.netDown },
-                    secondary: charts.values { $0.details?.netUp },
-                    primaryColor: TarsierPalette.network,
-                    secondaryColor: TarsierPalette.cpu,
-                    maxValue: 0,
-                    showGrid: true,
-                    showVerticalGrid: true,
-                    showBorder: true,
-                    showScaleLabels: true,
-                    secondaryDashed: true,
-                    showEndpointDot: true,
-                    lineWidth: 1.75,
-                    unitLabel: "MB/s",
-                    enableHoverTooltip: true,
-                    primaryLabel: L10n.t("下载", "Recv"),
-                    secondaryLabel: L10n.t("上传", "Send")
-                )
-                .frame(height: 120)
-
-                HStack(spacing: 10) {
-                    Text(L10n.t("本次开机累计", "Since boot")).foregroundStyle(.secondary)
-                    if let down = net.totalDownBytes, let up = net.totalUpBytes {
-                        Text("↓ \(ByteFormat.memory(down))　↑ \(ByteFormat.memory(up))")
-                    } else {
-                        Text(L10n.t("暂不可用", "Unavailable")).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Text(L10n.t("收包 / 发包", "Packets in / out")).foregroundStyle(.secondary)
-                    Text(verbatim: String(format: "%.0f / %.0f pkt/s", net.packetsInPerSec, net.packetsOutPerSec))
-                }
-                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
-            }
-            .padding(12)
-            .tarsierGlassCard(cornerRadius: 12)
-
-            AppNetworkRankingCard(monitor: monitor, interval: monitor.isMainWindowVisible ? settings.refreshInterval : nil)
+            NetworkOverview(monitor: monitor, charts: charts,
+                            interval: monitor.isMainWindowVisible ? settings.refreshInterval : nil)
 
             // 活跃接口明细
             VStack(alignment: .leading, spacing: 8) {
@@ -3008,6 +2971,68 @@ private struct PerformanceContent: View {
 
     private func formatUptime(_ seconds: TimeInterval) -> String {
         UptimeFormat.formatted(seconds)
+    }
+}
+
+// MARK: - Network Overview
+
+struct NetworkOverview: View {
+    let monitor: SystemMonitor
+    let charts: PerformanceChartData
+    let interval: TimeInterval?
+
+    var body: some View {
+        AdaptiveCardGridLayout(minCardWidth: 380) {
+            networkTrend
+            AppNetworkRankingCard(monitor: monitor, interval: interval)
+        }
+    }
+
+    private var networkTrend: some View {
+        let net = monitor.network
+        return VStack(alignment: .leading, spacing: 8) {
+            SmoothWaveChart(
+                axis: charts.axis,
+                primary: charts.values { $0.netDown },
+                secondary: charts.values { $0.details?.netUp },
+                primaryColor: TarsierPalette.network,
+                secondaryColor: TarsierPalette.cpu,
+                maxValue: 0,
+                showGrid: true,
+                showVerticalGrid: true,
+                showBorder: true,
+                showScaleLabels: true,
+                secondaryDashed: true,
+                showEndpointDot: true,
+                lineWidth: 1.75,
+                unitLabel: "MB/s",
+                enableHoverTooltip: true,
+                primaryLabel: L10n.t("下载", "Recv"),
+                secondaryLabel: L10n.t("上传", "Send")
+            )
+
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(L10n.t("本次开机累计", "Since boot")).foregroundStyle(.secondary)
+                    if let down = net.totalDownBytes, let up = net.totalUpBytes {
+                        Text("↓ \(ByteFormat.memory(down))　↑ \(ByteFormat.memory(up))")
+                    } else {
+                        Text(L10n.t("暂不可用", "Unavailable")).foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                VStack(alignment: .trailing, spacing: 3) {
+                    Text(L10n.t("收包 / 发包", "Packets in / out")).foregroundStyle(.secondary)
+                    Text(verbatim: String(format: "%.0f / %.0f pkt/s", net.packetsInPerSec, net.packetsOutPerSec))
+                }
+            }
+            .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
+        }
+        .padding(12)
+        .frame(height: AppNetworkRankingCard.height)
+        .tarsierGlassCard(cornerRadius: 12)
     }
 }
 

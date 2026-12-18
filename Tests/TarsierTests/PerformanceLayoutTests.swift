@@ -32,6 +32,20 @@ struct PerformanceLayoutTests {
         #expect(measure(grid, width: .infinity) == CGSize(width: 330, height: 20))
     }
 
+    @Test func networkOverviewFitsFiveRowsBesideChartAtMinimumAndDefaultWidths() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let monitor = SystemMonitor(historyStore: HistoryStore(dbURL: dir.appendingPathComponent("history.sqlite")))
+        let overview = NetworkOverview(monitor: monitor, charts: monitor.performanceHistory.chart(for: .fiveMinutes),
+                                       interval: nil)
+
+        // 减去侧边栏、分隔线和两侧内边距后，两张卡片仍应在同一排。
+        for width: CGFloat in [835, 1115] {
+            #expect(measure(overview, width: width) == CGSize(width: width, height: 38 + 28 + 5 * 36))
+        }
+    }
+
     @Test func splitRowHandlesMaximumWidthAndStacksWhenNarrow() {
         let row = EqualHeightSplitRow(trailingWidth: 310, spacing: 12) {
             Color.red.frame(height: 20)
