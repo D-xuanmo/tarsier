@@ -124,6 +124,11 @@ struct DiskTreemapTile: Identifiable, Equatable {
     let subTiles: [DiskTreemapSubTile]
 }
 
+/// 下钻分栏共享的布局尺寸：保证左侧列表工具条与右侧画布标题栏等高，分隔线对齐
+enum DiskDrillDownLayout {
+    static let paneToolbarHeight: CGFloat = 44
+}
+
 enum DiskSpaceLayoutEngine {
     static let aggregateOtherID = "__tarsier_other_aggregate__"
 
@@ -837,7 +842,7 @@ struct DiskSpaceVisualizationPanel: View {
             )
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 9)
+        .frame(height: DiskDrillDownLayout.paneToolbarHeight)
     }
 
     private var headerTitle: String {

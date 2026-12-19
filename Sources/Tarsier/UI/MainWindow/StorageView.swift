@@ -1133,7 +1133,7 @@ struct StorageView: View {
                 .help(L10n.t("排序方式", "Sort order"))
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 9)
+            .frame(height: DiskDrillDownLayout.paneToolbarHeight)
 
             Rectangle().fill(TarsierPalette.hairline).frame(height: 1)
 
