@@ -367,4 +367,251 @@ struct MenuBarStatusTests {
         #expect(img.isTemplate)
         #expect(img.size.width > 0)
     }
+
+    @MainActor
+    @Test func pureCoreGraphicsMenuBarRendersAllItemsAndMatchesTemplateRules() throws {
+        func renderOpaquePixelCount(_ image: NSImage, appearanceName: NSAppearance.Name) throws -> Int {
+            let appearance = try #require(NSAppearance(named: appearanceName))
+            let rep = try #require(NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: max(1, Int(image.size.width * 2)),
+                pixelsHigh: max(1, Int(image.size.height * 2)),
+                bitsPerSample: 8,
+                samplesPerPixel: 4,
+                hasAlpha: true,
+                isPlanar: false,
+                colorSpaceName: .deviceRGB,
+                bytesPerRow: 0,
+                bitsPerPixel: 0
+            ))
+            rep.size = image.size
+            appearance.performAsCurrentDrawingAppearance {
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+                image.draw(in: NSRect(origin: .zero, size: image.size))
+                NSGraphicsContext.restoreGraphicsState()
+            }
+            let data = try #require(rep.bitmapData)
+            var opaque = 0
+            for y in 0..<rep.pixelsHigh {
+                for x in 0..<rep.pixelsWide {
+                    if data[y * rep.bytesPerRow + x * 4 + 3] >= 128 {
+                        opaque += 1
+                    }
+                }
+            }
+            return opaque
+        }
+
+        let renderer = MenuBarImageRenderer()
+        renderer.readings = MenuBarReadings(
+            showIcon: true,
+            sparkline: [10, 35, 55, 42, 78, 60],
+            cpu: MenuBarMetricFormat.cpu(34),
+            temperature: MenuBarTemperatureView(celsius: 58),
+            memory: MenuBarMetricFormat.memory(UInt64(18.5 * 1_073_741_824)),
+            network: MenuBarMetricFormat.network(upBytesPerSec: 120 * 1024, downBytesPerSec: 3.4 * 1_048_576),
+            battery: MenuBarMetricFormat.battery(82),
+            batterySymbol: TarsierSymbols.batterySymbol(percentage: 82, isCharging: false),
+            power: MenuBarMetricFormat.power(19.2),
+            fans: [FanSensorMetrics(index: 0, currentRPM: 1850), FanSensorMetrics(index: 1, currentRPM: 1920)]
+        )
+        let baseWidth = ceil(max(MenuBarLayout.minimumItemLength, renderer.contentWidth + MenuBarLayout.horizontalPadding * 2))
+        #expect(baseWidth > 100)
+
+        let templateImg = renderer.makeImage(canvasWidth: baseWidth)
+        #expect(templateImg.isTemplate)
+        #expect(try renderOpaquePixelCount(templateImg, appearanceName: .aqua) > 100)
+
+        // 眨眼与视线偏移不改变总宽度且能正常绘制
+        renderer.pose = TarsierEyeAnimator.Pose(blinkProgress: 0.95, gazeX: 0.8, gazeY: -0.2, pupilRadius: 2.8, catchlightStrength: 0.8)
+        let blinkWidth = ceil(max(MenuBarLayout.minimumItemLength, renderer.contentWidth + MenuBarLayout.horizontalPadding * 2))
+        #expect(blinkWidth == baseWidth)
+        let blinkImg = renderer.makeImage(canvasWidth: blinkWidth)
+        #expect(blinkImg.isTemplate)
+        #expect(try renderOpaquePixelCount(blinkImg, appearanceName: .aqua) > 50)
+
+        // 彩色模式（高温 + 手动风扇 + 能效建议点）
+        renderer.readings = MenuBarReadings(
+            showIcon: true,
+            sparkline: [20, 60, 90],
+            cpu: MenuBarMetricFormat.cpu(88),
+            temperature: MenuBarTemperatureView(celsius: 84),
+            memory: MenuBarMetricFormat.memory(UInt64(24.0 * 1_073_741_824)),
+            network: MenuBarMetricFormat.network(upBytesPerSec: 25 * 1024, downBytesPerSec: 1.2 * 1_048_576),
+            battery: MenuBarMetricFormat.battery(60),
+            power: MenuBarMetricFormat.power(42.5),
+            fans: [FanSensorMetrics(index: 0, currentRPM: 4200, controlMode: .manual), FanSensorMetrics(index: 1, currentRPM: 4300)]
+        )
+        renderer.hasSuggestion = true
+        let coloredWidth = ceil(max(MenuBarLayout.minimumItemLength, renderer.contentWidth + MenuBarLayout.horizontalPadding * 2))
+        let coloredImg = renderer.makeImage(canvasWidth: coloredWidth)
+        #expect(!coloredImg.isTemplate)
+        #expect(try renderOpaquePixelCount(coloredImg, appearanceName: .darkAqua) > 100)
+        #expect(try renderOpaquePixelCount(coloredImg, appearanceName: .aqua) > 100)
+    }
+
+    @MainActor
+    @Test func menuBarRendererReusesCachedStripsAcrossEyePoseFrames() throws {
+        func drawImage(_ image: NSImage, appearanceName: NSAppearance.Name) throws {
+            let appearance = try #require(NSAppearance(named: appearanceName))
+            let rep = try #require(NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: max(1, Int(image.size.width * 2)),
+                pixelsHigh: max(1, Int(image.size.height * 2)),
+                bitsPerSample: 8,
+                samplesPerPixel: 4,
+                hasAlpha: true,
+                isPlanar: false,
+                colorSpaceName: .deviceRGB,
+                bytesPerRow: 0,
+                bitsPerPixel: 0
+            ))
+            rep.size = image.size
+            appearance.performAsCurrentDrawingAppearance {
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+                image.draw(in: NSRect(origin: .zero, size: image.size))
+                NSGraphicsContext.restoreGraphicsState()
+            }
+        }
+
+        let order: [MenuBarDisplayItem] = [.cpu, .icon, .battery, .power, .temp, .memory, .network, .sparkline, .fan]
+        let renderer = MenuBarImageRenderer()
+        renderer.readings = MenuBarReadings(
+            showIcon: true,
+            cpu: "24%",
+            temperature: MenuBarTemperatureView(celsius: 58),
+            battery: "80%",
+            power: "18.4W",
+            itemOrder: order
+        )
+        let width = ceil(max(MenuBarLayout.minimumItemLength, renderer.contentWidth + MenuBarLayout.horizontalPadding * 2))
+
+        let poses: [TarsierEyeAnimator.Pose] = [
+            TarsierEyeAnimator.Pose(blinkProgress: 0.0, gazeX: 0.0, gazeY: 0.0, pupilRadius: 2.5, catchlightStrength: 1.0),
+            TarsierEyeAnimator.Pose(blinkProgress: 0.4, gazeX: 0.3, gazeY: -0.1, pupilRadius: 2.6, catchlightStrength: 0.9),
+            TarsierEyeAnimator.Pose(blinkProgress: 0.95, gazeX: 0.8, gazeY: -0.2, pupilRadius: 2.8, catchlightStrength: 0.8),
+            TarsierEyeAnimator.Pose(blinkProgress: 0.5, gazeX: -0.6, gazeY: 0.2, pupilRadius: 2.4, catchlightStrength: 1.0),
+            TarsierEyeAnimator.Pose(blinkProgress: 0.0, gazeX: -0.2, gazeY: 0.1, pupilRadius: 2.7, catchlightStrength: 1.0)
+        ]
+
+        // 模板模式下左右两条指标位图只光栅化一次，5 帧眨眼/视线动画全程复用
+        for pose in poses {
+            renderer.pose = pose
+            let img = renderer.makeImage(canvasWidth: width)
+            #expect(img.isTemplate)
+            #expect(img.size.width == width)
+        }
+        #expect(renderer.stripRasterizeCountForTesting == 2)
+
+        // 指标变更后旧缓存失效，重新光栅化新条带
+        renderer.readings = MenuBarReadings(
+            showIcon: true,
+            cpu: "35%",
+            temperature: MenuBarTemperatureView(celsius: 58),
+            battery: "80%",
+            power: "18.4W",
+            itemOrder: order
+        )
+        let updatedWidth = ceil(max(MenuBarLayout.minimumItemLength, renderer.contentWidth + MenuBarLayout.horizontalPadding * 2))
+        let updatedImg = renderer.makeImage(canvasWidth: updatedWidth)
+        #expect(updatedImg.isTemplate)
+        #expect(renderer.stripRasterizeCountForTesting == 2)
+
+        // 彩色模式按外观缓存：同一外观下多帧动画不重复光栅化，切换新外观才新增 2 条
+        renderer.readings = MenuBarReadings(
+            showIcon: true,
+            cpu: "35%",
+            temperature: MenuBarTemperatureView(celsius: 75),
+            battery: "80%",
+            power: "18.4W",
+            itemOrder: order
+        )
+        let coloredWidth = ceil(max(MenuBarLayout.minimumItemLength, renderer.contentWidth + MenuBarLayout.horizontalPadding * 2))
+        for pose in poses.prefix(3) {
+            renderer.pose = pose
+            let img = renderer.makeImage(canvasWidth: coloredWidth)
+            #expect(!img.isTemplate)
+            try drawImage(img, appearanceName: .darkAqua)
+        }
+        #expect(renderer.stripRasterizeCountForTesting == 2)
+
+        // 首次在浅色外观下绘制同一张彩色图，新增 2 条浅色位图缓存
+        let lastColoredImg = renderer.makeImage(canvasWidth: coloredWidth)
+        try drawImage(lastColoredImg, appearanceName: .aqua)
+        #expect(renderer.stripRasterizeCountForTesting == 4)
+        // 再次绘制浅色与深色均命中缓存
+        try drawImage(lastColoredImg, appearanceName: .aqua)
+        try drawImage(lastColoredImg, appearanceName: .darkAqua)
+        #expect(renderer.stripRasterizeCountForTesting == 4)
+    }
+
+    @MainActor
+    @Test func coloredDarkMenuBarIconsRenderPureWhiteWithoutGrayCast() throws {
+        let renderer = MenuBarImageRenderer()
+        renderer.readings = MenuBarReadings(
+            showIcon: true,
+            battery: "80%",
+            batterySymbol: "battery.75percent",
+            power: "18.4W"
+        )
+        renderer.hasSuggestion = true
+        let width = ceil(max(MenuBarLayout.minimumItemLength, renderer.contentWidth + MenuBarLayout.horizontalPadding * 2))
+        let image = renderer.makeImage(canvasWidth: width)
+        #expect(!image.isTemplate)
+
+        let appearance = try #require(NSAppearance(named: .darkAqua))
+        let rep = try #require(NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: max(1, Int(width * 2)),
+            pixelsHigh: max(1, Int(image.size.height * 2)),
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ))
+        rep.size = image.size
+        appearance.performAsCurrentDrawingAppearance {
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+            image.draw(in: NSRect(origin: .zero, size: image.size))
+            NSGraphicsContext.restoreGraphicsState()
+        }
+
+        let data = try #require(rep.bitmapData)
+        let startX = Int(Double(rep.pixelsWide) * 0.45)
+        var translucentIconPixels = 0
+        var checkedNeutralPixels = 0
+        var minUnpremulLuma = 255.0
+
+        for y in 0..<rep.pixelsHigh {
+            for x in startX..<rep.pixelsWide {
+                let offset = y * rep.bytesPerRow + x * 4
+                let r = Int(data[offset])
+                let g = Int(data[offset + 1])
+                let b = Int(data[offset + 2])
+                let a = Int(data[offset + 3])
+                guard a >= 128 else { continue }
+                guard max(r, g, b) - min(r, g, b) <= 3 else { continue }
+
+                let ur = Double(r) * 255.0 / Double(a)
+                let ug = Double(g) * 255.0 / Double(a)
+                let ub = Double(b) * 255.0 / Double(a)
+                let luma = 0.299 * ur + 0.587 * ug + 0.114 * ub
+                if luma < minUnpremulLuma { minUnpremulLuma = luma }
+                checkedNeutralPixels += 1
+                if a >= 150 && a <= 210 {
+                    translucentIconPixels += 1
+                }
+            }
+        }
+
+        #expect(checkedNeutralPixels > 50)
+        #expect(minUnpremulLuma > 245.0)
+        #expect(translucentIconPixels > 5)
+    }
 }

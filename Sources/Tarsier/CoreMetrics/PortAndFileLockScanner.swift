@@ -3,15 +3,19 @@ import Darwin
 
 final class PortAndFileLockScanner {
 
-    func scanConnections(forPid pid: Int32, processName: String) -> PortScanResult {
-        scanConnections(targets: [(pid, processName)], onlyPID: pid)
+    func scanConnections(forPid pid: Int32, processName: String, allowSystemTableFallback: Bool = true) -> PortScanResult {
+        scanConnections(targets: [(pid, processName)], onlyPID: pid, allowSystemTableFallback: allowSystemTableFallback)
     }
 
     func scanConnections(processes: [ProcessItem]) -> PortScanResult {
-        scanConnections(targets: processes.map { ($0.pid, $0.name) }, onlyPID: nil)
+        scanConnections(targets: processes.map { ($0.pid, $0.name) }, onlyPID: nil, allowSystemTableFallback: true)
     }
 
-    private func scanConnections(targets: [(pid: Int32, name: String)], onlyPID: Int32?) -> PortScanResult {
+    private func scanConnections(
+        targets: [(pid: Int32, name: String)],
+        onlyPID: Int32?,
+        allowSystemTableFallback: Bool
+    ) -> PortScanResult {
         var results: [PortConnection] = []
         var incomplete: [Int32: String] = [:]
         for target in targets {
@@ -22,7 +26,7 @@ final class PortAndFileLockScanner {
 
         // 可完整读取的进程无需二次采样，尤其避免每次打开普通进程详情都启动 nettop。
         var tableUnavailable = false
-        if !incomplete.isEmpty || targets.isEmpty {
+        if allowSystemTableFallback && (!incomplete.isEmpty || targets.isEmpty) {
             do {
                 let table = try SystemConnectionTable.read(processNames: incomplete, onlyPID: onlyPID)
                 results += table.connections

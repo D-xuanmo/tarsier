@@ -44,8 +44,16 @@ final class ProcessCollector {
             isDirectOuter = rawPath != nil && rawPath == bundlePath
             name = app.localizedName ?? bundlePath.map(ProcessCollector.appName(fromBundlePath:))
         }
+
+        init(architecture: ProcessArchitecture, bundlePath: String?, name: String?, isDirectOuter: Bool) {
+            self.architecture = architecture
+            self.bundlePath = bundlePath
+            self.name = name
+            self.isDirectOuter = isDirectOuter
+        }
     }
 
+    private let runningAppsProvider: @Sendable () -> [Int32: RunningAppInfo]
     private var prevSamples: [Int32: PrevSample] = [:]
     private var metaCache: [Int32: StaticMeta] = [:]
     private var uidNameCache: [UInt32: String] = [:]
@@ -55,25 +63,137 @@ final class ProcessCollector {
         return info
     }()
 
+    final class RunningApplicationCache: @unchecked Sendable {
+        static let shared = RunningApplicationCache()
+
+        private let lock = NSLock()
+        private let bootstrap: @Sendable () -> [Int32: RunningAppInfo]
+        private let registerWorkspaceObservers: Bool
+        private var didBootstrap = false
+        private var appsByPid: [Int32: RunningAppInfo] = [:]
+        private var observers: [NSObjectProtocol] = []
+
+        init(
+            bootstrap: @escaping @Sendable () -> [Int32: RunningAppInfo] = { ProcessCollector.fetchAllRunningApps() },
+            registerWorkspaceObservers: Bool = true
+        ) {
+            self.bootstrap = bootstrap
+            self.registerWorkspaceObservers = registerWorkspaceObservers
+        }
+
+        deinit {
+            let center = NSWorkspace.shared.notificationCenter
+            for observer in observers {
+                center.removeObserver(observer)
+            }
+        }
+
+        func snapshot() -> [Int32: RunningAppInfo] {
+            lock.lock()
+            if didBootstrap {
+                let current = appsByPid
+                lock.unlock()
+                return current
+            }
+            lock.unlock()
+
+            let initial = bootstrap()
+            var shouldRegister = false
+
+            lock.lock()
+            if !didBootstrap {
+                appsByPid = initial.merging(appsByPid) { _, eventEntry in eventEntry }
+                didBootstrap = true
+                shouldRegister = registerWorkspaceObservers
+            }
+            let current = appsByPid
+            lock.unlock()
+
+            if shouldRegister {
+                let center = NSWorkspace.shared.notificationCenter
+                let launchObserver = center.addObserver(
+                    forName: NSWorkspace.didLaunchApplicationNotification,
+                    object: nil,
+                    queue: nil
+                ) { [weak self] notification in
+                    guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+                    self?.recordLaunch(pid: app.processIdentifier, info: RunningAppInfo(app))
+                }
+                let terminateObserver = center.addObserver(
+                    forName: NSWorkspace.didTerminateApplicationNotification,
+                    object: nil,
+                    queue: nil
+                ) { [weak self] notification in
+                    guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+                    self?.recordTermination(pid: app.processIdentifier)
+                }
+                lock.lock()
+                observers.append(contentsOf: [launchObserver, terminateObserver])
+                lock.unlock()
+            }
+            return current
+        }
+
+        func recordLaunch(pid: Int32, info: RunningAppInfo) {
+            guard pid > 0 else { return }
+            lock.lock()
+            appsByPid[pid] = info
+            lock.unlock()
+        }
+
+        func recordTermination(pid: Int32) {
+            lock.lock()
+            appsByPid.removeValue(forKey: pid)
+            lock.unlock()
+        }
+    }
+
+    init(runningAppsProvider: @escaping @Sendable () -> [Int32: RunningAppInfo] = { ProcessCollector.defaultRunningApps() }) {
+        self.runningAppsProvider = runningAppsProvider
+    }
+
+    private static func fetchAllRunningApps() -> [Int32: RunningAppInfo] {
+        var result: [Int32: RunningAppInfo] = [:]
+        let apps = NSWorkspace.shared.runningApplications
+        result.reserveCapacity(apps.count)
+        for app in apps {
+            result[app.processIdentifier] = RunningAppInfo(app)
+        }
+        return result
+    }
+
+    private static func defaultRunningApps() -> [Int32: RunningAppInfo] {
+        RunningApplicationCache.shared.snapshot()
+    }
+
+    private static func listKernelProcesses() -> ([kinfo_proc], Int) {
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL]
+        let stride = MemoryLayout<kinfo_proc>.stride
+        for attempt in 0..<4 {
+            var bufSize: Int = 0
+            guard sysctl(&mib, 3, nil, &bufSize, nil, 0) == 0, bufSize > 0 else { return ([], 0) }
+            let capacity = (bufSize / stride) + (128 << attempt)
+            var kprocs = [kinfo_proc](repeating: kinfo_proc(), count: capacity)
+            var actualSize = capacity * stride
+            errno = 0
+            if sysctl(&mib, 3, &kprocs, &actualSize, nil, 0) == 0 {
+                guard actualSize > 0 else { return ([], 0) }
+                return (kprocs, actualSize / stride)
+            }
+            if errno != ENOMEM { return ([], 0) }
+        }
+        return ([], 0)
+    }
+
     static func nanoseconds(_ ticks: UInt64) -> UInt64 {
         ticks * UInt64(timebase.numer) / max(1, UInt64(timebase.denom))
     }
 
     func collectProcesses(includeInspectorDetails: Bool = true) -> [ProcessItem] {
-        let now = Date().timeIntervalSinceReferenceDate
-
         // 使用 sysctl(KERN_PROC_ALL) 一次性获取全机全部进程（含系统/root 进程、启动时间、Rosetta 标志），
-        // 避免 proc_listallpids 误把返回个数当字节数导致丢失大量进程的问题。
-        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL]
-        var bufSize: Int = 0
-        guard sysctl(&mib, 3, nil, &bufSize, nil, 0) == 0, bufSize > 0 else { return [] }
-
-        let stride = MemoryLayout<kinfo_proc>.stride
-        let capacity = (bufSize / stride) + 64
-        var kprocs = [kinfo_proc](repeating: kinfo_proc(), count: capacity)
-        var actualSize = capacity * stride
-        guard sysctl(&mib, 3, &kprocs, &actualSize, nil, 0) == 0, actualSize > 0 else { return [] }
-        let procCount = actualSize / stride
+        // 避免 proc_listallpids 误把返回个数当字节数导致丢失大量进程的问题，并在 ENOMEM 时动态扩容重试。
+        let (kprocs, procCount) = Self.listKernelProcesses()
+        guard procCount > 0 else { return [] }
 
         var nextSamples: [Int32: PrevSample] = [:]
         nextSamples.reserveCapacity(procCount)
@@ -82,28 +202,28 @@ final class ProcessCollector {
         var results: [ProcessItem] = []
         results.reserveCapacity(procCount)
 
-        // 首次采集批量读取，之后只向 LaunchServices 查询新增或复用的 PID。
+        // 若存在未缓存或启动时间变化的新进程，最多向 LaunchServices 批量查询一次 runningApplications，
+        // 避免在进程频繁创建/销毁时逐 PID 同步 IPC 造成采集卡死。
         // 先收集宿主名称，以便排在宿主前面的 Helper 也能使用同一个本地化名称。
-        var runningAppByPid: [Int32: RunningAppInfo] = [:]
         var localizedNameByBundlePath: [String: String] = [:]
-        if metaCache.isEmpty {
-            for app in NSWorkspace.shared.runningApplications {
-                runningAppByPid[app.processIdentifier] = RunningAppInfo(app)
-            }
-        } else {
+        var hasUncachedProcess = metaCache.isEmpty
+        if !metaCache.isEmpty {
             for process in kprocs.prefix(procCount) {
                 let pid = process.kp_proc.p_pid
                 if let cached = metaCache[pid], cached.matches(process) {
                     if cached.isMainAppProcess, let bundle = cached.bundlePath {
                         localizedNameByBundlePath[bundle] = cached.appName
                     }
-                } else if pid > 0, let app = NSRunningApplication(processIdentifier: pid) {
-                    runningAppByPid[pid] = RunningAppInfo(app)
+                } else if pid > 0 {
+                    hasUncachedProcess = true
                 }
             }
         }
+        let runningAppByPid = hasUncachedProcess ? runningAppsProvider() : [:]
         for info in runningAppByPid.values where info.isDirectOuter {
-            if let bundle = info.bundlePath { localizedNameByBundlePath[bundle] = info.name }
+            if let bundle = info.bundlePath, let name = info.name {
+                localizedNameByBundlePath[bundle] = name
+            }
         }
 
         let pathBufferSize = Int(MAXPATHLEN) * 4 // PROC_PIDPATHINFO_MAXSIZE = 4096
@@ -130,6 +250,7 @@ final class ProcessCollector {
             let needTask = includeInspectorDetails || cached == nil || rusageRet != 0 || rusage.ri_phys_footprint == 0
             var taskAll = proc_taskallinfo()
             let hasTaskAll = needTask && proc_pidinfo(pid, PROC_PIDTASKALLINFO, 0, &taskAll, taskAllSize) == taskAllSize
+            let sampleTime = Date().timeIntervalSinceReferenceDate
 
             // 静态元数据按 (pid, startTime) 缓存，避免每秒重复 proc_pidpath / 字符串解析
             let meta: StaticMeta
@@ -258,7 +379,7 @@ final class ProcessCollector {
             var wakeupsPerSec = 0.0
             if !isRestricted {
                 if let prev = prevSamples[pid], prev.startSec == startSec && prev.startUsec == startUsec {
-                    let dt = max(0.1, now - prev.timestamp)
+                    let dt = max(0.1, sampleTime - prev.timestamp)
                     if cpuTimeNs >= prev.cpuTimeNs {
                         let deltaNs = Double(cpuTimeNs - prev.cpuTimeNs)
                         cpuPct = (deltaNs / (dt * 1_000_000_000.0)) * 100.0
@@ -285,7 +406,7 @@ final class ProcessCollector {
                     diskWrite: diskWrite,
                     totalEnergyNj: totalEnergyNj,
                     interruptWakeups: interruptWakeups,
-                    timestamp: now
+                    timestamp: sampleTime
                 )
             }
 
@@ -458,16 +579,8 @@ final class ProcessCollector {
         baselinePids: Set<Int32>
     ) -> [RespawnedProcessMatch] {
         guard !exitedTargets.isEmpty else { return [] }
-        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL]
-        var bufSize: Int = 0
-        guard sysctl(&mib, 3, nil, &bufSize, nil, 0) == 0, bufSize > 0 else { return [] }
-
-        let stride = MemoryLayout<kinfo_proc>.stride
-        let capacity = (bufSize / stride) + 64
-        var kprocs = [kinfo_proc](repeating: kinfo_proc(), count: capacity)
-        var actualSize = capacity * stride
-        guard sysctl(&mib, 3, &kprocs, &actualSize, nil, 0) == 0, actualSize > 0 else { return [] }
-        let procCount = actualSize / stride
+        let (kprocs, procCount) = Self.listKernelProcesses()
+        guard procCount > 0 else { return [] }
 
         let exitedStartKeysByPid: [Int32: UInt64] = Dictionary(
             uniqueKeysWithValues: exitedTargets.map { ($0.pid, $0.startTimeKey) }

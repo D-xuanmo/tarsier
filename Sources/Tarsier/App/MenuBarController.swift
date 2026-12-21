@@ -87,6 +87,7 @@ final class MenuBarController: NSObject {
     }
 
     private func handlePoseUpdate(_ pose: TarsierEyeAnimator.Pose) {
+        guard pose != renderer.pose else { return }
         renderer.pose = pose
         guard renderer.readings.showIcon else { return }
         let desired = ceil(max(MenuBarLayout.minimumItemLength, renderer.contentWidth + MenuBarLayout.horizontalPadding * 2))
@@ -216,115 +217,532 @@ struct MenuBarWidthStabilizer {
     }
 }
 
-/// 通过 `NSStatusBarButton.image` 原生链路渲染状态栏内容：
+/// 通过 `NSStatusBarButton.image` 原生链路与纯 CoreGraphics / AppKit 渲染状态栏内容：
+/// - 彻底绕开 SwiftUI `ImageRenderer` / Metal / RenderBox，降低后台常驻 CPU 与内存占用；
 /// - 纯单色态输出 `isTemplate = true` 模板图，交由系统接管深浅色与多屏非活跃变暗；
-/// - 带彩色点缀（高温下划线 / 手动风扇 / 建议绿点）时输出按当前绘制外观自适应的动态图。
-/// 读数图片与眼睛动画分别缓存，眼睛每帧只重绘自身。
+/// - 带彩色点缀（高温下划线 / 手动风扇 / 建议绿点）时在绘制回调内按当前外观惰性绘制单张图。
 @MainActor
 final class MenuBarImageRenderer {
+    private struct SymbolKey: Hashable, Sendable {
+        let name: String
+        let pointSize: CGFloat
+        let weightRaw: CGFloat
+    }
+
+    private enum TintKind: Hashable, Sendable {
+        case templateIcon
+        case templateSecondaryIcon
+        case lightPrimaryIcon
+        case darkPrimaryIcon
+        case lightSecondaryIcon
+        case darkSecondaryIcon
+        case lightWarning
+        case darkWarning
+
+        var color: NSColor {
+            switch self {
+            case .templateIcon:
+                return NSColor.black.withAlphaComponent(MenuBarLayout.metricIconOpacity)
+            case .templateSecondaryIcon:
+                return NSColor.black.withAlphaComponent(0.5)
+            case .lightPrimaryIcon:
+                return NSColor.black.withAlphaComponent(MenuBarLayout.metricIconOpacity)
+            case .darkPrimaryIcon:
+                return NSColor.white.withAlphaComponent(MenuBarLayout.metricIconOpacity)
+            case .lightSecondaryIcon:
+                return NSColor.black.withAlphaComponent(0.5)
+            case .darkSecondaryIcon:
+                return NSColor.white.withAlphaComponent(0.55)
+            case .lightWarning:
+                return NSColor(red: 0.82, green: 0.42, blue: 0.04, alpha: 1.0)
+            case .darkWarning:
+                return NSColor(red: 1.00, green: 0.72, blue: 0.30, alpha: 1.0)
+            }
+        }
+    }
+
+    private struct TintedSymbolKey: Hashable, Sendable {
+        let symbol: SymbolKey
+        let tint: TintKind
+    }
+
+    private enum StripSide: Hashable, Sendable {
+        case leading
+        case trailing
+    }
+
+    private enum StripAppearance: Hashable, Sendable {
+        case template
+        case light
+        case dark
+    }
+
+    private struct StripKey: Hashable, Sendable {
+        let side: StripSide
+        let appearance: StripAppearance
+        let height: CGFloat
+    }
+
+    private struct StripPalette {
+        let textColor: NSColor
+        let iconTint: TintKind
+        let secondaryIconTint: TintKind
+        let warningTint: TintKind
+        let warningColor: NSColor
+        let dangerColor: NSColor
+        let isTemplate: Bool
+
+        init(_ appearance: StripAppearance) {
+            switch appearance {
+            case .template:
+                textColor = .black
+                iconTint = .templateIcon
+                secondaryIconTint = .templateSecondaryIcon
+                warningTint = .templateIcon
+                warningColor = .black
+                dangerColor = .black
+                isTemplate = true
+            case .dark:
+                textColor = .white
+                iconTint = .darkPrimaryIcon
+                secondaryIconTint = .darkSecondaryIcon
+                warningTint = .darkWarning
+                warningColor = TintKind.darkWarning.color
+                dangerColor = NSColor(red: 1.00, green: 0.54, blue: 0.52, alpha: 1.0)
+                isTemplate = false
+            case .light:
+                textColor = .black
+                iconTint = .lightPrimaryIcon
+                secondaryIconTint = .lightSecondaryIcon
+                warningTint = .lightWarning
+                warningColor = TintKind.lightWarning.color
+                dangerColor = NSColor(red: 0.83, green: 0.17, blue: 0.17, alpha: 1.0)
+                isTemplate = false
+            }
+        }
+    }
+
+    private enum MeasuredItem: Sendable {
+        case sparkline(values: [Double], width: CGFloat, height: CGFloat)
+        case scalar(symbol: SymbolKey, spacing: CGFloat, text: String, textSize: CGSize, underline: MenuBarTemperatureLevel?)
+        case stackedNetwork(upArrow: SymbolKey, downArrow: SymbolKey, upload: String, uploadSize: CGSize, download: String, downloadSize: CGSize, width: CGFloat, height: CGFloat)
+        case stackedFans(symbol: SymbolKey, anyRunning: Bool, hasManual: Bool, line1: String, line1Size: CGSize, line1Manual: Bool, line2: String, line2Size: CGSize, line2Manual: Bool, line2IsUnit: Bool, width: CGFloat, height: CGFloat)
+
+        var width: CGFloat {
+            switch self {
+            case .sparkline(_, let width, _):
+                return width
+            case .scalar(let symbol, let spacing, _, let textSize, _):
+                return MenuBarImageRenderer.symbolSize(for: symbol).width + spacing + textSize.width
+            case .stackedNetwork(_, _, _, _, _, _, let width, _):
+                return width
+            case .stackedFans(_, _, _, _, _, _, _, _, _, _, let width, _):
+                return width
+            }
+        }
+
+        var height: CGFloat {
+            switch self {
+            case .sparkline(_, _, let height):
+                return height
+            case .scalar(let symbol, _, _, let textSize, _):
+                return max(MenuBarImageRenderer.symbolSize(for: symbol).height, textSize.height)
+            case .stackedNetwork(_, _, _, _, _, _, _, let height):
+                return height
+            case .stackedFans(_, _, _, _, _, _, _, _, _, _, _, let height):
+                return height
+            }
+        }
+    }
+
+    private struct MeasuredGroup: Sendable {
+        let items: [MeasuredItem]
+        let width: CGFloat
+        let height: CGFloat
+    }
+
+    /// 缓存已光栅化的左/右指标位图条，避免 24 FPS 眼睛动画帧重复排版文字与重绘 SF Symbol。
+    private final class StripCache: @unchecked Sendable {
+        static let horizontalBleed: CGFloat = 1
+
+        let leading: MeasuredGroup
+        let trailing: MeasuredGroup
+
+        private let lock = NSLock()
+        private var strips: [StripKey: NSImage] = [:]
+        private var _rasterizeCount: Int = 0
+
+        init(leading: MeasuredGroup, trailing: MeasuredGroup) {
+            self.leading = leading
+            self.trailing = trailing
+        }
+
+        var rasterizeCount: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return _rasterizeCount
+        }
+
+        func stripImage(side: StripSide, appearance: StripAppearance, canvasHeight: CGFloat) -> NSImage? {
+            let group = side == .leading ? leading : trailing
+            guard !group.items.isEmpty, group.width > 0 else { return nil }
+
+            let key = StripKey(side: side, appearance: appearance, height: canvasHeight)
+            lock.lock()
+            if let cached = strips[key] {
+                lock.unlock()
+                return cached
+            }
+            lock.unlock()
+
+            let palette = StripPalette(appearance)
+            let size = NSSize(width: group.width + Self.horizontalBleed * 2, height: canvasHeight)
+            guard let rendered = MenuBarImageRenderer.rasterizeFlipped(size: size, draw: { cg, rect in
+                MenuBarImageRenderer.drawGroup(
+                    group,
+                    atX: Self.horizontalBleed,
+                    midY: rect.midY,
+                    in: cg,
+                    palette: palette
+                )
+            }) else {
+                return nil
+            }
+
+            lock.lock()
+            if let existing = strips[key] {
+                lock.unlock()
+                return existing
+            }
+            strips[key] = rendered
+            _rasterizeCount += 1
+            lock.unlock()
+            return rendered
+        }
+    }
+
+    nonisolated(unsafe) private static let metricFont = NSFont.monospacedDigitSystemFont(ofSize: MenuBarLayout.metricFontSize, weight: .regular)
+    nonisolated(unsafe) private static let networkFont = NSFont.monospacedDigitSystemFont(ofSize: MenuBarLayout.networkFontSize, weight: .medium)
+    nonisolated(unsafe) private static let fanRPMFont = NSFont.monospacedDigitSystemFont(ofSize: MenuBarLayout.fanRPMFontSize, weight: .medium)
+    nonisolated(unsafe) private static let fanUnitFont = NSFont.systemFont(ofSize: MenuBarLayout.fanUnitFontSize, weight: .regular)
+
+    nonisolated(unsafe) private static var baseSymbolCache: [SymbolKey: NSImage] = [:]
+    nonisolated(unsafe) private static var tintedSymbolCache: [TintedSymbolKey: NSImage] = [:]
+    nonisolated private static let symbolCacheLock = NSLock()
+
     var readings = MenuBarReadings() {
         didSet {
-            templateLeadingLabel = nil
-            templateTrailingLabel = nil
-            coloredLeadingLabels.removeAll(keepingCapacity: true)
-            coloredTrailingLabels.removeAll(keepingCapacity: true)
+            cachedLeading = nil
+            cachedTrailing = nil
+            stripCache = nil
         }
     }
-    var pose = TarsierEyeAnimator.Pose() {
-        didSet {
-            templateEye = nil
-            coloredEyes.removeAll(keepingCapacity: true)
-        }
-    }
+    var pose = TarsierEyeAnimator.Pose()
     var hasSuggestion = false
 
-    private var templateLeadingLabel: NSImage?
-    private var templateTrailingLabel: NSImage?
-    private var templateEye: NSImage?
-    private var coloredLeadingLabels: [ColorScheme: NSImage] = [:]
-    private var coloredTrailingLabels: [ColorScheme: NSImage] = [:]
-    private var coloredEyes: [ColorScheme: NSImage] = [:]
+    private var cachedLeading: MeasuredGroup?
+    private var cachedTrailing: MeasuredGroup?
+    private var stripCache: StripCache?
     private var eyeWidth: CGFloat { MenuBarLayout.iconSize.width }
+
+    var stripRasterizeCountForTesting: Int {
+        stripCache?.rasterizeCount ?? 0
+    }
 
     var usesColorAccents: Bool {
         readings.hasColorAccent || hasSuggestion
     }
 
-    private func render(_ view: some View, scheme: ColorScheme) -> NSImage? {
-        let renderer = ImageRenderer(content: view.environment(\.colorScheme, scheme))
-        renderer.scale = 2
-        return renderer.nsImage
-    }
-
-    private func templateLeadingLabelImage() -> NSImage? {
-        let items = readings.leadingMetricItems
-        guard !items.isEmpty else { return nil }
-        if let image = templateLeadingLabel { return image }
-        let image = render(MenuBarStatusLabelView(readings: readings, items: items, isTemplate: true).padding(.vertical, 2), scheme: .light)
-        templateLeadingLabel = image
-        return image
-    }
-
-    private func templateTrailingLabelImage() -> NSImage? {
-        let items = readings.trailingMetricItems
-        guard !items.isEmpty else { return nil }
-        if let image = templateTrailingLabel { return image }
-        let image = render(MenuBarStatusLabelView(readings: readings, items: items, isTemplate: true).padding(.vertical, 2), scheme: .light)
-        templateTrailingLabel = image
-        return image
-    }
-
-    private func templateEyeImage() -> NSImage? {
-        guard readings.showIcon else { return nil }
-        if let image = templateEye { return image }
-        let image = render(TarsierMenuBarIcon(pose: pose, color: .black), scheme: .light)
-        templateEye = image
-        return image
-    }
-
-    private func coloredLeadingLabelImage(for scheme: ColorScheme) -> NSImage? {
-        let items = readings.leadingMetricItems
-        guard !items.isEmpty else { return nil }
-        if let image = coloredLeadingLabels[scheme] { return image }
-        let image = render(MenuBarStatusLabelView(readings: readings, items: items).padding(.vertical, 2), scheme: scheme)
-        coloredLeadingLabels[scheme] = image
-        return image
-    }
-
-    private func coloredTrailingLabelImage(for scheme: ColorScheme) -> NSImage? {
-        let items = readings.trailingMetricItems
-        guard !items.isEmpty else { return nil }
-        if let image = coloredTrailingLabels[scheme] { return image }
-        let image = render(MenuBarStatusLabelView(readings: readings, items: items).padding(.vertical, 2), scheme: scheme)
-        coloredTrailingLabels[scheme] = image
-        return image
-    }
-
-    private func coloredEyeImage(for scheme: ColorScheme) -> NSImage? {
-        guard readings.showIcon else { return nil }
-        if let image = coloredEyes[scheme] { return image }
-        let image = render(TarsierMenuBarIcon(pose: pose), scheme: scheme)
-        coloredEyes[scheme] = image
-        return image
-    }
-
-    private var leadingLabelWidth: CGFloat {
-        if usesColorAccents {
-            return coloredLeadingLabelImage(for: .light)?.size.width ?? 0
+    private nonisolated static func symbolImage(for key: SymbolKey) -> NSImage? {
+        symbolCacheLock.lock()
+        if let cached = baseSymbolCache[key] {
+            symbolCacheLock.unlock()
+            return cached
         }
-        return templateLeadingLabelImage()?.size.width ?? 0
+        symbolCacheLock.unlock()
+
+        let config = NSImage.SymbolConfiguration(pointSize: key.pointSize, weight: NSFont.Weight(rawValue: key.weightRaw))
+        guard let image = NSImage(systemSymbolName: key.name, accessibilityDescription: nil)?
+            .withSymbolConfiguration(config) else {
+            return nil
+        }
+
+        symbolCacheLock.lock()
+        baseSymbolCache[key] = image
+        symbolCacheLock.unlock()
+        return image
     }
 
-    private var trailingLabelWidth: CGFloat {
-        if usesColorAccents {
-            return coloredTrailingLabelImage(for: .light)?.size.width ?? 0
+    private nonisolated static func symbolSize(for key: SymbolKey) -> CGSize {
+        symbolImage(for: key)?.size ?? CGSize(width: key.pointSize, height: key.pointSize)
+    }
+
+    private nonisolated static func rasterizeFlipped(
+        size: NSSize,
+        scale: CGFloat = 2,
+        draw: (CGContext, NSRect) -> Void
+    ) -> NSImage? {
+        guard size.width > 0, size.height > 0 else { return nil }
+        let pxW = max(1, Int((size.width * scale).rounded(.up)))
+        let pxH = max(1, Int((size.height * scale).rounded(.up)))
+        let logicalSize = NSSize(width: CGFloat(pxW) / scale, height: CGFloat(pxH) / scale)
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        guard let cg = CGContext(
+            data: nil,
+            width: pxW,
+            height: pxH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            return nil
         }
-        return templateTrailingLabelImage()?.size.width ?? 0
+        cg.translateBy(x: 0, y: CGFloat(pxH))
+        cg.scaleBy(x: scale, y: -scale)
+
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: cg, flipped: true)
+        draw(cg, NSRect(origin: .zero, size: logicalSize))
+        NSGraphicsContext.restoreGraphicsState()
+
+        guard let cgImage = cg.makeImage() else { return nil }
+        let image = NSImage(cgImage: cgImage, size: logicalSize)
+        image.isTemplate = false
+        return image
+    }
+
+    private nonisolated static func tintedSymbol(for key: SymbolKey, tint: TintKind) -> NSImage? {
+        let cacheKey = TintedSymbolKey(symbol: key, tint: tint)
+        symbolCacheLock.lock()
+        if let cached = tintedSymbolCache[cacheKey] {
+            symbolCacheLock.unlock()
+            return cached
+        }
+        symbolCacheLock.unlock()
+
+        guard let base = symbolImage(for: key) else { return nil }
+        let size = base.size
+        guard size.width > 0, size.height > 0 else { return base }
+
+        let scale: CGFloat = 2
+        let pxW = max(1, Int((size.width * scale).rounded(.up)))
+        let pxH = max(1, Int((size.height * scale).rounded(.up)))
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        guard let cg = CGContext(
+            data: nil,
+            width: pxW,
+            height: pxH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            return base
+        }
+        cg.scaleBy(x: scale, y: scale)
+
+        let color = tint.color
+        let rect = NSRect(origin: .zero, size: size)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: cg, flipped: false)
+        base.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1.0)
+        color.setFill()
+        rect.fill(using: .sourceIn)
+        NSGraphicsContext.restoreGraphicsState()
+
+        guard let cgImage = cg.makeImage() else { return base }
+        let rendered = NSImage(cgImage: cgImage, size: size)
+        rendered.isTemplate = false
+
+        symbolCacheLock.lock()
+        tintedSymbolCache[cacheKey] = rendered
+        symbolCacheLock.unlock()
+        return rendered
+    }
+
+    private nonisolated static func measureText(_ text: String, font: NSFont, tracking: CGFloat) -> CGSize {
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .kern: tracking
+        ]
+        let size = (text as NSString).size(withAttributes: attrs)
+        return CGSize(width: ceil(size.width * 2) / 2, height: ceil(size.height * 2) / 2)
+    }
+
+    private func measureGroup(for displayItems: [MenuBarDisplayItem]) -> MeasuredGroup {
+        guard !displayItems.isEmpty else {
+            return MeasuredGroup(items: [], width: 0, height: 0)
+        }
+        var items: [MeasuredItem] = []
+        items.reserveCapacity(displayItems.count)
+        var totalWidth: CGFloat = 0
+        var maxHeight: CGFloat = 0
+
+        for item in displayItems {
+            let measured: MeasuredItem?
+            switch item {
+            case .icon:
+                measured = nil
+            case .sparkline:
+                if let values = readings.sparkline {
+                    measured = .sparkline(
+                        values: values,
+                        width: MenuBarLayout.sparklineSize.width,
+                        height: MenuBarLayout.sparklineSize.height
+                    )
+                } else {
+                    measured = nil
+                }
+            case .cpu:
+                if let cpu = readings.cpu {
+                    let sym = SymbolKey(name: "cpu", pointSize: MenuBarLayout.metricIconSize, weightRaw: NSFont.Weight.regular.rawValue)
+                    let size = Self.measureText(cpu, font: Self.metricFont, tracking: MenuBarLayout.textTracking)
+                    measured = .scalar(symbol: sym, spacing: MenuBarLayout.metricIconSpacing, text: cpu, textSize: size, underline: nil)
+                } else {
+                    measured = nil
+                }
+            case .temp:
+                if let temp = readings.temperature {
+                    let sym = SymbolKey(name: "thermometer.medium", pointSize: MenuBarLayout.metricIconSize, weightRaw: NSFont.Weight.regular.rawValue)
+                    let size = Self.measureText(temp.text, font: Self.metricFont, tracking: MenuBarLayout.textTracking)
+                    measured = .scalar(symbol: sym, spacing: MenuBarLayout.metricIconSpacing + 0.5, text: temp.text, textSize: size, underline: temp.indicatorLevel)
+                } else {
+                    measured = nil
+                }
+            case .memory:
+                if let mem = readings.memory {
+                    let sym = SymbolKey(name: "memorychip", pointSize: MenuBarLayout.metricIconSize, weightRaw: NSFont.Weight.regular.rawValue)
+                    let size = Self.measureText(mem, font: Self.metricFont, tracking: MenuBarLayout.textTracking)
+                    measured = .scalar(symbol: sym, spacing: MenuBarLayout.metricIconSpacing, text: mem, textSize: size, underline: nil)
+                } else {
+                    measured = nil
+                }
+            case .network:
+                if let net = readings.network {
+                    let upArrow = SymbolKey(name: "arrow.up", pointSize: MenuBarLayout.networkArrowSize, weightRaw: NSFont.Weight.semibold.rawValue)
+                    let downArrow = SymbolKey(name: "arrow.down", pointSize: MenuBarLayout.networkArrowSize, weightRaw: NSFont.Weight.semibold.rawValue)
+                    let upSize = Self.measureText(net.upload, font: Self.networkFont, tracking: MenuBarLayout.networkTextTracking)
+                    let downSize = Self.measureText(net.download, font: Self.networkFont, tracking: MenuBarLayout.networkTextTracking)
+                    let textW = max(upSize.width, downSize.width)
+                    let width = MenuBarLayout.networkArrowWidth + MenuBarLayout.networkSpacing + textW
+                    let height = max(16, upSize.height + downSize.height + MenuBarLayout.networkLineSpacing)
+                    measured = .stackedNetwork(
+                        upArrow: upArrow,
+                        downArrow: downArrow,
+                        upload: net.upload,
+                        uploadSize: upSize,
+                        download: net.download,
+                        downloadSize: downSize,
+                        width: width,
+                        height: height
+                    )
+                } else {
+                    measured = nil
+                }
+            case .battery:
+                if let bat = readings.battery {
+                    let sym = SymbolKey(
+                        name: readings.batterySymbol ?? TarsierSymbols.batteryLevel,
+                        pointSize: MenuBarLayout.batteryIconSize,
+                        weightRaw: NSFont.Weight.regular.rawValue
+                    )
+                    let size = Self.measureText(bat, font: Self.metricFont, tracking: MenuBarLayout.textTracking)
+                    measured = .scalar(symbol: sym, spacing: MenuBarLayout.metricIconSpacing, text: bat, textSize: size, underline: nil)
+                } else {
+                    measured = nil
+                }
+            case .power:
+                if let power = readings.power {
+                    let sym = SymbolKey(name: "bolt.fill", pointSize: MenuBarLayout.metricIconSize, weightRaw: NSFont.Weight.regular.rawValue)
+                    let size = Self.measureText(power, font: Self.metricFont, tracking: MenuBarLayout.textTracking)
+                    measured = .scalar(symbol: sym, spacing: MenuBarLayout.metricIconSpacing, text: power, textSize: size, underline: nil)
+                } else {
+                    measured = nil
+                }
+            case .fan:
+                if !readings.fans.isEmpty {
+                    let hasManual = readings.fans.contains(where: \.isManualMode)
+                    let anyRunning = readings.fans.contains { $0.currentRPM >= 50 }
+                    let sym = SymbolKey(
+                        name: anyRunning ? "fanblades.fill" : "fanblades",
+                        pointSize: MenuBarLayout.fanIconSize,
+                        weightRaw: NSFont.Weight.regular.rawValue
+                    )
+                    let line1 = String(Int(round(max(0, readings.fans[0].currentRPM))))
+                    let line1Size = Self.measureText(line1, font: Self.fanRPMFont, tracking: MenuBarLayout.fanTextTracking)
+                    let line2: String
+                    let line2Size: CGSize
+                    let line2Manual: Bool
+                    let line2IsUnit: Bool
+                    if readings.fans.count >= 2 {
+                        line2 = String(Int(round(max(0, readings.fans[1].currentRPM))))
+                        line2Size = Self.measureText(line2, font: Self.fanRPMFont, tracking: MenuBarLayout.fanTextTracking)
+                        line2Manual = readings.fans[1].isManualMode
+                        line2IsUnit = false
+                    } else {
+                        line2 = "RPM"
+                        line2Size = Self.measureText(line2, font: Self.fanUnitFont, tracking: MenuBarLayout.fanTextTracking)
+                        line2Manual = false
+                        line2IsUnit = true
+                    }
+                    let textW = max(line1Size.width, line2Size.width)
+                    let width = MenuBarLayout.fanIconWidth + MenuBarLayout.fanSpacing + textW
+                    let height = max(16, line1Size.height + line2Size.height + MenuBarLayout.fanLineSpacing)
+                    measured = .stackedFans(
+                        symbol: sym,
+                        anyRunning: anyRunning,
+                        hasManual: hasManual,
+                        line1: line1,
+                        line1Size: line1Size,
+                        line1Manual: readings.fans[0].isManualMode,
+                        line2: line2,
+                        line2Size: line2Size,
+                        line2Manual: line2Manual,
+                        line2IsUnit: line2IsUnit,
+                        width: width,
+                        height: height
+                    )
+                } else {
+                    measured = nil
+                }
+            }
+            if let measured {
+                if !items.isEmpty { totalWidth += MenuBarLayout.itemSpacing }
+                items.append(measured)
+                totalWidth += measured.width
+                maxHeight = max(maxHeight, measured.height)
+            }
+        }
+        return MeasuredGroup(items: items, width: totalWidth, height: maxHeight)
+    }
+
+    private var leadingGroup: MeasuredGroup {
+        if let cachedLeading { return cachedLeading }
+        let group = measureGroup(for: readings.leadingMetricItems)
+        cachedLeading = group
+        return group
+    }
+
+    private var trailingGroup: MeasuredGroup {
+        if let cachedTrailing { return cachedTrailing }
+        let group = measureGroup(for: readings.trailingMetricItems)
+        cachedTrailing = group
+        return group
+    }
+
+    private func currentStripCache() -> StripCache {
+        if let stripCache { return stripCache }
+        let cache = StripCache(leading: leadingGroup, trailing: trailingGroup)
+        stripCache = cache
+        return cache
     }
 
     var contentWidth: CGFloat {
-        let leadingW = leadingLabelWidth
-        let trailingW = trailingLabelWidth
+        let leadingW = leadingGroup.width
+        let trailingW = trailingGroup.width
         var total = leadingW + trailingW
         if readings.showIcon {
             total += eyeWidth
@@ -344,120 +762,277 @@ final class MenuBarImageRenderer {
 
     func eyeCenterX(in canvasWidth: CGFloat) -> CGFloat {
         let startX = contentOriginX(for: contentWidth, canvasWidth: canvasWidth)
-        let leadingW = leadingLabelWidth
+        let leadingW = leadingGroup.width
         let eyeOriginX = startX + (leadingW > 0 ? leadingW + MenuBarLayout.iconToLabelSpacing : 0)
         return eyeOriginX + eyeWidth * 0.5
     }
 
     func makeImage(canvasWidth: CGFloat) -> NSImage {
+        let cache = currentStripCache()
+        let leading = cache.leading
+        let trailing = cache.trailing
         let totalWidth = contentWidth
         let width = max(1, canvasWidth)
         let startX = contentOriginX(for: totalWidth, canvasWidth: width)
         let showIcon = readings.showIcon
         let eyeWidth = eyeWidth
-
-        if !usesColorAccents {
-            let eye = templateEyeImage()
-            let leadingLabel = templateLeadingLabelImage()
-            let trailingLabel = templateTrailingLabelImage()
-            let maxLabelH = max(leadingLabel?.size.height ?? 0, trailingLabel?.size.height ?? 0)
-            let height = max(MenuBarLayout.canvasHeight, ceil(max(eye?.size.height ?? 0, maxLabelH)))
-            let image = NSImage(size: NSSize(width: width, height: height), flipped: true) { dstRect in
-                Self.drawComponents(
-                    in: dstRect,
-                    startX: startX,
-                    showIcon: showIcon,
-                    eyeWidth: eyeWidth,
-                    leadingLabel: leadingLabel,
-                    eye: eye,
-                    trailingLabel: trailingLabel,
-                    hasSuggestion: false
-                )
-                return true
-            }
-            image.isTemplate = true
-            return image
-        }
-
-        let lightEye = coloredEyeImage(for: .light)
-        let darkEye = coloredEyeImage(for: .dark)
-        let lightLeading = coloredLeadingLabelImage(for: .light)
-        let darkLeading = coloredLeadingLabelImage(for: .dark)
-        let lightTrailing = coloredTrailingLabelImage(for: .light)
-        let darkTrailing = coloredTrailingLabelImage(for: .dark)
+        let pose = pose
+        let isTemplate = !usesColorAccents
         let hasSuggestion = hasSuggestion
-        let maxLabelH = max(lightLeading?.size.height ?? 0, lightTrailing?.size.height ?? 0)
-        let height = max(MenuBarLayout.canvasHeight, ceil(max(lightEye?.size.height ?? 0, maxLabelH)))
+        let maxContentH = max(
+            showIcon ? MenuBarLayout.iconSize.height : 0,
+            max(leading.height, trailing.height)
+        )
+        let height = max(MenuBarLayout.canvasHeight, ceil(maxContentH + 2))
+        let canvasSize = NSSize(width: width, height: height)
 
-        let image = NSImage(size: NSSize(width: width, height: height), flipped: true) { dstRect in
-            let isDark = NSAppearance.currentDrawing().bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            Self.drawComponents(
-                in: dstRect,
+        if isTemplate, let bitmap = Self.rasterizeFlipped(size: canvasSize, draw: { cg, dstRect in
+            Self.drawComposite(
+                in: cg,
+                dstRect: dstRect,
+                appearance: .template,
+                cache: cache,
                 startX: startX,
                 showIcon: showIcon,
                 eyeWidth: eyeWidth,
-                leadingLabel: isDark ? darkLeading : lightLeading,
-                eye: isDark ? darkEye : lightEye,
-                trailingLabel: isDark ? darkTrailing : lightTrailing,
+                pose: pose,
+                hasSuggestion: hasSuggestion
+            )
+        }) {
+            bitmap.isTemplate = true
+            return bitmap
+        }
+
+        let image = NSImage(size: canvasSize, flipped: true) { dstRect in
+            guard let cg = NSGraphicsContext.current?.cgContext else { return false }
+            let appearance: StripAppearance
+            if isTemplate {
+                appearance = .template
+            } else {
+                appearance = NSAppearance.currentDrawing().bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? .dark : .light
+            }
+            Self.drawComposite(
+                in: cg,
+                dstRect: dstRect,
+                appearance: appearance,
+                cache: cache,
+                startX: startX,
+                showIcon: showIcon,
+                eyeWidth: eyeWidth,
+                pose: pose,
                 hasSuggestion: hasSuggestion
             )
             return true
         }
-        image.isTemplate = false
+        image.isTemplate = isTemplate
         return image
     }
 
-    private nonisolated static func drawComponents(
-        in dstRect: NSRect,
+    private nonisolated static func drawComposite(
+        in cg: CGContext,
+        dstRect: NSRect,
+        appearance: StripAppearance,
+        cache: StripCache,
         startX: CGFloat,
         showIcon: Bool,
         eyeWidth: CGFloat,
-        leadingLabel: NSImage?,
-        eye: NSImage?,
-        trailingLabel: NSImage?,
+        pose: TarsierEyeAnimator.Pose,
         hasSuggestion: Bool
     ) {
+        let palette = StripPalette(appearance)
+        let leading = cache.leading
+        let trailing = cache.trailing
         var x = startX
-        func drawImage(_ image: NSImage) {
-            let rect = NSRect(
-                x: x,
-                y: dstRect.midY - image.size.height / 2,
-                width: image.size.width,
-                height: image.size.height
-            )
-            image.draw(
-                in: alignToBackingGrid(rect),
-                from: .zero,
-                operation: .sourceOver,
-                fraction: 1,
-                respectFlipped: true,
-                hints: nil
-            )
-        }
-        if let leadingLabel {
-            drawImage(leadingLabel)
-            x += leadingLabel.size.width
-            if showIcon {
-                x += MenuBarLayout.iconToLabelSpacing
+
+        if !leading.items.isEmpty {
+            if let strip = cache.stripImage(side: .leading, appearance: appearance, canvasHeight: dstRect.height) {
+                let rect = NSRect(
+                    x: x - StripCache.horizontalBleed,
+                    y: 0,
+                    width: strip.size.width,
+                    height: strip.size.height
+                )
+                strip.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1.0, respectFlipped: true, hints: nil)
             }
+            x += leading.width
+            if showIcon { x += MenuBarLayout.iconToLabelSpacing }
         }
+
         let eyeOriginX = x
         if showIcon {
-            if let eye { drawImage(eye) }
+            let eyeRect = alignToBackingGrid(NSRect(
+                x: x,
+                y: dstRect.midY - MenuBarLayout.iconSize.height / 2,
+                width: eyeWidth,
+                height: MenuBarLayout.iconSize.height
+            ))
+            TarsierMenuBarIcon.draw(in: cg, rect: eyeRect, pose: pose, color: palette.textColor.cgColor)
             x += eyeWidth
-            if trailingLabel != nil {
-                x += MenuBarLayout.iconToLabelSpacing
+            if !trailing.items.isEmpty { x += MenuBarLayout.iconToLabelSpacing }
+        }
+
+        if !trailing.items.isEmpty {
+            if let strip = cache.stripImage(side: .trailing, appearance: appearance, canvasHeight: dstRect.height) {
+                let rect = NSRect(
+                    x: x - StripCache.horizontalBleed,
+                    y: 0,
+                    width: strip.size.width,
+                    height: strip.size.height
+                )
+                strip.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1.0, respectFlipped: true, hints: nil)
             }
         }
-        if let trailingLabel {
-            drawImage(trailingLabel)
-        }
+
         if hasSuggestion {
             let dotSize = MenuBarLayout.suggestionDotSize
             let dotX = showIcon ? eyeOriginX + eyeWidth - 3 : max(0, startX - 2)
-            let dot = NSRect(x: dotX, y: 2, width: dotSize, height: dotSize)
-            NSColor.systemGreen.setFill()
-            NSBezierPath(ovalIn: dot).fill()
+            let dotRect = CGRect(x: dotX, y: 2, width: dotSize, height: dotSize)
+            cg.setFillColor(NSColor.systemGreen.cgColor)
+            cg.fillEllipse(in: dotRect)
+        }
+    }
+
+    private nonisolated static func drawGroup(
+        _ group: MeasuredGroup,
+        atX startX: CGFloat,
+        midY: CGFloat,
+        in cg: CGContext,
+        palette: StripPalette
+    ) {
+        let textColor = palette.textColor
+        let iconTint = palette.iconTint
+        let secondaryIconTint = palette.secondaryIconTint
+        let warningTint = palette.warningTint
+        let warningColor = palette.warningColor
+        let dangerColor = palette.dangerColor
+        let isTemplate = palette.isTemplate
+        var x = startX
+        for (idx, item) in group.items.enumerated() {
+            if idx > 0 { x += MenuBarLayout.itemSpacing }
+            switch item {
+            case .sparkline(let values, let width, let height):
+                guard values.count >= 2 else { break }
+                let originY = midY - height * 0.5
+                let stepX = width / CGFloat(values.count - 1)
+                cg.saveGState()
+                cg.setStrokeColor(textColor.cgColor)
+                cg.setLineWidth(1.25)
+                cg.setLineCap(.round)
+                cg.setLineJoin(.round)
+                cg.beginPath()
+                for (i, v) in values.enumerated() {
+                    let px = x + CGFloat(i) * stepX
+                    let py = originY + height - CGFloat(min(100, max(0, v)) / 100.0) * (height - 2) - 1
+                    if i == 0 { cg.move(to: CGPoint(x: px, y: py)) }
+                    else { cg.addLine(to: CGPoint(x: px, y: py)) }
+                }
+                cg.strokePath()
+                cg.restoreGState()
+
+            case .scalar(let symbol, let spacing, let text, let textSize, let underline):
+                var cursorX = x
+                if let img = tintedSymbol(for: symbol, tint: iconTint) {
+                    let rect = alignToBackingGrid(NSRect(
+                        x: cursorX,
+                        y: midY - img.size.height * 0.5,
+                        width: img.size.width,
+                        height: img.size.height
+                    ))
+                    img.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1.0, respectFlipped: true, hints: nil)
+                    cursorX += img.size.width + spacing
+                } else {
+                    cursorX += symbolSize(for: symbol).width + spacing
+                }
+                let textY = midY - textSize.height * 0.5
+                let attrs: [NSAttributedString.Key: Any] = [
+                    .font: metricFont,
+                    .kern: MenuBarLayout.textTracking,
+                    .foregroundColor: textColor
+                ]
+                (text as NSString).draw(at: NSPoint(x: cursorX, y: textY), withAttributes: attrs)
+                if !isTemplate, let underline {
+                    let color = underline == .danger ? dangerColor : warningColor
+                    let barRect = CGRect(x: cursorX, y: textY + textSize.height - 0.5, width: max(2, textSize.width), height: 1.75)
+                    let path = CGPath(roundedRect: barRect, cornerWidth: 0.875, cornerHeight: 0.875, transform: nil)
+                    cg.setFillColor(color.cgColor)
+                    cg.addPath(path)
+                    cg.fillPath()
+                }
+
+            case .stackedNetwork(let upArrow, let downArrow, let upload, let uploadSize, let download, let downloadSize, let width, _):
+                let blockH = uploadSize.height + downloadSize.height + MenuBarLayout.networkLineSpacing
+                let topY = midY - blockH * 0.5
+                let textRight = x + width
+                let attrs: [NSAttributedString.Key: Any] = [
+                    .font: networkFont,
+                    .kern: MenuBarLayout.networkTextTracking,
+                    .foregroundColor: textColor
+                ]
+                if let img = tintedSymbol(for: upArrow, tint: iconTint) {
+                    let rect = alignToBackingGrid(NSRect(
+                        x: x + (MenuBarLayout.networkArrowWidth - img.size.width) * 0.5,
+                        y: topY + (uploadSize.height - img.size.height) * 0.5,
+                        width: img.size.width,
+                        height: img.size.height
+                    ))
+                    img.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1.0, respectFlipped: true, hints: nil)
+                }
+                (upload as NSString).draw(at: NSPoint(x: textRight - uploadSize.width, y: topY), withAttributes: attrs)
+
+                let row2Y = topY + uploadSize.height + MenuBarLayout.networkLineSpacing
+                if let img = tintedSymbol(for: downArrow, tint: iconTint) {
+                    let rect = alignToBackingGrid(NSRect(
+                        x: x + (MenuBarLayout.networkArrowWidth - img.size.width) * 0.5,
+                        y: row2Y + (downloadSize.height - img.size.height) * 0.5,
+                        width: img.size.width,
+                        height: img.size.height
+                    ))
+                    img.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1.0, respectFlipped: true, hints: nil)
+                }
+                (download as NSString).draw(at: NSPoint(x: textRight - downloadSize.width, y: row2Y), withAttributes: attrs)
+
+            case .stackedFans(let symbol, let anyRunning, let hasManual, let line1, let line1Size, let line1Manual, let line2, let line2Size, let line2Manual, let line2IsUnit, let width, _):
+                let chosenTint: TintKind = (hasManual && !isTemplate)
+                    ? warningTint
+                    : (anyRunning ? iconTint : secondaryIconTint)
+                if let img = tintedSymbol(for: symbol, tint: chosenTint) {
+                    let rect = alignToBackingGrid(NSRect(
+                        x: x + (MenuBarLayout.fanIconWidth - img.size.width) * 0.5,
+                        y: midY - img.size.height * 0.5,
+                        width: img.size.width,
+                        height: img.size.height
+                    ))
+                    img.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1.0, respectFlipped: true, hints: nil)
+                }
+                let blockH = line1Size.height + line2Size.height + MenuBarLayout.fanLineSpacing
+                let topY = midY - blockH * 0.5
+                let textRight = x + width
+                var rpmAttrs: [NSAttributedString.Key: Any] = [
+                    .font: fanRPMFont,
+                    .kern: MenuBarLayout.fanTextTracking,
+                    .foregroundColor: textColor
+                ]
+                if line1Manual && !isTemplate {
+                    rpmAttrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
+                    rpmAttrs[.underlineColor] = warningColor
+                }
+                let line1X = textRight - line1Size.width
+                (line1 as NSString).draw(at: NSPoint(x: line1X, y: topY), withAttributes: rpmAttrs)
+
+                let row2Y = topY + line1Size.height + MenuBarLayout.fanLineSpacing
+                let line2X = textRight - line2Size.width
+                var row2Attrs: [NSAttributedString.Key: Any] = [
+                    .font: line2IsUnit ? fanUnitFont : fanRPMFont,
+                    .kern: MenuBarLayout.fanTextTracking,
+                    .foregroundColor: textColor
+                ]
+                if line2Manual && !isTemplate {
+                    row2Attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
+                    row2Attrs[.underlineColor] = warningColor
+                }
+                (line2 as NSString).draw(at: NSPoint(x: line2X, y: row2Y), withAttributes: row2Attrs)
+            }
+            x += item.width
         }
     }
 
@@ -855,6 +1430,11 @@ struct MenuBarStatusLabelView: View {
     }
 }
 
+enum MenuBarTemperatureLevel: Equatable {
+    case warning
+    case danger
+}
+
 enum MenuBarStatus {
     private static let hotTemperatureC = 82.0
 
@@ -862,15 +1442,24 @@ enum MenuBarStatus {
         cpu.totalUsage >= 85 || (cpu.temperatureC ?? 0) >= hotTemperatureC
     }
 
-    static func temperatureIndicator(for celsius: Double) -> Color? {
-        if celsius >= hotTemperatureC { return TarsierPalette.danger }
-        if celsius >= 68 { return TarsierPalette.warning }
+    static func temperatureLevel(for celsius: Double) -> MenuBarTemperatureLevel? {
+        if celsius >= hotTemperatureC { return .danger }
+        if celsius >= 68 { return .warning }
         return nil
+    }
+
+    static func temperatureIndicator(for celsius: Double) -> Color? {
+        switch temperatureLevel(for: celsius) {
+        case .danger: return TarsierPalette.danger
+        case .warning: return TarsierPalette.warning
+        case nil: return nil
+        }
     }
 }
 
 struct MenuBarTemperatureView: View, Equatable {
     let text: String
+    let indicatorLevel: MenuBarTemperatureLevel?
     private let indicator: Color?
     private let fontSize: CGFloat
     private let tracking: CGFloat
@@ -885,6 +1474,7 @@ struct MenuBarTemperatureView: View, Equatable {
         tracking: CGFloat = MenuBarLayout.textTracking
     ) {
         text = String(format: "%.0f°C", celsius)
+        indicatorLevel = MenuBarStatus.temperatureLevel(for: celsius)
         indicator = MenuBarStatus.temperatureIndicator(for: celsius)
         self.fontSize = fontSize
         self.tracking = tracking

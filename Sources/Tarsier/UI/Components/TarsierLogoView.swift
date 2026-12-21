@@ -550,6 +550,87 @@ extension TarsierMenuBarIcon {
             catchlightStrength: pose.catchlightStrength
         )
     }
+
+    /// 在已翻转的 CoreGraphics 上下文中直接绘制双环大眼图标，避免菜单栏动画走 SwiftUI ImageRenderer。
+    nonisolated static func draw(in cg: CGContext, rect: CGRect, pose: TarsierEyeAnimator.Pose, color: CGColor) {
+        let w = rect.width
+        let h = rect.height
+        let sx = w / 22.0
+        let sy = h / 18.0
+        let s = min(sx, sy)
+        let ox = rect.minX + (w - 22.0 * s) * 0.5
+        let oy = rect.minY + (h - 18.0 * s) * 0.5
+
+        let ringR = 5.1 * s
+        let strokeW = 1.65 * s
+        let pupilR = pose.pupilRadius * s
+        let openness = max(0.0, min(1.0, 1.0 - pose.blinkProgress))
+
+        let innerRadius = ringR - strokeW * 0.5
+        let maxTravel = max(0.0, innerRadius - 0.42 * s - pupilR)
+        let clampedGazeDist = hypot(pose.gazeX, pose.gazeY)
+        let normGX = clampedGazeDist > 1.0 ? pose.gazeX / clampedGazeDist : pose.gazeX
+        let normGY = clampedGazeDist > 1.0 ? pose.gazeY / clampedGazeDist : pose.gazeY
+        let pupilDX = normGX * maxTravel
+        let pupilDY = normGY * maxTravel
+
+        cg.setFillColor(color)
+        cg.setStrokeColor(color)
+
+        for cxRaw in [CGFloat(6.2), CGFloat(15.8)] {
+            let cx = ox + cxRaw * s
+            let cy = oy + 9.0 * s
+            let lidCY = cy + (1.0 - openness) * ringR * 0.22
+
+            if openness <= 0.14 {
+                let closeRatio = 1.0 - openness / 0.14
+                cg.saveGState()
+                cg.setLineWidth(strokeW)
+                cg.setLineCap(.round)
+                cg.beginPath()
+                cg.move(to: CGPoint(x: cx - ringR, y: lidCY))
+                cg.addQuadCurve(
+                    to: CGPoint(x: cx + ringR, y: lidCY),
+                    control: CGPoint(x: cx, y: lidCY + 1.45 * s * closeRatio)
+                )
+                cg.strokePath()
+                cg.restoreGState()
+            } else {
+                let ry = ringR * openness
+                let eyeRect = CGRect(x: cx - ringR, y: lidCY - ry, width: ringR * 2, height: ry * 2)
+
+                let clipInset = strokeW * 0.25
+                let clipRect = eyeRect.insetBy(dx: clipInset, dy: min(ry * 0.6, clipInset))
+                if clipRect.width > 0.5 && clipRect.height > 0.5 {
+                    cg.saveGState()
+                    cg.addEllipse(in: clipRect)
+                    cg.clip()
+
+                    let px = cx + pupilDX
+                    let py = cy + pupilDY
+                    let pupilRect = CGRect(x: px - pupilR, y: py - pupilR, width: pupilR * 2, height: pupilR * 2)
+
+                    if pose.catchlightStrength > 0.08 && pupilR >= 1.6 * s {
+                        cg.beginPath()
+                        cg.addEllipse(in: pupilRect)
+                        let glintR = pupilR * 0.28 * min(1.0, pose.catchlightStrength)
+                        if glintR > 0.28 * s {
+                            let gx = px - pupilR * 0.34
+                            let gy = py - pupilR * 0.34
+                            cg.addEllipse(in: CGRect(x: gx - glintR, y: gy - glintR, width: glintR * 2, height: glintR * 2))
+                        }
+                        cg.fillPath(using: .evenOdd)
+                    } else {
+                        cg.fillEllipse(in: pupilRect)
+                    }
+                    cg.restoreGState()
+                }
+
+                cg.setLineWidth(strokeW)
+                cg.strokeEllipse(in: eyeRect)
+            }
+        }
+    }
 }
 
 /// 方案 A 菜单栏单色极简模板图标（双环大眼 + 实心瞳孔，支持平滑眨眼、视线追踪与告警态瞳孔放大）

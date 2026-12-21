@@ -349,7 +349,10 @@ struct ProcessesView: View {
 
     private var toolbar: some View {
         let base = baseFilteredProcesses
-        let warningProcessCount = base.reduce(0) { $0 + (isHighLoad($1) ? 1 : 0) }
+        let q = searchText.trimmingCharacters(in: .whitespaces)
+        let warningProcessCount = (q.isEmpty && archFilter == .all)
+            ? monitor.highLoadProcessCount
+            : base.reduce(0) { $0 + (isHighLoad($1) ? 1 : 0) }
         let count = onlyHighLoad ? warningProcessCount : base.count
         return HStack(spacing: 10) {
             TarsierSegmentedControl(
@@ -546,26 +549,32 @@ struct ProcessesView: View {
                 )
             }
         }
-        let groups = baseGroups.sorted { a, b in
-            let asc = sortAscending
-            switch sortCol {
-            case .name:
-                let cmp = a.appName.localizedCaseInsensitiveCompare(b.appName)
-                return asc ? cmp == .orderedAscending : cmp == .orderedDescending
-            case .pid:
-                return asc ? a.primaryPid < b.primaryPid : a.primaryPid > b.primaryPid
-            case .cpu:
-                return asc ? a.totalCPU < b.totalCPU : a.totalCPU > b.totalCPU
-            case .memory:
-                return asc ? a.totalMemoryBytes < b.totalMemoryBytes : a.totalMemoryBytes > b.totalMemoryBytes
-            case .diskRead:
-                return asc ? a.totalDiskReadBytesPerSec < b.totalDiskReadBytesPerSec : a.totalDiskReadBytesPerSec > b.totalDiskReadBytesPerSec
-            case .diskWrite:
-                return asc ? a.totalDiskWriteBytesPerSec < b.totalDiskWriteBytesPerSec : a.totalDiskWriteBytesPerSec > b.totalDiskWriteBytesPerSec
-            case .threads:
-                return asc ? a.totalThreads < b.totalThreads : a.totalThreads > b.totalThreads
-            case .handles:
-                return asc ? a.totalHandles < b.totalHandles : a.totalHandles > b.totalHandles
+        let groups: [AppProcessGroup]
+        if q.isEmpty && archFilter == .all && !onlyHighLoad && sortCol == .cpu && !sortAscending {
+            // 默认排序已在后台按 totalCPU 降序排好，避免主线程每帧重复排序
+            groups = baseGroups
+        } else {
+            groups = baseGroups.sorted { a, b in
+                let asc = sortAscending
+                switch sortCol {
+                case .name:
+                    let cmp = a.appName.localizedCaseInsensitiveCompare(b.appName)
+                    return asc ? cmp == .orderedAscending : cmp == .orderedDescending
+                case .pid:
+                    return asc ? a.primaryPid < b.primaryPid : a.primaryPid > b.primaryPid
+                case .cpu:
+                    return asc ? a.totalCPU < b.totalCPU : a.totalCPU > b.totalCPU
+                case .memory:
+                    return asc ? a.totalMemoryBytes < b.totalMemoryBytes : a.totalMemoryBytes > b.totalMemoryBytes
+                case .diskRead:
+                    return asc ? a.totalDiskReadBytesPerSec < b.totalDiskReadBytesPerSec : a.totalDiskReadBytesPerSec > b.totalDiskReadBytesPerSec
+                case .diskWrite:
+                    return asc ? a.totalDiskWriteBytesPerSec < b.totalDiskWriteBytesPerSec : a.totalDiskWriteBytesPerSec > b.totalDiskWriteBytesPerSec
+                case .threads:
+                    return asc ? a.totalThreads < b.totalThreads : a.totalThreads > b.totalThreads
+                case .handles:
+                    return asc ? a.totalHandles < b.totalHandles : a.totalHandles > b.totalHandles
+                }
             }
         }
 

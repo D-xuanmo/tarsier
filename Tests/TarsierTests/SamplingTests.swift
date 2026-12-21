@@ -105,4 +105,202 @@ struct SamplingTests {
         }
         #expect(changeCount > beforeTracking)
     }
+
+    @Test func processCollectorBatchesRunningAppsAndAlignsTimestamps() throws {
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+
+            func increment() -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                value += 1
+                return value
+            }
+
+            func get() -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return value
+            }
+        }
+
+        let counter = Counter()
+        let selfPid = getpid()
+        let collector = ProcessCollector(runningAppsProvider: {
+            let call = counter.increment()
+            if call == 1 {
+                Thread.sleep(forTimeInterval: 0.12)
+            }
+            return [
+                selfPid: ProcessCollector.RunningAppInfo(
+                    architecture: .apple,
+                    bundlePath: nil,
+                    name: "TarsierTest",
+                    isDirectOuter: false
+                )
+            ]
+        })
+
+        let first = collector.collectProcesses(includeInspectorDetails: false)
+        let firstCalls = counter.get()
+        #expect(firstCalls == 1)
+        let firstSelf = try #require(first.first { $0.pid == selfPid })
+        #expect(firstSelf.memoryBytes > 0)
+
+        let second = collector.collectProcesses(includeInspectorDetails: false)
+        let secondCalls = counter.get()
+        #expect(secondCalls <= 2)
+        let secondSelf = try #require(second.first { $0.pid == selfPid })
+        #expect(secondSelf.startTimeKey == firstSelf.startTimeKey)
+        #expect(secondSelf.cpuPercent >= 0)
+        #expect(secondSelf.cpuPercent.isFinite)
+        #expect(secondSelf.cpuPercent < Double(ProcessInfo.processInfo.activeProcessorCount + 1) * 100.0)
+    }
+
+    @MainActor
+    @Test(.timeLimit(.minutes(1))) func metricsSamplingDoesNotBlockBehindSlowProcessScan() async throws {
+        final class Gate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var didEnter = false
+            private let releaseSemaphore = DispatchSemaphore(value: 0)
+
+            func enterAndWait() {
+                lock.lock()
+                let shouldWait = !didEnter
+                didEnter = true
+                lock.unlock()
+                if shouldWait {
+                    _ = releaseSemaphore.wait(timeout: .now() + 10.0)
+                }
+            }
+
+            func hasEntered() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return didEnter
+            }
+
+            func release() {
+                releaseSemaphore.signal()
+            }
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tarsier-decoupled-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let historyStore = HistoryStore(dbURL: tempDir.appendingPathComponent("history.sqlite"))
+        let gate = Gate()
+        let slowCollector = ProcessCollector(runningAppsProvider: {
+            gate.enterAndWait()
+            return [:]
+        })
+
+        let monitor = SystemMonitor(historyStore: historyStore, processCollector: slowCollector)
+        defer {
+            gate.release()
+            monitor.stop()
+        }
+
+        monitor.sampleNow(includeConnections: false, forceAll: true)
+
+        // 等待 processQueue 确实阻塞在慢进程扫描中
+        for _ in 0..<100 where !gate.hasEntered() {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        #expect(gate.hasEntered())
+
+        // 进程扫描仍被阻塞时，第一帧轻量系统指标必须正常产出且不提前标记首采完成
+        for _ in 0..<100 where monitor.performanceHistory.chart(for: .twoMinutes).samples.isEmpty {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        #expect(monitor.performanceHistory.chart(for: .twoMinutes).samples.count >= 1)
+        #expect(!monitor.hasCompletedInitialSample)
+
+        // 再次触发普通采样，仍应立即追加新样本，不被阻塞的 processQueue 拖住
+        let beforeSecond = monitor.performanceHistory.chart(for: .twoMinutes).samples.count
+        monitor.sampleNow(includeConnections: false, forceAll: false)
+        for _ in 0..<100 where monitor.performanceHistory.chart(for: .twoMinutes).samples.count <= beforeSecond {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        #expect(monitor.performanceHistory.chart(for: .twoMinutes).samples.count > beforeSecond)
+        #expect(monitor.processes.isEmpty)
+
+        // 放行进程扫描后，进程列表与历史快照应正常落盘
+        gate.release()
+        for _ in 0..<100 where monitor.processes.isEmpty || !monitor.hasCompletedInitialSample {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        #expect(!monitor.processes.isEmpty)
+        #expect(monitor.hasCompletedInitialSample)
+
+        var persisted: [PerformanceSample] = []
+        for _ in 0..<50 {
+            persisted = try await historyStore.fetchPerformance(through: Date().timeIntervalSince1970 + 10)
+            if !persisted.isEmpty { break }
+            try await Task.sleep(nanoseconds: 40_000_000)
+        }
+        #expect(!persisted.isEmpty)
+    }
+
+    @Test func runningApplicationCacheBootstrapsOnceAndTracksLifecycleEvents() {
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() {
+                lock.lock()
+                value += 1
+                lock.unlock()
+            }
+            func get() -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return value
+            }
+        }
+
+        let bootstrapCalls = Counter()
+        let cache = ProcessCollector.RunningApplicationCache(
+            bootstrap: {
+                bootstrapCalls.increment()
+                return [
+                    100: ProcessCollector.RunningAppInfo(
+                        architecture: .apple,
+                        bundlePath: "/Applications/Initial.app",
+                        name: "Initial",
+                        isDirectOuter: true
+                    )
+                ]
+            },
+            registerWorkspaceObservers: false
+        )
+
+        let first = cache.snapshot()
+        let second = cache.snapshot()
+        #expect(bootstrapCalls.get() == 1)
+        #expect(first[100]?.name == "Initial")
+        #expect(second[100]?.name == "Initial")
+
+        cache.recordLaunch(
+            pid: 200,
+            info: ProcessCollector.RunningAppInfo(
+                architecture: .rosetta,
+                bundlePath: "/Applications/Added.app",
+                name: "Added",
+                isDirectOuter: true
+            )
+        )
+        let afterLaunch = cache.snapshot()
+        #expect(bootstrapCalls.get() == 1)
+        #expect(afterLaunch[200]?.name == "Added")
+        #expect(afterLaunch[200]?.architecture == .rosetta)
+
+        cache.recordTermination(pid: 100)
+        let afterTerminate = cache.snapshot()
+        #expect(bootstrapCalls.get() == 1)
+        #expect(afterTerminate[100] == nil)
+        #expect(afterTerminate[200]?.name == "Added")
+    }
 }

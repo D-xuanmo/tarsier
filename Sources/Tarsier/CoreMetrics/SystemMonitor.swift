@@ -350,20 +350,21 @@ final class SystemMonitor: ObservableObject {
     private(set) var performanceHistory = PerformanceHistory()
     private var didLoadPerformanceHistory = false
 
-    // 进程页及浮窗仍使用最近 60 个读数，不随性能页的时间范围变化。
-    var cpuHistory: [Double] { performanceHistory.recentValues { $0.cpu } }
-    var cpuSysHistory: [Double] { performanceHistory.recentValues { $0.details?.cpuSystem } }
-    var memHistory: [Double] { performanceHistory.recentValues { $0.memory } }
-    var netDownHistory: [Double] { performanceHistory.recentValues { $0.netDown } }
-    var netUpHistory: [Double] { performanceHistory.recentValues { $0.details?.netUp } }
-    var diskReadHistory: [Double] { performanceHistory.recentValues { $0.details?.diskRead } }
-    var diskWriteHistory: [Double] { performanceHistory.recentValues { $0.details?.diskWrite } }
-    var gpuHistory: [Double] { performanceHistory.recentValues { $0.gpu } }
+    // 进程页及浮窗仍使用最近 60 个读数，随每次采样刷新缓存，避免视图 body 反复扫描历史数组。
+    private(set) var cpuHistory: [Double] = []
+    private(set) var cpuSysHistory: [Double] = []
+    private(set) var memHistory: [Double] = []
+    private(set) var netDownHistory: [Double] = []
+    private(set) var netUpHistory: [Double] = []
+    private(set) var diskReadHistory: [Double] = []
+    private(set) var diskWriteHistory: [Double] = []
+    private(set) var gpuHistory: [Double] = []
 
     // Live Process Snapshot
     var processes: [ProcessItem] = []
     var appGroups: [AppProcessGroup] = []
     var runningAppCount: Int = 0
+    private(set) var highLoadProcessCount: Int = 0
     private(set) var hasCompletedInitialSample: Bool = false
     private(set) var selectedProcessPorts = PortScanResult()
     var selectedPid: Int32? = nil {
@@ -410,23 +411,39 @@ final class SystemMonitor: ObservableObject {
     private var isPopoverVisible: Bool = false
     private var popoverTab: PopoverTab = .procs
 
-    // Collectors (accessed exclusively on workerQueue)
-    private let workerQueue = DispatchQueue(label: "com.tarsier.metrics.worker", qos: .utility)
+    // Collectors (metrics on workerQueue, process/port polling on processQueue, one-off scans on auxiliaryQueue)
+    private let workerQueue = DispatchQueue(label: "com.tarsier.metrics.worker", qos: .default)
+    private let processQueue = DispatchQueue(label: "com.tarsier.process.worker", qos: .default)
+    private let auxiliaryQueue = DispatchQueue(label: "com.tarsier.auxiliary.worker", qos: .userInitiated)
     private let storageScanQueue = DispatchQueue(label: "com.tarsier.storage.scan", qos: .utility)
     private let iconLoaderQueue = DispatchQueue(label: "com.tarsier.icon.loader", qos: .userInitiated)
-    /// 采集器与规则执行记录的可变状态只在 workerQueue 读写。
-    private final class SamplingState: @unchecked Sendable {
+    /// 轻量系统指标采集器的可变状态只在 workerQueue 读写。
+    private final class MetricsSamplingState: @unchecked Sendable {
         let cpuMemCollector = CPUAndMemoryCollector()
-        let processCollector = ProcessCollector()
         let netDiskCollector = NetworkAndDiskCollector()
         let sensorCollector = HardwareSensorsCollector()
+    }
+    /// 进程、端口与规则执行记录的可变状态只在 processQueue 读写，避免拖慢基础曲线采集。
+    private final class ProcessSamplingState: @unchecked Sendable {
+        let processCollector: ProcessCollector
         let portLockScanner = PortAndFileLockScanner()
         var appliedRuleKeys: Set<String> = []
+        var lastProcesses: [ProcessItem] = []
+        var lastProcessSampleTime: TimeInterval = 0
+
+        init(processCollector: ProcessCollector) {
+            self.processCollector = processCollector
+        }
     }
-    private let samplingState = SamplingState()
-    private nonisolated var sampling: SamplingState {
+    private let metricsSamplingState = MetricsSamplingState()
+    private let processSamplingState: ProcessSamplingState
+    private nonisolated var metricsSampling: MetricsSamplingState {
         dispatchPrecondition(condition: .onQueue(workerQueue))
-        return samplingState
+        return metricsSamplingState
+    }
+    private nonisolated var processSampling: ProcessSamplingState {
+        dispatchPrecondition(condition: .onQueue(processQueue))
+        return processSamplingState
     }
     private let startupManager = StartupManager()
     private var isLoadingStartupItems = false
@@ -442,20 +459,22 @@ final class SystemMonitor: ObservableObject {
     let historyStore: HistoryStore
     let advisor = EfficiencyAdvisor()
 
-    // Cached snapshots & timestamps (accessed exclusively on workerQueue)
+    // Cached snapshots & timestamps (metrics exclusively on workerQueue)
     nonisolated(unsafe) private var lastThermalSnap = ThermalMetrics()
     nonisolated(unsafe) private var lastDiskSnap = DiskMetrics()
     nonisolated(unsafe) private var lastBatterySnap = BatteryMetrics()
     nonisolated(unsafe) private var lastTempSampleTime: TimeInterval = 0
     nonisolated(unsafe) private var lastBatterySampleTime: TimeInterval = 0
-    nonisolated(unsafe) private var lastEnergySampleTime: TimeInterval = 0
     nonisolated(unsafe) private var lastHistoryRecordTime: TimeInterval = 0
+    nonisolated(unsafe) private var lastPruneTime: TimeInterval = 0
+
+    // Process/port/energy timestamps (exclusively on processQueue)
+    nonisolated(unsafe) private var lastEnergySampleTime: TimeInterval = 0
     nonisolated(unsafe) private var lastRuleProcessScanTime: TimeInterval = 0
     nonisolated(unsafe) private var lastConnectionsScanTime: TimeInterval = 0
     nonisolated(unsafe) private var lastSelectedPidPortScanTime: TimeInterval = 0
-    nonisolated(unsafe) private var lastPruneTime: TimeInterval = 0
 
-    // Per-app energy accumulator state (accessed exclusively on workerQueue)
+    // Per-app energy accumulator state (accessed exclusively on processQueue)
     private struct PidEnergyKey: Hashable {
         let pid: Int32
         let startTimeKey: UInt64
@@ -482,8 +501,14 @@ final class SystemMonitor: ObservableObject {
     nonisolated(unsafe) private var energyAccumulatorSinceDate: Date? = nil
 
     private var timer: Timer?
-    private var isSampling: Bool = false
-    private var pendingRefresh: (connections: Bool, forceAll: Bool)?
+    private var samplingActivity: NSObjectProtocol?
+    private var isSamplingMetrics: Bool = false
+    private var pendingMetricsForceAll: Bool = false
+    private var isSamplingProcesses: Bool = false
+    private var pendingProcessRefresh: (connections: Bool, forceAll: Bool)?
+    private var hasCompletedInitialMetrics: Bool = false
+    private var hasCompletedInitialProcesses: Bool = false
+    private var deferredChangeWorkItem: DispatchWorkItem?
     private var iconCache: [String: NSImage] = [:]
     private var iconCacheOrder: [String] = []
     private var pendingIconCallbacks: [String: [@MainActor (NSImage) -> Void]] = [:]
@@ -500,13 +525,14 @@ final class SystemMonitor: ObservableObject {
     var onMenuBarLayoutChange: (() -> Void)?
     var onInitialSampleComplete: (() -> Void)?
 
-    init(historyStore: HistoryStore) {
+    init(historyStore: HistoryStore, processCollector: ProcessCollector = ProcessCollector()) {
         self.historyStore = historyStore
-        self.samplingState.netDiskCollector.onVolumeCapacityUpdated = { [weak self] in
+        self.processSamplingState = ProcessSamplingState(processCollector: processCollector)
+        self.metricsSamplingState.netDiskCollector.onVolumeCapacityUpdated = { [weak self] in
             guard let self else { return }
             self.workerQueue.async { [weak self] in
                 guard let self else { return }
-                let volumes = self.sampling.netDiskCollector.recollectVolumesFromCache()
+                let volumes = self.metricsSampling.netDiskCollector.recollectVolumesFromCache()
                 Task { @MainActor [weak self] in
                     self?.applyVolumeSnapshot(volumes)
                 }
@@ -516,6 +542,11 @@ final class SystemMonitor: ObservableObject {
 
     func start() {
         stop()
+        // 允许系统正常空闲休眠，但禁止 App Nap 节流后台定时器与采样队列
+        samplingActivity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .suddenTerminationDisabled],
+            reason: "Continuous system telemetry and history sampling"
+        )
         // 启动时做一次完整轻扫初始化各项基础读数，不扫描全机端口/启动项/历史（按需懒加载）
         sampleNow(includeConnections: false, forceAll: true)
         FanHelperManager.shared.refreshStatus()
@@ -529,7 +560,45 @@ final class SystemMonitor: ObservableObject {
     func stop() {
         timer?.invalidate()
         timer = nil
-        pendingRefresh = nil
+        if let samplingActivity {
+            ProcessInfo.processInfo.endActivity(samplingActivity)
+            self.samplingActivity = nil
+        }
+        pendingMetricsForceAll = false
+        pendingProcessRefresh = nil
+        deferredChangeWorkItem?.cancel()
+        deferredChangeWorkItem = nil
+    }
+
+    private func refreshRecentHistoryCaches() {
+        cpuHistory = performanceHistory.recentValues { $0.cpu }
+        cpuSysHistory = performanceHistory.recentValues { $0.details?.cpuSystem }
+        memHistory = performanceHistory.recentValues { $0.memory }
+        netDownHistory = performanceHistory.recentValues { $0.netDown }
+        netUpHistory = performanceHistory.recentValues { $0.details?.netUp }
+        diskReadHistory = performanceHistory.recentValues { $0.details?.diskRead }
+        diskWriteHistory = performanceHistory.recentValues { $0.details?.diskWrite }
+        gpuHistory = performanceHistory.recentValues { $0.gpu }
+    }
+
+    private func publishUIUpdate(deferIfProcessesInFlight: Bool = false) {
+        guard isMainWindowVisible || isPopoverVisible else { return }
+        if deferIfProcessesInFlight && isSamplingProcesses && hasCompletedInitialSample {
+            guard deferredChangeWorkItem == nil else { return }
+            let item = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.deferredChangeWorkItem = nil
+                if self.isMainWindowVisible || self.isPopoverVisible {
+                    self.objectWillChange.send()
+                }
+            }
+            deferredChangeWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06, execute: item)
+            return
+        }
+        deferredChangeWorkItem?.cancel()
+        deferredChangeWorkItem = nil
+        objectWillChange.send()
     }
 
     // MARK: - Visibility & Tab Lifecycle
@@ -638,18 +707,28 @@ final class SystemMonitor: ObservableObject {
     }
 
     func sampleNow(includeConnections: Bool = false, forceAll: Bool = false) {
-        guard !isSampling else {
-            // 定时刷新直接跳过。打开窗口或手动刷新时，合并为一次补采，避免停留在精简快照。
-            if forceAll || includeConnections {
-                pendingRefresh = (includeConnections || pendingRefresh?.connections == true,
-                                  forceAll || pendingRefresh?.forceAll == true)
+        sampleMetricsNow(forceAll: forceAll)
+        sampleProcessesNow(includeConnections: includeConnections, forceAll: forceAll)
+    }
+
+    private func completeInitialSampleIfReady() {
+        guard !hasCompletedInitialSample, hasCompletedInitialMetrics, hasCompletedInitialProcesses else { return }
+        hasCompletedInitialSample = true
+        let callback = onInitialSampleComplete
+        onInitialSampleComplete = nil
+        callback?()
+    }
+
+    private func sampleMetricsNow(forceAll: Bool) {
+        guard !isSamplingMetrics else {
+            if forceAll {
+                pendingMetricsForceAll = true
             }
             return
         }
-        isSampling = true
+        isSamplingMetrics = true
 
         let settings = AppSettings.shared
-        let rules = settings.automationRules.filter(\.isEnabled)
         let retentionDays = settings.historyRetentionDays
 
         let mainVisible = isMainWindowVisible
@@ -657,13 +736,9 @@ final class SystemMonitor: ObservableObject {
         let anyVisible = mainVisible || popVisible
         let nav = activeNav
         let perfTab = activePerfTab
-        let popoverLayout = settings.popoverLayout
-        let processPage = mainVisible && nav == .processes
-        let viewingProcesses = (popVisible && (popoverLayout.contains(.procList) || (popoverLayout.contains(.tabGroup) && popoverTab == .procs))) || processPage
         let viewingBatteryPerf = mainVisible && nav == .performance && perfTab == .battery
         let viewingThermalPerf = mainVisible && nav == .performance && perfTab == .thermal
         let viewingPerfOrProcs = popVisible || (mainVisible && (nav == .processes || nav == .performance))
-        let viewingPorts = (mainVisible && nav == .connections) || (popVisible && popoverLayout.needsPortsRefresh(activeGroupTab: popoverTab))
         let wantPower = settings.showMenuBarPower
         let wantCPUHeat = anyVisible || settings.showMenuBarTemp || settings.effectiveShowMenuBarIcon(
             hasTemperature: cpu.temperatureC != nil,
@@ -675,12 +750,9 @@ final class SystemMonitor: ObservableObject {
         let wantTemp = wantCPUHeat || wantFans || wantPower || forceAll || thermal.needsFanControlCheck
         let wantNet = viewingPerfOrProcs || (mainVisible && nav == .settings) || settings.showMenuBarNetwork || forceAll
         let wantBattery = popVisible || (mainVisible && (nav == .performance || nav == .toolbox)) || settings.showMenuBarBattery || SystemToolManager.shared.isChargeLimitEnabled || forceAll
-        let currentSelectedPid = processPage ? selectedPid : nil
-        let needsInitialProcesses = processes.isEmpty
-        let existingEnergyEmpty = appEnergyState.isEmpty
-        let isFirstSample = !hasCompletedInitialSample
+        let isFirstSample = !hasCompletedInitialMetrics
 
-        let qos: DispatchQoS = (isFirstSample || anyVisible || forceAll) ? .userInitiated : .utility
+        let qos: DispatchQoS = (isFirstSample || anyVisible || forceAll) ? .userInitiated : .default
         workerQueue.async(qos: qos) { [weak self] in
             guard let self else { return }
             let now = Date().timeIntervalSinceReferenceDate
@@ -690,34 +762,27 @@ final class SystemMonitor: ObservableObject {
             let shouldScanTemp = shouldRecordHistory || (wantTemp && (forceAll || self.lastTempSampleTime == 0 || (now - self.lastTempSampleTime) >= tempInterval))
             let batteryInterval: TimeInterval = viewingBatteryPerf ? 2.0 : 5.0
             let shouldScanBattery = shouldRecordHistory || (wantBattery && (forceAll || self.lastBatterySampleTime == 0 || (now - self.lastBatterySampleTime) >= batteryInterval))
-            let shouldScanEnergy = viewingBatteryPerf && (forceAll || existingEnergyEmpty || self.lastEnergySampleTime == 0 || (now - self.lastEnergySampleTime) >= 2.0)
             let shouldScanDisk = viewingPerfOrProcs || shouldRecordHistory || forceAll
             let shouldScanGPU = viewingPerfOrProcs || shouldRecordHistory || forceAll
             let shouldScanNet = wantNet || shouldRecordHistory
 
-            let shouldScanConnections = includeConnections || (viewingPorts && (self.lastConnectionsScanTime == 0 || (now - self.lastConnectionsScanTime) >= 3.0))
-            let shouldScanRules = !rules.isEmpty && (self.lastRuleProcessScanTime == 0 || (now - self.lastRuleProcessScanTime) >= 3.0)
-            let shouldScanProcesses = viewingProcesses || shouldScanEnergy || shouldScanConnections || shouldRecordHistory || shouldScanRules || forceAll
-            // 浮窗底栏、侧栏计数和性能页的进程统计复用历史采样，不单独触发进程扫描。
-            let publishProcesses = viewingProcesses || forceAll || needsInitialProcesses || (anyVisible && shouldRecordHistory)
-
             // 1. 始终采集的轻量核心指标（CPU + 内存，< 0.1ms）
-            var cpuSnap = self.sampling.cpuMemCollector.collectCPU()
-            let memSnap = self.sampling.cpuMemCollector.collectMemory()
+            var cpuSnap = self.metricsSampling.cpuMemCollector.collectCPU()
+            let memSnap = self.metricsSampling.cpuMemCollector.collectMemory()
 
             // 首次冷启动快速发布：先采集极速指标（网络 / 磁盘 / 电池，< 10ms），不等 SMC 探测与全机进程扫描即可先行点亮界面
             var earlyNetSnap: NetworkMetrics? = nil
             var earlyDiskSnap: DiskMetrics? = nil
             var earlyBatSnap: BatteryMetrics? = nil
             if isFirstSample {
-                if shouldScanNet { earlyNetSnap = self.sampling.netDiskCollector.collectNetwork() }
+                if shouldScanNet { earlyNetSnap = self.metricsSampling.netDiskCollector.collectNetwork() }
                 if shouldScanDisk {
-                    let d = self.sampling.netDiskCollector.collectDisk()
+                    let d = self.metricsSampling.netDiskCollector.collectDisk()
                     self.lastDiskSnap = d
                     earlyDiskSnap = d
                 }
                 if shouldScanBattery {
-                    let b = self.sampling.sensorCollector.collectBattery()
+                    let b = self.metricsSampling.sensorCollector.collectBattery()
                     self.lastBatterySnap = b
                     self.lastBatterySampleTime = now
                     earlyBatSnap = b
@@ -728,7 +793,7 @@ final class SystemMonitor: ObservableObject {
                 let quickDisk = earlyDiskSnap
                 let quickBat = earlyBatSnap
                 Task { @MainActor in
-                    guard !self.hasCompletedInitialSample else { return }
+                    guard !self.hasCompletedInitialMetrics else { return }
                     if self.isMainWindowVisible || self.isPopoverVisible { self.objectWillChange.send() }
                     self.cpu = quickCPU
                     self.memory = quickMem
@@ -747,7 +812,7 @@ final class SystemMonitor: ObservableObject {
             if shouldScanTemp {
                 let full = anyVisible || shouldRecordHistory || forceAll || self.lastThermalSnap.needsFanControlCheck
                 let scope: HardwareSensorsCollector.ThermalScope = full ? .full : .menuBar(cpu: wantCPUHeat, fans: wantFans, power: wantPower)
-                let reading = self.sampling.sensorCollector.collectTemperatures(scope: scope)
+                let reading = self.metricsSampling.sensorCollector.collectTemperatures(scope: scope)
                 sampledThermal = reading
                 if full {
                     self.lastThermalSnap = reading
@@ -766,12 +831,12 @@ final class SystemMonitor: ObservableObject {
             cpuSnap.temperatureC = self.lastThermalSnap.cpuTemperatureC
 
             // 3. 按需采集网络（首采已在快速阶段采集时直接复用）
-            let netSnap: NetworkMetrics? = earlyNetSnap ?? (shouldScanNet ? self.sampling.netDiskCollector.collectNetwork() : nil)
+            let netSnap: NetworkMetrics? = earlyNetSnap ?? (shouldScanNet ? self.metricsSampling.netDiskCollector.collectNetwork() : nil)
 
             // 4. 按需采集磁盘（仅窗口可见或写历史时；首采复用快速阶段快照并补齐 SMC 温度）
             var diskSnap: DiskMetrics? = nil
             if shouldScanDisk {
-                var d = earlyDiskSnap ?? self.sampling.netDiskCollector.collectDisk()
+                var d = earlyDiskSnap ?? self.metricsSampling.netDiskCollector.collectDisk()
                 if d.smartTemperatureC == nil {
                     d.smartTemperatureC = self.lastThermalSnap.nandTemperatureC
                 }
@@ -782,7 +847,7 @@ final class SystemMonitor: ObservableObject {
             // 5. 按需采集 GPU（仅窗口可见或写历史时）
             var gpuSnap: GPUMetrics? = nil
             if shouldScanGPU {
-                var g = self.sampling.sensorCollector.collectGPU()
+                var g = self.metricsSampling.sensorCollector.collectGPU()
                 g.temperatureC = self.lastThermalSnap.gpuTemperatureC
                 g.zoneTemperatures = self.lastThermalSnap.gpuZoneTemperatures
                 gpuSnap = g
@@ -791,7 +856,7 @@ final class SystemMonitor: ObservableObject {
             // 6. 按需采集电池（每 5 秒；首采复用快速阶段快照并补齐 SMC 温度）
             var batSnap: BatteryMetrics? = nil
             if shouldScanBattery {
-                var b = earlyBatSnap ?? self.sampling.sensorCollector.collectBattery()
+                var b = earlyBatSnap ?? self.metricsSampling.sensorCollector.collectBattery()
                 if b.temperatureC == nil {
                     b.temperatureC = self.lastThermalSnap.batteryTemperatureC
                 }
@@ -819,17 +884,118 @@ final class SystemMonitor: ObservableObject {
                 }
             }
 
-            // 7. 按需采集进程列表（仅窗口在进程/电池页/浮窗、或每 10 秒写历史、或每 3 秒规则检查、或扫端口时）
+            // 实时曲线与本地快照共用采样时间及单位，未采集的指标留空。
+            let sample = PerformanceSample(
+                timestamp: now + Date.timeIntervalBetween1970AndReferenceDate,
+                cpu: cpuSnap, memory: memSnap, disk: diskSnap, network: netSnap, gpu: gpuSnap,
+                battery: batSnap, thermal: sampledThermal
+            )
+            // 7. 每 10 秒将历史落盘与 Top 进程收集派发到 processQueue，绝不阻塞基础指标采集
+            if shouldRecordHistory {
+                self.lastHistoryRecordTime = now
+                self.enqueueHistoryRecord(
+                    sample: sample,
+                    totalMemoryBytes: memSnap.totalBytes,
+                    includeInspectorDetails: anyVisible,
+                    qos: qos
+                )
+                if self.lastPruneTime == 0 || (now - self.lastPruneTime) >= 300.0 {
+                    self.lastPruneTime = now
+                    self.historyStore.pruneOlderThan(days: retentionDays)
+                }
+            }
+
+            Task { @MainActor in
+                // 同轮采样中进程即将返回时合并为一次 objectWillChange，减少整页重复重绘。
+                self.publishUIUpdate(deferIfProcessesInFlight: true)
+                self.cpu = cpuSnap
+                self.memory = memSnap
+                self.performanceHistory.append(sample, isSnapshot: shouldRecordHistory)
+                self.refreshRecentHistoryCaches()
+                if let netSnap { self.network = netSnap }
+                if let diskSnap { self.disk = diskSnap }
+                if let gpuSnap { self.gpu = gpuSnap }
+                if let batSnap {
+                    self.battery = batSnap
+                    SystemToolManager.shared.updateBatteryTelemetry(batSnap)
+                    if self.timer != nil { self.scheduleTimer() }
+                }
+                self.thermal = thermalSnap
+
+                self.isSamplingMetrics = false
+                if !self.hasCompletedInitialMetrics {
+                    self.hasCompletedInitialMetrics = true
+                }
+                self.completeInitialSampleIfReady()
+                self.onMenuBarUpdate?()
+                if self.pendingMetricsForceAll {
+                    self.pendingMetricsForceAll = false
+                    self.sampleMetricsNow(forceAll: true)
+                }
+            }
+        }
+    }
+
+    private func sampleProcessesNow(includeConnections: Bool, forceAll: Bool) {
+        let settings = AppSettings.shared
+        let rules = settings.automationRules.filter(\.isEnabled)
+        let mainVisible = isMainWindowVisible
+        let popVisible = isPopoverVisible
+        let anyVisible = mainVisible || popVisible
+        let nav = activeNav
+        let perfTab = activePerfTab
+        let popoverLayout = settings.popoverLayout
+        let processPage = mainVisible && nav == .processes
+        let viewingProcesses = (popVisible && (popoverLayout.contains(.procList) || (popoverLayout.contains(.tabGroup) && popoverTab == .procs))) || processPage
+        let viewingBatteryPerf = mainVisible && nav == .performance && perfTab == .battery
+        let viewingPorts = (mainVisible && nav == .connections) || (popVisible && popoverLayout.needsPortsRefresh(activeGroupTab: popoverTab))
+        let currentSelectedPid = processPage ? selectedPid : nil
+        let needsInitialProcesses = processes.isEmpty
+        let existingEnergyEmpty = appEnergyState.isEmpty
+        let isFirstProcessSample = !hasCompletedInitialProcesses
+        let totalMemoryBytes = memory.totalBytes
+
+        guard viewingProcesses || viewingBatteryPerf || viewingPorts || includeConnections || !rules.isEmpty || forceAll || needsInitialProcesses || currentSelectedPid != nil else {
+            return
+        }
+
+        guard !isSamplingProcesses else {
+            if forceAll || includeConnections {
+                pendingProcessRefresh = (includeConnections || pendingProcessRefresh?.connections == true,
+                                         forceAll || pendingProcessRefresh?.forceAll == true)
+            }
+            return
+        }
+        isSamplingProcesses = true
+
+        let qos: DispatchQoS = (isFirstProcessSample || anyVisible || forceAll || includeConnections) ? .userInitiated : .default
+        processQueue.async(qos: qos) { [weak self] in
+            guard let self else { return }
+            let now = Date().timeIntervalSinceReferenceDate
+
+            let shouldScanEnergy = viewingBatteryPerf && (forceAll || existingEnergyEmpty || self.lastEnergySampleTime == 0 || (now - self.lastEnergySampleTime) >= 2.0)
+            let shouldScanConnections = includeConnections || (viewingPorts && (self.lastConnectionsScanTime == 0 || (now - self.lastConnectionsScanTime) >= 3.0))
+            let shouldScanRules = !rules.isEmpty && (self.lastRuleProcessScanTime == 0 || (now - self.lastRuleProcessScanTime) >= 3.0)
+            let shouldScanSelectedPorts = currentSelectedPid != nil && (forceAll || self.lastSelectedPidPortScanTime == 0 || (now - self.lastSelectedPidPortScanTime) >= 2.0)
+            let shouldScanProcesses = viewingProcesses || shouldScanEnergy || shouldScanConnections || shouldScanRules || forceAll || needsInitialProcesses
+            let publishProcesses = viewingProcesses || forceAll || needsInitialProcesses
+
             var procList: [ProcessItem]? = nil
             var groups: [AppProcessGroup]? = nil
+            var highLoadCount: Int? = nil
             var energySnap: AppEnergySnapshot? = nil
             var triggeredRuleIDs: [UUID] = []
 
             if shouldScanProcesses {
-                let collected = self.sampling.processCollector.collectProcesses(includeInspectorDetails: publishProcesses)
+                let collected = self.processSampling.processCollector.collectProcesses(includeInspectorDetails: publishProcesses)
                 procList = collected
+                self.processSampling.lastProcesses = collected
+                self.processSampling.lastProcessSampleTime = Date().timeIntervalSinceReferenceDate
                 if publishProcesses {
                     groups = Self.buildAppGroups(from: collected)
+                    highLoadCount = collected.reduce(0) {
+                        $0 + (ProcessItem.isHighLoad(cpu: $1.cpuPercent, memory: $1.memoryBytes, totalMemory: totalMemoryBytes) ? 1 : 0)
+                    }
                 }
                 let energy = self.updateAndBuildAppEnergy(from: collected, buildList: shouldScanEnergy)
                 if shouldScanEnergy {
@@ -843,7 +1009,7 @@ final class SystemMonitor: ObservableObject {
                     for p in collected {
                         for rule in rules {
                             let key = "\(rule.id.uuidString)-\(p.pid)"
-                            if self.sampling.appliedRuleKeys.contains(key) { continue }
+                            if self.processSampling.appliedRuleKeys.contains(key) { continue }
                             let pattern = rule.matchPattern.lowercased()
                             guard !pattern.isEmpty else { continue }
                             if p.name.lowercased().contains(pattern) || p.executablePath.lowercased().contains(pattern) {
@@ -857,7 +1023,7 @@ final class SystemMonitor: ObservableObject {
                                     ok = ProcessCollector.setNiceValue(pid: p.pid, nice: -5)
                                 }
                                 if ok {
-                                    self.sampling.appliedRuleKeys.insert(key)
+                                    self.processSampling.appliedRuleKeys.insert(key)
                                     triggeredRuleIDs.append(rule.id)
                                 }
                             }
@@ -866,58 +1032,33 @@ final class SystemMonitor: ObservableObject {
                 }
             }
 
-            // 8. 仅当用户正在看端口页面或手动刷新时，才扫描全机 Socket 端口
+            // 仅当用户正在看端口页面或手动刷新时，才扫描全机 Socket 端口
             var portScan: PortScanResult?
             if shouldScanConnections, let procList {
-                portScan = self.sampling.portLockScanner.scanConnections(processes: procList)
+                portScan = self.processSampling.portLockScanner.scanConnections(processes: procList)
                 self.lastConnectionsScanTime = now
             }
 
-            // 9. 进程页右侧详情：仅针对当前选中的单个 PID 扫端口。
+            // 进程页右侧详情：仅针对当前选中的单个 PID 扫端口；受限进程降频，已退出进程不拉起 nettop。
             var selectedPorts: PortScanResult?
-            if let selPid = currentSelectedPid,
-               (forceAll || self.lastSelectedPidPortScanTime == 0 || (now - self.lastSelectedPidPortScanTime) >= 2.0) {
-                let procName = procList?.first(where: { $0.pid == selPid })?.name ?? "PID \(selPid)"
-                selectedPorts = self.sampling.portLockScanner.scanConnections(forPid: selPid, processName: procName)
-                self.lastSelectedPidPortScanTime = now
-            }
-
-            // 实时曲线与本地快照共用采样时间及单位，未采集的指标留空。
-            let sample = PerformanceSample(
-                timestamp: now + Date.timeIntervalBetween1970AndReferenceDate,
-                cpu: cpuSnap, memory: memSnap, disk: diskSnap, network: netSnap, gpu: gpuSnap,
-                battery: batSnap, thermal: sampledThermal
-            )
-            // 10. 每 10 秒写一次本地历史记录
-            if shouldRecordHistory {
-                self.lastHistoryRecordTime = now
-                let top = HistoryTopProcess.capture(procList ?? [], totalMemory: memSnap.totalBytes)
-                self.historyStore.record(sample, topProcesses: top) { [weak self] error in
-                    Task { @MainActor in
-                        self?.showToast(L10n.t("历史记录写入失败", "History write failed") + " · " + error.localizedDescription)
+            if let selPid = currentSelectedPid, shouldScanSelectedPorts {
+                let source = procList ?? self.processSampling.lastProcesses
+                if let selectedProc = source.first(where: { $0.pid == selPid }) {
+                    let isRestricted = selectedProc.isSystemRestricted
+                    let restrictedDue = forceAll || self.lastSelectedPidPortScanTime == 0 || (now - self.lastSelectedPidPortScanTime) >= 10.0
+                    if !isRestricted || restrictedDue {
+                        selectedPorts = self.processSampling.portLockScanner.scanConnections(
+                            forPid: selPid,
+                            processName: selectedProc.name,
+                            allowSystemTableFallback: isRestricted ? restrictedDue : forceAll
+                        )
+                        self.lastSelectedPidPortScanTime = now
                     }
-                }
-                if self.lastPruneTime == 0 || (now - self.lastPruneTime) >= 300.0 {
-                    self.lastPruneTime = now
-                    self.historyStore.pruneOlderThan(days: retentionDays)
                 }
             }
 
             Task { @MainActor in
-                // 单次采样合并触发一次 objectWillChange，替代逐字段 @Published 的数十次广播
-                if self.isMainWindowVisible || self.isPopoverVisible { self.objectWillChange.send() }
-                self.cpu = cpuSnap
-                self.memory = memSnap
-                self.performanceHistory.append(sample, isSnapshot: shouldRecordHistory)
-                if let netSnap { self.network = netSnap }
-                if let diskSnap { self.disk = diskSnap }
-                if let gpuSnap { self.gpu = gpuSnap }
-                if let batSnap {
-                    self.battery = batSnap
-                    SystemToolManager.shared.updateBatteryTelemetry(batSnap)
-                    if self.timer != nil { self.scheduleTimer() }
-                }
-                self.thermal = thermalSnap
+                self.publishUIUpdate(deferIfProcessesInFlight: false)
                 if let energySnap {
                     self.appEnergyState.apply(
                         liveItems: energySnap.liveItems,
@@ -929,12 +1070,15 @@ final class SystemMonitor: ObservableObject {
                     )
                 }
                 if let procList {
-                    self.advisor.update(processes: procList, cpu: cpuSnap, battery: self.battery, thermal: thermalSnap,
+                    self.advisor.update(processes: procList, cpu: self.cpu, battery: self.battery, thermal: self.thermal,
                                         sampledAt: now, popoverOpen: self.isPopoverVisible)
                 }
                 if let procList, let groups {
                     self.processes = procList
                     self.appGroups = groups
+                    if let highLoadCount {
+                        self.highLoadProcessCount = highLoadCount
+                    }
                     self.terminationState.prune(liveProcesses: procList)
                     self.runningAppCount = groups.reduce(0) { $0 + ($1.bundlePath != nil ? 1 : 0) }
                     if self.selectedPid == nil {
@@ -957,22 +1101,74 @@ final class SystemMonitor: ObservableObject {
                     }
                 }
 
-                self.isSampling = false
-                let finishedFirstSample = !self.hasCompletedInitialSample
-                if finishedFirstSample {
-                    self.hasCompletedInitialSample = true
+                self.isSamplingProcesses = false
+                if procList != nil {
+                    if !self.hasCompletedInitialProcesses {
+                        self.hasCompletedInitialProcesses = true
+                    }
+                    self.completeInitialSampleIfReady()
                 }
-                self.onMenuBarUpdate?()
-                if finishedFirstSample {
-                    let callback = self.onInitialSampleComplete
-                    self.onInitialSampleComplete = nil
-                    callback?()
-                }
-                if let pending = self.pendingRefresh {
-                    self.pendingRefresh = nil
+                if let pending = self.pendingProcessRefresh {
+                    self.pendingProcessRefresh = nil
                     let needsConnections = pending.connections && portScan == nil
                     if needsConnections || pending.forceAll {
-                        self.sampleNow(includeConnections: needsConnections, forceAll: pending.forceAll)
+                        self.sampleProcessesNow(includeConnections: needsConnections, forceAll: pending.forceAll)
+                    }
+                }
+            }
+        }
+    }
+
+    nonisolated private func enqueueHistoryRecord(
+        sample: PerformanceSample,
+        totalMemoryBytes: UInt64,
+        includeInspectorDetails: Bool,
+        qos: DispatchQoS
+    ) {
+        processQueue.async(qos: qos) { [weak self] in
+            guard let self else { return }
+            let now = Date().timeIntervalSinceReferenceDate
+            let reused = !self.processSampling.lastProcesses.isEmpty && (now - self.processSampling.lastProcessSampleTime) < 2.0
+            let procList: [ProcessItem]
+            var groups: [AppProcessGroup]? = nil
+            var highLoadCount: Int? = nil
+            if reused {
+                procList = self.processSampling.lastProcesses
+            } else {
+                let collected = self.processSampling.processCollector.collectProcesses(includeInspectorDetails: includeInspectorDetails)
+                self.processSampling.lastProcesses = collected
+                self.processSampling.lastProcessSampleTime = Date().timeIntervalSinceReferenceDate
+                _ = self.updateAndBuildAppEnergy(from: collected, buildList: false)
+                if includeInspectorDetails {
+                    groups = Self.buildAppGroups(from: collected)
+                    highLoadCount = collected.reduce(0) {
+                        $0 + (ProcessItem.isHighLoad(cpu: $1.cpuPercent, memory: $1.memoryBytes, totalMemory: totalMemoryBytes) ? 1 : 0)
+                    }
+                }
+                procList = collected
+            }
+            let top = HistoryTopProcess.capture(procList, totalMemory: totalMemoryBytes)
+            self.historyStore.record(sample, topProcesses: top) { [weak self] error in
+                Task { @MainActor in
+                    self?.showToast(L10n.t("历史记录写入失败", "History write failed") + " · " + error.localizedDescription)
+                }
+            }
+            guard !reused else { return }
+            Task { @MainActor in
+                self.advisor.update(processes: procList, cpu: self.cpu, battery: self.battery, thermal: self.thermal,
+                                    sampledAt: now, popoverOpen: self.isPopoverVisible)
+                if includeInspectorDetails, let groups,
+                   ((self.isMainWindowVisible || self.isPopoverVisible) && !(self.isMainWindowVisible && self.activeNav == .processes)) || self.processes.isEmpty {
+                    self.publishUIUpdate(deferIfProcessesInFlight: false)
+                    self.processes = procList
+                    self.appGroups = groups
+                    if let highLoadCount {
+                        self.highLoadProcessCount = highLoadCount
+                    }
+                    self.terminationState.prune(liveProcesses: procList)
+                    self.runningAppCount = groups.reduce(0) { $0 + ($1.bundlePath != nil ? 1 : 0) }
+                    if self.selectedPid == nil {
+                        self.selectedPid = procList.max(by: { $0.cpuPercent < $1.cpuPercent })?.pid
                     }
                 }
             }
@@ -982,9 +1178,9 @@ final class SystemMonitor: ObservableObject {
     func refreshSelectedProcessConnections() {
         guard let pid = selectedPid else { return }
         let procName = processes.first(where: { $0.pid == pid })?.name ?? "PID \(pid)"
-        workerQueue.async { [weak self] in
+        processQueue.async(qos: .userInitiated) { [weak self] in
             guard let self else { return }
-            let found = self.sampling.portLockScanner.scanConnections(forPid: pid, processName: procName)
+            let found = self.processSampling.portLockScanner.scanConnections(forPid: pid, processName: procName, allowSystemTableFallback: true)
             self.lastSelectedPidPortScanTime = Date().timeIntervalSinceReferenceDate
             Task { @MainActor in
                 if self.selectedPid == pid {
@@ -1012,6 +1208,7 @@ final class SystemMonitor: ObservableObject {
         try await historyStore.clearAll()
         objectWillChange.send()
         performanceHistory = PerformanceHistory()
+        refreshRecentHistoryCaches()
         onMenuBarUpdate?()
     }
 
@@ -1377,9 +1574,9 @@ final class SystemMonitor: ObservableObject {
 
     func refreshStorageVolumes() {
         SystemPermissionCenter.shared.refresh(.fullDiskAccess)
-        workerQueue.async { [weak self] in
+        workerQueue.async(qos: .userInitiated) { [weak self] in
             guard let self else { return }
-            let volumes = self.sampling.netDiskCollector.refreshVolumesNow(forceImportant: true)
+            let volumes = self.metricsSampling.netDiskCollector.refreshVolumesNow(forceImportant: true)
             Task { @MainActor [weak self] in
                 self?.applyVolumeSnapshot(volumes)
             }
@@ -1912,11 +2109,11 @@ final class SystemMonitor: ObservableObject {
         fileLockTargetPath = path
         isScanningFileLocks = true
         fileLocksState.scanDiagnostics = nil
-        workerQueue.async { [weak self] in
+        auxiliaryQueue.async { [weak self] in
             guard let self else { return }
-            // 每次文件占用扫描都实时采集最新进程列表，避免停留在文件占用页时遗漏新启动的进程
-            let freshProcs = self.sampling.processCollector.collectProcesses(includeInspectorDetails: false)
-            let scanResult = self.sampling.portLockScanner.scanFileLocks(targetPath: path, processes: freshProcs)
+            // 使用独立扫描实例，避免文件占用扫描阻塞核心指标或进程实时刷新
+            let freshProcs = ProcessCollector().collectProcesses(includeInspectorDetails: false)
+            let scanResult = PortAndFileLockScanner().scanFileLocks(targetPath: path, processes: freshProcs)
             Task { @MainActor in
                 self.fileLocks = scanResult.locks
                 self.fileLocksState.scanDiagnostics = scanResult.diagnostics
@@ -1943,7 +2140,7 @@ final class SystemMonitor: ObservableObject {
     func refreshStartupItems() {
         let liveSnapshot = processes
         isLoadingStartupItems = true
-        workerQueue.async { [weak self] in
+        auxiliaryQueue.async { [weak self] in
             guard let self else { return }
             let items = self.startupManager.scanStartupItems(liveProcesses: liveSnapshot)
             Task { @MainActor in
@@ -2145,7 +2342,7 @@ final class SystemMonitor: ObservableObject {
         let delay: TimeInterval = force ? 1.25 : 1.5
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self else { return }
-            self.workerQueue.async { [weak self] in
+            self.auxiliaryQueue.async { [weak self] in
                 guard let self else { return }
                 let survivors = ProcessCollector.liveSurvivors(from: targets)
                 let survivorPidSet = Set(survivors.map(\.pid))
@@ -2845,7 +3042,7 @@ final class SystemMonitor: ObservableObject {
     }
 
     func refreshBatteryEnergyNow() {
-        workerQueue.async { [weak self] in
+        processQueue.async { [weak self] in
             self?.lastEnergySampleTime = 0
         }
         sampleNow(includeConnections: false, forceAll: false)
@@ -2956,10 +3153,10 @@ final class SystemMonitor: ObservableObject {
 
     func resetAppEnergyStats() {
         let resetDate = Date()
-        workerQueue.async { [weak self] in
+        processQueue.async(qos: .userInitiated) { [weak self] in
             guard let self else { return }
             // 先推进一次基线采样，确保所有当前存活进程都已登记进 seenEnergyPids
-            let baseline = self.sampling.processCollector.collectProcesses(includeInspectorDetails: false)
+            let baseline = self.processSampling.processCollector.collectProcesses(includeInspectorDetails: false)
             self.appEnergyTotalNj.removeAll()
             self.appEnergySmoothedWatts.removeAll()
             self.appEnergyMeta.removeAll()
@@ -3224,7 +3421,7 @@ final class SystemMonitor: ObservableObject {
                 totalHandles: procs.reduce(0) { $0 + $1.handleCount },
                 processes: sorted
             )
-        }
+        }.sorted { $0.totalCPU > $1.totalCPU }
     }
 
     func buildProcessTree(filtered: [ProcessItem]) -> [ProcessTreeNode] {
