@@ -324,6 +324,18 @@ final class SystemMonitor: ObservableObject {
         }
     }
 
+    /// 进程列表轻量变更信号：
+    /// 隔离 0.5–1s 的 CPU/内存图表采样刷新，仅在进程快照、选中 PID 实际变更时通知进程表重算。
+    @MainActor
+    final class ProcessListSignal: ObservableObject {
+        @Published private(set) var revision: UInt64 = 0
+        @Published fileprivate(set) var selectedPid: Int32? = nil
+
+        func bumpRevision() {
+            revision &+= 1
+        }
+    }
+
     let navigation = NavigationState()
     let connectionsState = ConnectionsState()
     let fileLocksState = FileLocksState()
@@ -332,6 +344,7 @@ final class SystemMonitor: ObservableObject {
     let uninstallerState = UninstallerState()
     let appEnergyState = AppEnergyState()
     let terminationState = TerminationState()
+    let processListSignal = ProcessListSignal()
 
     // Live Metrics (高频采样字段：每次 tick 合并发送一次 objectWillChange，避免逐字段重复广播)
     var cpu = CPUMetrics()
@@ -372,6 +385,11 @@ final class SystemMonitor: ObservableObject {
             if selectedPid != newValue {
                 objectWillChange.send()
                 selectedProcessPorts = PortScanResult()
+            }
+        }
+        didSet {
+            if processListSignal.selectedPid != selectedPid {
+                processListSignal.selectedPid = selectedPid
             }
         }
     }
@@ -1084,6 +1102,7 @@ final class SystemMonitor: ObservableObject {
                     if self.selectedPid == nil {
                         self.selectedPid = procList.max(by: { $0.cpuPercent < $1.cpuPercent })?.pid
                     }
+                    self.processListSignal.bumpRevision()
                 }
                 if let portScan {
                     self.connectionsState.scan = portScan
@@ -1170,6 +1189,7 @@ final class SystemMonitor: ObservableObject {
                     if self.selectedPid == nil {
                         self.selectedPid = procList.max(by: { $0.cpuPercent < $1.cpuPercent })?.pid
                     }
+                    self.processListSignal.bumpRevision()
                 }
             }
         }
@@ -3403,7 +3423,10 @@ final class SystemMonitor: ObservableObject {
                 if a.pid == primary.pid { return true }
                 if b.pid == primary.pid { return false }
                 if a.cpuPercent != b.cpuPercent { return a.cpuPercent > b.cpuPercent }
-                return a.memoryBytes > b.memoryBytes
+                if a.memoryBytes != b.memoryBytes { return a.memoryBytes > b.memoryBytes }
+                let nameCmp = a.name.localizedCaseInsensitiveCompare(b.name)
+                if nameCmp != .orderedSame { return nameCmp == .orderedAscending }
+                return a.pid < b.pid
             }
             let totalRead = procs.reduce(0) { $0 + $1.diskReadBytesPerSec }
             let totalWrite = procs.reduce(0) { $0 + $1.diskWriteBytesPerSec }
@@ -3421,7 +3444,22 @@ final class SystemMonitor: ObservableObject {
                 totalHandles: procs.reduce(0) { $0 + $1.handleCount },
                 processes: sorted
             )
-        }.sorted { $0.totalCPU > $1.totalCPU }
+        }.sorted { a, b in
+            if a.totalCPU != b.totalCPU { return a.totalCPU > b.totalCPU }
+            if a.totalMemoryBytes != b.totalMemoryBytes { return a.totalMemoryBytes > b.totalMemoryBytes }
+            let nameCmp = a.appName.localizedCaseInsensitiveCompare(b.appName)
+            if nameCmp != .orderedSame { return nameCmp == .orderedAscending }
+            if a.primaryPid != b.primaryPid { return a.primaryPid < b.primaryPid }
+            return a.groupKey < b.groupKey
+        }
+    }
+
+    nonisolated private static func treeProcessOrder(_ a: ProcessItem, _ b: ProcessItem) -> Bool {
+        if a.cpuPercent != b.cpuPercent { return a.cpuPercent > b.cpuPercent }
+        if a.memoryBytes != b.memoryBytes { return a.memoryBytes > b.memoryBytes }
+        let nameCmp = a.name.localizedCaseInsensitiveCompare(b.name)
+        if nameCmp != .orderedSame { return nameCmp == .orderedAscending }
+        return a.pid < b.pid
     }
 
     func buildProcessTree(filtered: [ProcessItem]) -> [ProcessTreeNode] {
@@ -3437,14 +3475,14 @@ final class SystemMonitor: ObservableObject {
             }
         }
 
-        roots.sort { $0.cpuPercent > $1.cpuPercent }
+        roots.sort(by: Self.treeProcessOrder)
         var out: [ProcessTreeNode] = []
         var visited: Set<Int32> = []
 
         func walk(_ proc: ProcessItem, depth: Int) {
             if visited.contains(proc.pid) { return }
             visited.insert(proc.pid)
-            let kids = (childrenMap[proc.pid] ?? []).sorted { $0.cpuPercent > $1.cpuPercent }
+            let kids = (childrenMap[proc.pid] ?? []).sorted(by: Self.treeProcessOrder)
             out.append(ProcessTreeNode(process: proc, depth: min(depth, 6), hasChildren: !kids.isEmpty))
             for k in kids {
                 walk(k, depth: depth + 1)
