@@ -446,18 +446,27 @@ private struct PopoverEditorCanvasPreview: View {
     let snapshot: PopoverEditorSnapshot
 
     /// 拖拽排序/改宽期间仅改本地草稿，松手时一次性写回 AppSettings，避免每帧触发全应用重绘与落盘
+    private enum CanvasDragMode {
+        case none
+        case ignored
+        case reorder
+        case resize
+    }
+
     @State private var draftLayout: PopoverLayoutConfig
     @State private var frameBox = LayoutFrameBox<PopoverWidgetKind>()
     @State private var hoveredKind: PopoverWidgetKind? = nil
+    @State private var hoveredResizeKind: PopoverWidgetKind? = nil
+    @State private var dragMode: CanvasDragMode = .none
     @State private var draggingKind: PopoverWidgetKind? = nil
     @State private var dragCardSize: CGSize = .zero
     @State private var dragGrabOffset: CGSize = .zero
     @State private var dragPointerLocation: CGPoint = .zero
-    @State private var didIgnoreCurrentDrag: Bool = false
     @State private var lastReorderSwapAt: Date = .distantPast
     @State private var resizingKind: PopoverWidgetKind? = nil
-    @State private var resizingCardMinX: CGFloat = 0
+    @State private var resizingInitialWidth: CGFloat = 0
     @State private var isResizeCursorPushed: Bool = false
+    @GestureState private var isCanvasGestureActive: Bool = false
 
     init(settings: AppSettings, snapshot: PopoverEditorSnapshot) {
         self.settings = settings
@@ -539,7 +548,12 @@ private struct PopoverEditorCanvasPreview: View {
                 .onPreferenceChange(PopoverEditorFramePreferenceKey.self) { frames in
                     frameBox.rects = frames
                 }
-                .gesture(canvasReorderDragGesture)
+                .gesture(canvasInteractionGesture)
+                .onChangeCompat(of: isCanvasGestureActive) { active in
+                    if !active {
+                        finishActiveGestureIfNeeded()
+                    }
+                }
             }
 
             Divider().opacity(0.45)
@@ -561,6 +575,9 @@ private struct PopoverEditorCanvasPreview: View {
             }
         }
         .onDisappear {
+            hoveredKind = nil
+            hoveredResizeKind = nil
+            finishActiveGestureIfNeeded()
             if isResizeCursorPushed {
                 NSCursor.pop()
                 isResizeCursorPushed = false
@@ -604,48 +621,23 @@ private struct PopoverEditorCanvasPreview: View {
                 }
             }
             .overlay(alignment: .topTrailing) {
-                if isHovered || isResizing {
-                    HStack(spacing: 3) {
-                        if kind.isResizable {
-                            Button {
-                                withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) {
-                                    settings.popoverLayout.cycleSpan(for: kind)
-                                }
-                            } label: {
-                                Text(kind.localizedSpanTag(for: span))
-                                    .font(.system(size: 9.5, weight: .semibold).monospacedDigit())
-                                    .foregroundStyle(isResizing ? Color.white : TarsierPalette.accent)
-                                    .padding(.horizontal, 5.5)
-                                    .padding(.vertical, 2)
-                                    .background(
-                                        isResizing ? TarsierPalette.accentSolid : TarsierPalette.cardBackground,
-                                        in: Capsule()
-                                    )
-                                    .overlay(
-                                        Capsule().strokeBorder(TarsierPalette.accent.opacity(0.4), lineWidth: 0.75)
-                                    )
-                            }
-                            .buttonStyle(.plain)
-                            .help(L10n.t("点击切换宽度，或拖动右侧边缘调整", "Click to cycle width or drag right edge"))
+                if isHovered {
+                    Button {
+                        withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) {
+                            settings.popoverLayout.removeWidget(kind)
                         }
-
-                        Button {
-                            withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) {
-                                settings.popoverLayout.removeWidget(kind)
-                            }
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 8.5, weight: .bold))
-                                .foregroundStyle(TarsierPalette.danger)
-                                .frame(width: 17, height: 17)
-                                .background(TarsierPalette.cardBackground, in: Circle())
-                                .overlay(
-                                    Circle().strokeBorder(TarsierPalette.dangerPillBorder, lineWidth: 0.75)
-                                )
-                        }
-                        .buttonStyle(.plain)
-                        .help(L10n.t("移出画布", "Remove from popover"))
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 8.5, weight: .bold))
+                            .foregroundStyle(TarsierPalette.danger)
+                            .frame(width: 17, height: 17)
+                            .background(TarsierPalette.cardBackground, in: Circle())
+                            .overlay(
+                                Circle().strokeBorder(TarsierPalette.dangerPillBorder, lineWidth: 0.75)
+                            )
                     }
+                    .buttonStyle(.plain)
+                    .help(L10n.t("移出画布", "Remove from popover"))
                     .padding(4)
                     .shadow(color: .black.opacity(0.14), radius: 3, y: 1)
                 }
@@ -670,58 +662,139 @@ private struct PopoverEditorCanvasPreview: View {
             }
     }
 
-    private var canvasReorderDragGesture: some Gesture {
-        DragGesture(minimumDistance: 6, coordinateSpace: .named("popoverBentoEditor"))
-            .onChanged { value in
-                guard resizingKind == nil else { return }
-                if didIgnoreCurrentDrag { return }
+    private func hitWidget(at point: CGPoint) -> (key: PopoverWidgetKind, value: CGRect)? {
+        if let exact = frameBox.rects.first(where: { $0.value.contains(point) }) {
+            return (exact.key, exact.value)
+        }
+        if let trailingEdge = frameBox.rects.first(where: { entry in
+            let rect = entry.value
+            return entry.key.isResizable
+                && point.x >= rect.maxX
+                && point.x <= rect.maxX + 3
+                && point.y >= rect.minY
+                && point.y <= rect.maxY
+        }) {
+            return (trailingEdge.key, trailingEdge.value)
+        }
+        return nil
+    }
 
-                if draggingKind == nil {
-                    guard let hit = frameBox.rects.first(where: { $0.value.contains(value.startLocation) }) else {
-                        didIgnoreCurrentDrag = true
+    private var canvasInteractionGesture: some Gesture {
+        DragGesture(minimumDistance: 3, coordinateSpace: .named("popoverBentoEditor"))
+            .updating($isCanvasGestureActive) { _, state, _ in
+                state = true
+            }
+            .onChanged { value in
+                if dragMode == .ignored { return }
+
+                if dragMode == .none {
+                    guard let hit = hitWidget(at: value.startLocation) else {
+                        dragMode = .ignored
                         return
                     }
-                    // 避开右侧拉伸手柄，避免边缘拖宽误触发排序
-                    if hit.key.isResizable && value.startLocation.x > hit.value.maxX - 14 {
-                        didIgnoreCurrentDrag = true
-                        return
+                    // 右侧拉伸手柄区域立即进入改宽模式（手势挂在外层稳定容器上，避免行重组销毁手势导致卡死）
+                    if hit.key.isResizable && value.startLocation.x >= hit.value.maxX - 14 {
+                        draftLayout = settings.popoverLayout
+                        dragMode = .resize
+                        resizingKind = hit.key
+                        resizingInitialWidth = hit.value.width
+                        hoveredKind = nil
+                        hoveredResizeKind = hit.key
+                        syncResizeCursor()
+                    } else {
+                        guard hypot(value.translation.width, value.translation.height) >= 6 else { return }
+                        draftLayout = settings.popoverLayout
+                        dragMode = .reorder
+                        draggingKind = hit.key
+                        dragCardSize = hit.value.size
+                        dragGrabOffset = CGSize(
+                            width: value.startLocation.x - hit.value.midX,
+                            height: value.startLocation.y - hit.value.midY
+                        )
+                        dragPointerLocation = value.location
+                        hoveredKind = nil
+                        hoveredResizeKind = nil
+                        syncResizeCursor()
                     }
-                    draftLayout = settings.popoverLayout
-                    draggingKind = hit.key
-                    dragCardSize = hit.value.size
-                    dragGrabOffset = CGSize(
-                        width: value.startLocation.x - hit.value.midX,
-                        height: value.startLocation.y - hit.value.midY
-                    )
                 }
 
-                guard let current = draggingKind else { return }
-                dragPointerLocation = value.location
-
-                let now = Date()
-                guard now.timeIntervalSince(lastReorderSwapAt) >= 0.14 else { return }
-
-                if let targetEntry = frameBox.rects.first(where: { $0.key != current && $0.value.contains(value.location) }),
-                   let fromIdx = draftLayout.widgets.firstIndex(where: { $0.kind == current }),
-                   let toIdx = draftLayout.widgets.firstIndex(where: { $0.kind == targetEntry.key }),
-                   fromIdx != toIdx {
-                    lastReorderSwapAt = now
-                    withAnimation(.interactiveSpring(response: 0.22, dampingFraction: 0.86)) {
-                        draftLayout.moveWidget(from: fromIdx, to: toIdx)
+                switch dragMode {
+                case .resize:
+                    guard let kind = resizingKind else { return }
+                    let desiredWidth = max(20, resizingInitialWidth + value.translation.width)
+                    let targetCols = PopoverBentoGridMath.approximateColumns(
+                        forWidth: desiredWidth,
+                        totalWidth: innerWidth
+                    )
+                    let snapped = kind.nearestAllowedSpan(to: targetCols)
+                    let activeSpan = draftLayout.widgets.first(where: { $0.kind == kind })?.span ?? kind.defaultSpan
+                    if snapped != activeSpan {
+                        withAnimation(.interactiveSpring(response: 0.20, dampingFraction: 0.86)) {
+                            draftLayout.setSpan(snapped, for: kind)
+                        }
                     }
+
+                case .reorder:
+                    guard let current = draggingKind else { return }
+                    dragPointerLocation = value.location
+
+                    let now = Date()
+                    guard now.timeIntervalSince(lastReorderSwapAt) >= 0.14 else { return }
+
+                    if let targetEntry = frameBox.rects.first(where: { $0.key != current && $0.value.contains(value.location) }),
+                       let fromIdx = draftLayout.widgets.firstIndex(where: { $0.kind == current }),
+                       let toIdx = draftLayout.widgets.firstIndex(where: { $0.kind == targetEntry.key }),
+                       fromIdx != toIdx {
+                        lastReorderSwapAt = now
+                        withAnimation(.interactiveSpring(response: 0.22, dampingFraction: 0.86)) {
+                            draftLayout.moveWidget(from: fromIdx, to: toIdx)
+                        }
+                    }
+
+                case .none, .ignored:
+                    break
                 }
             }
             .onEnded { _ in
-                didIgnoreCurrentDrag = false
-                guard draggingKind != nil else { return }
-                let committed = draftLayout
-                withAnimation(.interactiveSpring(response: 0.20, dampingFraction: 0.88)) {
-                    draggingKind = nil
-                }
-                if committed != settings.popoverLayout {
-                    settings.popoverLayout = committed
-                }
+                finishActiveGestureIfNeeded()
             }
+    }
+
+    private func finishActiveGestureIfNeeded() {
+        let wasReordering = draggingKind != nil
+        let wasResizing = resizingKind != nil
+        dragMode = .none
+
+        guard wasReordering || wasResizing else {
+            syncResizeCursor()
+            return
+        }
+
+        let committed = draftLayout
+        if wasReordering {
+            withAnimation(.interactiveSpring(response: 0.20, dampingFraction: 0.88)) {
+                draggingKind = nil
+            }
+        }
+        resizingKind = nil
+        hoveredResizeKind = nil
+        hoveredKind = nil
+        syncResizeCursor()
+
+        if committed != settings.popoverLayout {
+            settings.popoverLayout = committed
+        }
+    }
+
+    private func syncResizeCursor() {
+        let shouldShow = (resizingKind != nil) || (draggingKind == nil && hoveredResizeKind != nil)
+        if shouldShow && !isResizeCursorPushed {
+            NSCursor.resizeLeftRight.push()
+            isResizeCursorPushed = true
+        } else if !shouldShow && isResizeCursorPushed {
+            NSCursor.pop()
+            isResizeCursorPushed = false
+        }
     }
 
     private func rightEdgeResizeHandle(kind: PopoverWidgetKind, currentSpan: Int, visible: Bool) -> some View {
@@ -734,51 +807,18 @@ private struct PopoverEditorCanvasPreview: View {
         .frame(maxHeight: .infinity)
         .contentShape(Rectangle())
         .onHover { hovering in
-            if hovering && !isResizeCursorPushed {
-                NSCursor.resizeLeftRight.push()
-                isResizeCursorPushed = true
-            } else if !hovering && isResizeCursorPushed && resizingKind == nil {
-                NSCursor.pop()
-                isResizeCursorPushed = false
+            if hovering {
+                hoveredResizeKind = kind
+            } else if hoveredResizeKind == kind {
+                hoveredResizeKind = nil
             }
+            syncResizeCursor()
         }
         .onTapGesture(count: 2) {
             withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) {
                 settings.popoverLayout.cycleSpan(for: kind)
             }
         }
-        .highPriorityGesture(
-            DragGesture(minimumDistance: 2, coordinateSpace: .named("popoverBentoEditor"))
-                .onChanged { value in
-                    if resizingKind == nil {
-                        draftLayout = settings.popoverLayout
-                        resizingKind = kind
-                        resizingCardMinX = frameBox.rects[kind]?.minX ?? PopoverLayoutConfig.canvasHorizontalPadding
-                    }
-                    guard resizingKind == kind else { return }
-                    let colStep = innerWidth / CGFloat(PopoverLayoutConfig.gridColumnCount)
-                    let desiredWidth = max(20, value.location.x - resizingCardMinX)
-                    let targetCols = Double(desiredWidth / colStep)
-                    let snapped = kind.nearestAllowedSpan(to: targetCols)
-                    let activeSpan = draftLayout.widgets.first(where: { $0.kind == kind })?.span ?? currentSpan
-                    if snapped != activeSpan {
-                        withAnimation(.interactiveSpring(response: 0.20, dampingFraction: 0.86)) {
-                            draftLayout.setSpan(snapped, for: kind)
-                        }
-                    }
-                }
-                .onEnded { _ in
-                    let committed = draftLayout
-                    resizingKind = nil
-                    if isResizeCursorPushed {
-                        NSCursor.pop()
-                        isResizeCursorPushed = false
-                    }
-                    if committed != settings.popoverLayout {
-                        settings.popoverLayout = committed
-                    }
-                }
-        )
     }
 
     // MARK: - 轻量高保真编辑器卡片渲染（零 Canvas 动画 / 零高频订阅）

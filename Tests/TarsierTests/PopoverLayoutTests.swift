@@ -148,4 +148,40 @@ struct PopoverLayoutTests {
         #expect(minimalHeight < classicHeight)
         #expect(classicHeight <= PopoverLayoutConfig.defaultMaxPanelHeight)
     }
+
+    @Test func approximateColumnsInvertsItemWidthAndSnapsDragDeltas() {
+        let total: CGFloat = 392
+        let gap: CGFloat = 8
+
+        for span in [2, 3, 4, 6, 12] {
+            let width = PopoverBentoGridMath.itemWidth(span: span, totalWidth: total, spacing: gap)
+            let cols = PopoverBentoGridMath.approximateColumns(forWidth: width, totalWidth: total, spacing: gap)
+            #expect(abs(cols - Double(span)) < 0.001)
+        }
+
+        // Chart widget: 6 -> 12 -> 6 via drag delta
+        let cpuStart = PopoverBentoGridMath.itemWidth(span: 6, totalWidth: total, spacing: gap)
+        let cpuWidenTarget = PopoverBentoGridMath.approximateColumns(forWidth: cpuStart + 120, totalWidth: total, spacing: gap)
+        #expect(PopoverWidgetKind.cpu.nearestAllowedSpan(to: cpuWidenTarget) == 12)
+        let cpuShrinkTarget = PopoverBentoGridMath.approximateColumns(forWidth: cpuStart - 20, totalWidth: total, spacing: gap)
+        #expect(PopoverWidgetKind.cpu.nearestAllowedSpan(to: cpuShrinkTarget) == 6)
+
+        // Status widget: 4 -> 6 -> 12 -> 4
+        let gpuStart = PopoverBentoGridMath.itemWidth(span: 4, totalWidth: total, spacing: gap)
+        let gpuHalf = PopoverBentoGridMath.itemWidth(span: 6, totalWidth: total, spacing: gap)
+        let gpuFull = PopoverBentoGridMath.itemWidth(span: 12, totalWidth: total, spacing: gap)
+        #expect(PopoverWidgetKind.gpu.nearestAllowedSpan(to: PopoverBentoGridMath.approximateColumns(forWidth: gpuStart + (gpuHalf - gpuStart), totalWidth: total, spacing: gap)) == 6)
+        #expect(PopoverWidgetKind.gpu.nearestAllowedSpan(to: PopoverBentoGridMath.approximateColumns(forWidth: gpuStart + (gpuFull - gpuStart), totalWidth: total, spacing: gap)) == 12)
+        #expect(PopoverWidgetKind.gpu.nearestAllowedSpan(to: PopoverBentoGridMath.approximateColumns(forWidth: gpuFull - (gpuFull - gpuStart), totalWidth: total, spacing: gap)) == 4)
+
+        // Tool widget: 3 -> 2 (icon mode) -> 6 -> 12 -> 3
+        let toolStart = PopoverBentoGridMath.itemWidth(span: 3, totalWidth: total, spacing: gap)
+        let toolIcon = PopoverBentoGridMath.itemWidth(span: 2, totalWidth: total, spacing: gap)
+        let toolHalf = PopoverBentoGridMath.itemWidth(span: 6, totalWidth: total, spacing: gap)
+        let toolFull = PopoverBentoGridMath.itemWidth(span: 12, totalWidth: total, spacing: gap)
+        #expect(PopoverWidgetKind.toolKeepAwake.nearestAllowedSpan(to: PopoverBentoGridMath.approximateColumns(forWidth: toolStart + (toolIcon - toolStart), totalWidth: total, spacing: gap)) == 2)
+        #expect(PopoverWidgetKind.toolKeepAwake.nearestAllowedSpan(to: PopoverBentoGridMath.approximateColumns(forWidth: toolStart + (toolHalf - toolStart), totalWidth: total, spacing: gap)) == 6)
+        #expect(PopoverWidgetKind.toolKeepAwake.nearestAllowedSpan(to: PopoverBentoGridMath.approximateColumns(forWidth: toolStart + (toolFull - toolStart), totalWidth: total, spacing: gap)) == 12)
+        #expect(PopoverWidgetKind.toolKeepAwake.nearestAllowedSpan(to: PopoverBentoGridMath.approximateColumns(forWidth: toolFull - (toolFull - toolStart), totalWidth: total, spacing: gap)) == 3)
+    }
 }

@@ -13,6 +13,19 @@ enum PopoverBentoGridMath {
         let unit = (totalWidth - CGFloat(columns - 1) * spacing) / CGFloat(columns)
         return max(0, CGFloat(clampedSpan) * unit + CGFloat(clampedSpan - 1) * spacing)
     }
+
+    static func approximateColumns(
+        forWidth width: CGFloat,
+        totalWidth: CGFloat,
+        spacing: CGFloat = PopoverLayoutConfig.gridSpacing,
+        columns: Int = PopoverLayoutConfig.gridColumnCount
+    ) -> Double {
+        let unit = (totalWidth - CGFloat(columns - 1) * spacing) / CGFloat(columns)
+        let pitch = unit + spacing
+        guard pitch > 0 else { return 1 }
+        let cols = Double((max(0, width) + spacing) / pitch)
+        return max(1, min(Double(columns), cols))
+    }
 }
 
 /// 悬浮面板硬件与工具小组件统一渲染器（同时供真实浮窗与设置页 1:1 实时排版画布复用）
