@@ -52,16 +52,27 @@ enum PopoverWidgetKind: String, Codable, CaseIterable, Identifiable, Hashable, S
     case toolKeepAwake
     case toolChargeLimit
     case toolKeyboardLock
+    case toolEjectAllVolumes
+    case toolSleepAssertions
+    case toolDisplaySleepNow
+    case toolLockScreen
+    case toolScreenTest
     case toolHideDesktopIcons
     case toolShowHiddenFiles
+    case toolToggleAppearance
+    case toolClipboardClean
+    case toolClearQuarantine
+    case toolDSStoreManager
     case toolFlushDNS
     case toolSystemProxyReset
     case toolRestartWiFi
+    case toolNetworkDiagnostics
     case toolRestartFinder
     case toolRestartDock
     case toolRestartCoreAudio
     case toolRestartBluetooth
     case toolRebuildLaunchServices
+    case toolResetQuickLook
 
     // 4. 列表与交互面板（固定 12 通栏）
     case tabGroup
@@ -80,10 +91,13 @@ enum PopoverWidgetKind: String, Codable, CaseIterable, Identifiable, Hashable, S
         case .gpu, .battery, .thermal:
             return .status
         case .toolKeepAwake, .toolChargeLimit, .toolKeyboardLock,
-             .toolHideDesktopIcons, .toolShowHiddenFiles,
-             .toolFlushDNS, .toolSystemProxyReset, .toolRestartWiFi,
+             .toolEjectAllVolumes, .toolSleepAssertions, .toolDisplaySleepNow,
+             .toolLockScreen, .toolScreenTest,
+             .toolHideDesktopIcons, .toolShowHiddenFiles, .toolToggleAppearance,
+             .toolClipboardClean, .toolClearQuarantine, .toolDSStoreManager,
+             .toolFlushDNS, .toolSystemProxyReset, .toolRestartWiFi, .toolNetworkDiagnostics,
              .toolRestartFinder, .toolRestartDock, .toolRestartCoreAudio,
-             .toolRestartBluetooth, .toolRebuildLaunchServices:
+             .toolRestartBluetooth, .toolRebuildLaunchServices, .toolResetQuickLook:
             return .tools
         case .tabGroup, .procList, .portList, .fileLocks, .thermalPanel, .efficiency:
             return .panels
@@ -95,16 +109,27 @@ enum PopoverWidgetKind: String, Codable, CaseIterable, Identifiable, Hashable, S
         case .toolKeepAwake: return .keepAwake
         case .toolChargeLimit: return .chargeLimit
         case .toolKeyboardLock: return .keyboardLock
+        case .toolEjectAllVolumes: return .ejectAllVolumes
+        case .toolSleepAssertions: return .sleepAssertions
+        case .toolDisplaySleepNow: return .displaySleepNow
+        case .toolLockScreen: return .lockScreen
+        case .toolScreenTest: return .screenTest
         case .toolHideDesktopIcons: return .hideDesktopIcons
         case .toolShowHiddenFiles: return .showHiddenFiles
+        case .toolToggleAppearance: return .toggleAppearance
+        case .toolClipboardClean: return .clipboardClean
+        case .toolClearQuarantine: return .clearQuarantine
+        case .toolDSStoreManager: return .dsStoreManager
         case .toolFlushDNS: return .flushDNS
         case .toolSystemProxyReset: return .systemProxyReset
         case .toolRestartWiFi: return .restartWiFi
+        case .toolNetworkDiagnostics: return .networkDiagnostics
         case .toolRestartFinder: return .restartFinder
         case .toolRestartDock: return .restartDock
         case .toolRestartCoreAudio: return .restartCoreAudio
         case .toolRestartBluetooth: return .restartBluetooth
         case .toolRebuildLaunchServices: return .rebuildLaunchServices
+        case .toolResetQuickLook: return .resetQuickLook
         default: return nil
         }
     }
@@ -130,10 +155,13 @@ enum PopoverWidgetKind: String, Codable, CaseIterable, Identifiable, Hashable, S
         case .thermal:
             return 12
         case .toolKeepAwake, .toolChargeLimit, .toolKeyboardLock,
-             .toolHideDesktopIcons, .toolShowHiddenFiles,
-             .toolFlushDNS, .toolSystemProxyReset, .toolRestartWiFi,
+             .toolEjectAllVolumes, .toolSleepAssertions, .toolDisplaySleepNow,
+             .toolLockScreen, .toolScreenTest,
+             .toolHideDesktopIcons, .toolShowHiddenFiles, .toolToggleAppearance,
+             .toolClipboardClean, .toolClearQuarantine, .toolDSStoreManager,
+             .toolFlushDNS, .toolSystemProxyReset, .toolRestartWiFi, .toolNetworkDiagnostics,
              .toolRestartFinder, .toolRestartDock, .toolRestartCoreAudio,
-             .toolRestartBluetooth, .toolRebuildLaunchServices:
+             .toolRestartBluetooth, .toolRebuildLaunchServices, .toolResetQuickLook:
             return 3
         case .tabGroup, .procList, .portList, .fileLocks, .thermalPanel, .efficiency:
             return 12
@@ -206,16 +234,27 @@ enum PopoverWidgetKind: String, Codable, CaseIterable, Identifiable, Hashable, S
         case .toolKeepAwake: return L10n.t("防休眠", "Keep Awake")
         case .toolChargeLimit: return L10n.t("充电上限保护", "Charge Limit")
         case .toolKeyboardLock: return L10n.t("清洁键盘锁", "Keyboard Lock")
+        case .toolEjectAllVolumes: return L10n.t("推出外接磁盘", "Eject Volumes")
+        case .toolSleepAssertions: return L10n.t("休眠阻止项", "Sleep Blockers")
+        case .toolDisplaySleepNow: return L10n.t("立即关闭显示器", "Sleep Display")
+        case .toolLockScreen: return L10n.t("立即锁屏", "Lock Screen")
+        case .toolScreenTest: return L10n.t("屏幕坏点检测", "Screen Test")
         case .toolHideDesktopIcons: return L10n.t("隐藏桌面图标", "Hide Desktop")
         case .toolShowHiddenFiles: return L10n.t("显示隐藏文件", "Hidden Files")
+        case .toolToggleAppearance: return L10n.t("深浅色切换", "Appearance")
+        case .toolClipboardClean: return L10n.t("清空剪贴板", "Clear Clipboard")
+        case .toolClearQuarantine: return L10n.t("解除隔离属性", "Clear Quarantine")
+        case .toolDSStoreManager: return L10n.t(".DS_Store 管理", ".DS_Store")
         case .toolFlushDNS: return L10n.t("刷新 DNS", "Flush DNS")
         case .toolSystemProxyReset: return L10n.t("重置系统代理", "Reset Proxy")
         case .toolRestartWiFi: return L10n.t("重启 Wi-Fi", "Restart Wi-Fi")
+        case .toolNetworkDiagnostics: return L10n.t("网络自检", "Net Diagnostics")
         case .toolRestartFinder: return L10n.t("重启访达", "Restart Finder")
         case .toolRestartDock: return L10n.t("重启程序坞", "Restart Dock")
         case .toolRestartCoreAudio: return L10n.t("重启音频服务", "Restart Audio")
         case .toolRestartBluetooth: return L10n.t("重启蓝牙服务", "Restart Bluetooth")
         case .toolRebuildLaunchServices: return L10n.t("重建打开方式", "Rebuild Open With")
+        case .toolResetQuickLook: return L10n.t("重置快速查看", "Reset Quick Look")
         case .tabGroup: return L10n.t("聚合功能区", "Tabbed Hub")
         case .procList: return L10n.t("Top 进程", "Top Processes")
         case .portList: return L10n.t("监听端口", "Listening Ports")
@@ -233,16 +272,27 @@ enum PopoverWidgetKind: String, Codable, CaseIterable, Identifiable, Hashable, S
         case .toolKeepAwake: return L10n.t("防休眠", "Awake")
         case .toolChargeLimit: return L10n.t("限充", "Limit")
         case .toolKeyboardLock: return L10n.t("键盘锁", "KeyLock")
+        case .toolEjectAllVolumes: return L10n.t("推磁盘", "Eject")
+        case .toolSleepAssertions: return L10n.t("查休眠", "Sleep")
+        case .toolDisplaySleepNow: return L10n.t("息屏", "Dim")
+        case .toolLockScreen: return L10n.t("锁屏", "Lock")
+        case .toolScreenTest: return L10n.t("测屏", "Screen")
         case .toolHideDesktopIcons: return L10n.t("隐桌面", "Desktop")
         case .toolShowHiddenFiles: return L10n.t("隐藏项", "Dotfiles")
+        case .toolToggleAppearance: return L10n.t("深浅色", "Theme")
+        case .toolClipboardClean: return L10n.t("清剪贴", "Clip")
+        case .toolClearQuarantine: return L10n.t("解隔离", "Unblock")
+        case .toolDSStoreManager: return ".DS_Store"
         case .toolFlushDNS: return L10n.t("清 DNS", "DNS")
         case .toolSystemProxyReset: return L10n.t("清代理", "Proxy")
         case .toolRestartWiFi: return "Wi-Fi"
+        case .toolNetworkDiagnostics: return L10n.t("网诊", "NetDiag")
         case .toolRestartFinder: return L10n.t("访达", "Finder")
         case .toolRestartDock: return L10n.t("程序坞", "Dock")
         case .toolRestartCoreAudio: return L10n.t("音频", "Audio")
         case .toolRestartBluetooth: return L10n.t("蓝牙", "BT")
         case .toolRebuildLaunchServices: return L10n.t("打开方式", "OpenWith")
+        case .toolResetQuickLook: return L10n.t("预览", "QL")
         default: return localizedTitle
         }
     }
@@ -265,6 +315,61 @@ enum PopoverWidgetKind: String, Codable, CaseIterable, Identifiable, Hashable, S
             return L10n.t(
                 "一键清除残留的 HTTP / HTTPS / SOCKS / PAC 系统代理设置以恢复直连（需管理员或特权助手）。",
                 "Clears stale HTTP / HTTPS / SOCKS / PAC system proxies to restore direct connections (requires Helper or admin)."
+            )
+        case .toolLockScreen:
+            return L10n.t(
+                "立即锁定当前桌面并显示锁屏界面，离开座位时快速保护隐私。",
+                "Immediately locks your Mac session when stepping away."
+            )
+        case .toolScreenTest:
+            return L10n.t(
+                "全屏纯色/50% 灰/渐变/棋盘格检测，覆盖全部显示器，按 ESC 或右键退出。",
+                "Multi-display full-screen color, 50% gray, gradient, and grid test. Press ESC or right-click to exit."
+            )
+        case .toolDisplaySleepNow:
+            return L10n.t(
+                "立即关闭屏幕背光但不休眠系统，适合挂机编译或下载时省电防窥。",
+                "Turns off the display immediately while keeping the Mac awake for builds or downloads."
+            )
+        case .toolNetworkDiagnostics:
+            return L10n.t(
+                "点击打开「实用工具」查看本机 IP、网关、DNS 与 VPN 接口，并可手动触发分段连通性自检。",
+                "Opens Toolbox to inspect local IP, gateway, DNS, and VPN interfaces with an on-demand connectivity probe."
+            )
+        case .toolToggleAppearance:
+            return L10n.t(
+                "切换 macOS 浅色与深色外观（首次调用需授权「系统事件」自动化权限）。",
+                "Toggles macOS Light and Dark appearance (requires System Events automation approval on first use)."
+            )
+        case .toolClipboardClean:
+            return L10n.t(
+                "点击立即清空系统剪贴板；可在「实用工具」内使用「洗纯文本」去除富文本格式。",
+                "Clears the system clipboard immediately. Use Plain Text in Toolbox to strip rich formatting."
+            )
+        case .toolDSStoreManager:
+            return L10n.t(
+                "点击打开「实用工具」设置外接盘/网络盘防生成开关，并按目录清理 .DS_Store 文件。",
+                "Opens Toolbox to prevent .DS_Store on USB/network drives and clean existing files by folder."
+            )
+        case .toolEjectAllVolumes:
+            return L10n.t(
+                "安全推出全部外接磁盘、U 盘与镜像，遇到占用失败时可在「实用工具」联动排查占用进程。",
+                "Safely ejects all external drives, USB disks, and DMGs, linking to File Locks if a volume is busy."
+            )
+        case .toolSleepAssertions:
+            return L10n.t(
+                "点击打开「实用工具」查看当前阻止休眠或息屏的进程断言与最近唤醒记录。",
+                "Opens Toolbox to inspect active sleep-preventing assertions and recent wake log entries."
+            )
+        case .toolClearQuarantine:
+            return L10n.t(
+                "点击打开「实用工具」拖入应用或文件，查看隔离标记与签名状态后安全移除 com.apple.quarantine。",
+                "Opens Toolbox to inspect quarantine metadata and code signature before clearing com.apple.quarantine."
+            )
+        case .toolResetQuickLook:
+            return L10n.t(
+                "重启 Quick Look 预览服务并清空缩略图缓存，修复空格预览卡死或缩略图错乱。",
+                "Resets the Quick Look server and clears thumbnail caches to fix stuck previews or broken thumbnails."
             )
         case .toolRebuildLaunchServices:
             return L10n.t(

@@ -16,6 +16,11 @@ struct ToolboxView: View {
     @State private var searchText: String = ""
     @State private var showChargeLimitAdvanced: Bool = false
     @State private var showProxyInspectorPopover: Bool = false
+    @State private var showExternalVolumesPopover: Bool = false
+    @State private var showSleepInspectorPopover: Bool = false
+    @State private var showQuarantineSheet: Bool = false
+    @State private var showNetworkDiagnosticsPopover: Bool = false
+    @State private var showDSStoreSheet: Bool = false
 
     private var normalizedQuery: String {
         searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -37,20 +42,25 @@ struct ToolboxView: View {
     private var showKeyboardCard: Bool { matchesFilter(.keyboardLock) }
     private var showKeepAwakeCard: Bool { matchesFilter(.keepAwake) }
 
+    private var visiblePeripheralListTools: [SystemToolID] {
+        ([.ejectAllVolumes, .sleepAssertions, .displaySleepNow, .lockScreen, .screenTest] as [SystemToolID]).filter(matchesFilter)
+    }
+
     private var visibleNetworkTools: [SystemToolID] {
-        ([.flushDNS, .systemProxyReset, .restartWiFi] as [SystemToolID]).filter(matchesFilter)
+        ([.flushDNS, .systemProxyReset, .restartWiFi, .networkDiagnostics] as [SystemToolID]).filter(matchesFilter)
     }
 
     private var visibleFinderTools: [SystemToolID] {
-        ([.hideDesktopIcons, .showHiddenFiles] as [SystemToolID]).filter(matchesFilter)
+        ([.hideDesktopIcons, .showHiddenFiles, .toggleAppearance, .clipboardClean, .clearQuarantine, .dsStoreManager] as [SystemToolID]).filter(matchesFilter)
     }
 
     private var visibleRecoveryTools: [SystemToolID] {
-        ([.restartFinder, .restartDock, .restartCoreAudio, .restartBluetooth, .rebuildLaunchServices] as [SystemToolID]).filter(matchesFilter)
+        ([.restartFinder, .restartDock, .restartCoreAudio, .restartBluetooth, .rebuildLaunchServices, .resetQuickLook] as [SystemToolID]).filter(matchesFilter)
     }
 
     private var hasAnyVisibleTool: Bool {
         showChargeLimitCard || showKeyboardCard || showKeepAwakeCard
+            || !visiblePeripheralListTools.isEmpty
             || !visibleNetworkTools.isEmpty
             || !visibleFinderTools.isEmpty
             || !visibleRecoveryTools.isEmpty
@@ -83,9 +93,9 @@ struct ToolboxView: View {
                             }
                         }
 
-                        // 第二排：左右均衡分组清单卡（左：网络代理 3 项 + 访达开关 2 项；右：系统修复 5 项）
+                        // 第三排：左右均衡分组清单卡（左：网络代理 3 项 + 访达开关与隔离 3 项；右：外设与休眠 2 项 + 系统修复 6 项）
                         let hasLeftColumn = !visibleNetworkTools.isEmpty || !visibleFinderTools.isEmpty
-                        let hasRightColumn = !visibleRecoveryTools.isEmpty
+                        let hasRightColumn = !visiblePeripheralListTools.isEmpty || !visibleRecoveryTools.isEmpty
 
                         if hasLeftColumn && hasRightColumn {
                             AdaptiveCardGridLayout(minCardWidth: 420, spacing: 12) {
@@ -111,17 +121,35 @@ struct ToolboxView: View {
                                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
 
                                 VStack(spacing: 12) {
-                                    groupedListCard(
-                                        title: L10n.t("系统服务快速修复", "System Service Recovery"),
-                                        icon: "wrench.and.screwdriver",
-                                        accent: TarsierPalette.accent,
-                                        ids: visibleRecoveryTools
-                                    )
+                                    if !visiblePeripheralListTools.isEmpty {
+                                        groupedListCard(
+                                            title: L10n.t("外设与休眠工具", "Peripherals & Sleep"),
+                                            icon: "externaldrive",
+                                            accent: TarsierPalette.disk,
+                                            ids: visiblePeripheralListTools
+                                        )
+                                    }
+                                    if !visibleRecoveryTools.isEmpty {
+                                        groupedListCard(
+                                            title: L10n.t("系统服务快速修复", "System Service Recovery"),
+                                            icon: "wrench.and.screwdriver",
+                                            accent: TarsierPalette.accent,
+                                            ids: visibleRecoveryTools
+                                        )
+                                    }
                                     Spacer(minLength: 0)
                                 }
                                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                             }
                         } else {
+                            if !visiblePeripheralListTools.isEmpty {
+                                groupedListCard(
+                                    title: L10n.t("外设与休眠工具", "Peripherals & Sleep"),
+                                    icon: "externaldrive",
+                                    accent: TarsierPalette.disk,
+                                    ids: visiblePeripheralListTools
+                                )
+                            }
                             if !visibleNetworkTools.isEmpty {
                                 groupedListCard(
                                     title: L10n.t("网络与代理", "Network & Proxy"),
@@ -155,9 +183,24 @@ struct ToolboxView: View {
         }
         .onAppear {
             toolManager.refreshAllStates()
+            consumePendingInspector()
+        }
+        .onChangeCompat(of: toolManager.pendingInspectorTool) { _ in
+            consumePendingInspector()
+        }
+        .onChangeCompat(of: toolManager.lastEjectReport?.timestamp) { _ in
+            if let report = toolManager.lastEjectReport, !report.failures.isEmpty {
+                showExternalVolumesPopover = true
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             fanHelper.refreshStatus()
+        }
+        .sheet(isPresented: $showQuarantineSheet) {
+            QuarantineInspectorSheet(toolManager: toolManager)
+        }
+        .sheet(isPresented: $showDSStoreSheet) {
+            DSStoreManagerSheet(toolManager: toolManager)
         }
     }
 
@@ -929,8 +972,23 @@ struct ToolboxView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
             .onTapGesture {
-                if tool.id == .systemProxyReset {
+                switch tool.id {
+                case .systemProxyReset:
                     openProxyInspectorPopover()
+                case .ejectAllVolumes:
+                    openExternalVolumesPopover()
+                case .sleepAssertions:
+                    openSleepInspectorPopover()
+                case .clearQuarantine:
+                    showQuarantineSheet = true
+                case .networkDiagnostics:
+                    openNetworkDiagnosticsPopover()
+                case .dsStoreManager:
+                    showDSStoreSheet = true
+                case .screenTest:
+                    toolManager.runAction(.screenTest)
+                default:
+                    break
                 }
             }
 
@@ -1007,6 +1065,94 @@ struct ToolboxView: View {
                     .help(fullDetail)
                 }
             }
+        } else if tool.id == .ejectAllVolumes {
+            let count = toolManager.externalVolumes.count
+            let hasFailure = (toolManager.lastEjectReport?.failures.isEmpty == false)
+                && !toolManager.externalVolumes.isEmpty
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(hasFailure ? TarsierPalette.warning : (count > 0 ? TarsierPalette.disk : TarsierPalette.success))
+                    .frame(width: 5.5, height: 5.5)
+                Text(
+                    count == 0
+                        ? L10n.t("当前无外接磁盘或镜像", "No ejectable external drives mounted")
+                        : (hasFailure
+                            ? L10n.t("部分磁盘未能推出 · 点击排查占用进程", "Some drives busy · click to inspect locks")
+                            : L10n.t("已挂载 \(count) 个外接卷 · 点击查看或全部推出", "\(count) mounted · click to inspect or eject all"))
+                )
+                .font(.system(size: 11))
+                .foregroundStyle(hasFailure ? TarsierPalette.warning : .secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            }
+        } else if tool.id == .sleepAssertions {
+            let count = toolManager.sleepAssertions.count
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(count > 0 ? TarsierPalette.warning : TarsierPalette.success)
+                    .frame(width: 5.5, height: 5.5)
+                Text(
+                    count == 0
+                        ? L10n.t("当前可正常休眠 · 点击查看最近唤醒记录", "No active blockers · click to view wake log")
+                        : L10n.t("\(count) 项阻止休眠或息屏 · 点击查看详情", "\(count) active sleep \(count == 1 ? "blocker" : "blockers") · click to inspect")
+                )
+                .font(.system(size: 11))
+                .foregroundStyle(count > 0 ? TarsierPalette.warning : .secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            }
+        } else if tool.id == .networkDiagnostics {
+            let snap = toolManager.networkSnapshot
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(snap?.localIPv4 != nil ? TarsierPalette.success : TarsierPalette.warning)
+                    .frame(width: 5.5, height: 5.5)
+                Text(
+                    snap?.localIPv4.map { ip in
+                        let iface = snap?.primaryInterface ?? "LAN"
+                        return L10n.t("\(iface) · \(ip) · 点击查看 DNS 与自检", "\(iface) · \(ip) · click for DNS & probe")
+                    } ?? L10n.t("点击速查本机 IP、网关、DNS 与连通性自检", "Inspect local IP, gateway, DNS & connectivity probe")
+                )
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            }
+        } else if tool.id == .toggleAppearance {
+            Text(
+                toolManager.isSystemDarkMode
+                    ? L10n.t("当前为深色外观 · 切换为浅色", "Currently Dark · toggle to switch to Light")
+                    : L10n.t("当前为浅色外观 · 切换为深色", "Currently Light · toggle to switch to Dark")
+            )
+            .font(.system(size: 11))
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .truncationMode(.tail)
+        } else if tool.id == .dsStoreManager {
+            let usb = toolManager.dsStorePrefs.dontWriteUSBStores
+            let net = toolManager.dsStorePrefs.dontWriteNetworkStores
+            let desc: String = {
+                if usb && net {
+                    return L10n.t("已禁止外接卷与网络卷生成 · 点击清理目录", "Blocked on USB & network drives · click to clean folders")
+                } else if usb {
+                    return L10n.t("已禁止外接卷生成 · 点击管理与清理", "Blocked on USB drives · click to manage & clean")
+                } else if net {
+                    return L10n.t("已禁止网络卷生成 · 点击管理与清理", "Blocked on network drives · click to manage & clean")
+                }
+                return L10n.t("禁止外接盘/网络盘生成，或按目录清理", "Prevent on USB/network drives or clean a folder")
+            }()
+            HStack(spacing: 4) {
+                if usb || net {
+                    Circle()
+                        .fill(TarsierPalette.success)
+                        .frame(width: 5.5, height: 5.5)
+                }
+                Text(desc)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
         } else {
             Text(shortSubtitle(for: tool.id))
                 .font(.system(size: 11))
@@ -1036,6 +1182,123 @@ struct ToolboxView: View {
                 .popover(isPresented: $showProxyInspectorPopover, arrowEdge: .bottom) {
                     systemProxyInspectorPopover
                 }
+            }
+        } else if tool.id == .ejectAllVolumes {
+            HStack(spacing: 6) {
+                TarsierIconButton(systemImage: "arrow.clockwise", size: 24) {
+                    toolManager.refreshExternalVolumes()
+                }
+                .disabled(toolManager.isRefreshingExternalVolumes || isRunning)
+                .help(L10n.t("重新检测外接磁盘", "Refresh external volumes"))
+
+                TarsierActionButton(
+                    isRunning ? L10n.t("推出中...", "Ejecting...") : L10n.t("查看", "Inspect"),
+                    variant: .secondary,
+                    size: .compact
+                ) {
+                    openExternalVolumesPopover()
+                }
+                .popover(isPresented: $showExternalVolumesPopover, arrowEdge: .bottom) {
+                    ExternalVolumesInspectorPopover(toolManager: toolManager) { path in
+                        showExternalVolumesPopover = false
+                        monitor.openFileLocksForPath(path)
+                    }
+                }
+            }
+        } else if tool.id == .sleepAssertions {
+            TarsierActionButton(
+                L10n.t("查看", "Inspect"),
+                variant: .secondary,
+                size: .compact
+            ) {
+                openSleepInspectorPopover()
+            }
+            .popover(isPresented: $showSleepInspectorPopover, arrowEdge: .bottom) {
+                SleepAssertionsInspectorPopover(toolManager: toolManager) { pid in
+                    showSleepInspectorPopover = false
+                    monitor.selectedPid = pid
+                    monitor.selectNav(.processes)
+                }
+            }
+        } else if tool.id == .clearQuarantine {
+            TarsierActionButton(
+                L10n.t("检查", "Inspect"),
+                variant: .secondary,
+                size: .compact
+            ) {
+                showQuarantineSheet = true
+            }
+        } else if tool.id == .networkDiagnostics {
+            HStack(spacing: 6) {
+                TarsierIconButton(systemImage: "arrow.clockwise", size: 24) {
+                    toolManager.refreshNetworkSnapshot()
+                }
+                .disabled(toolManager.isRefreshingNetworkSnapshot || toolManager.isProbingConnectivity)
+                .help(L10n.t("刷新本地网络信息", "Refresh local network snapshot"))
+
+                TarsierActionButton(
+                    L10n.t("查看", "Inspect"),
+                    variant: .secondary,
+                    size: .compact
+                ) {
+                    openNetworkDiagnosticsPopover()
+                }
+                .popover(isPresented: $showNetworkDiagnosticsPopover, arrowEdge: .bottom) {
+                    NetworkDiagnosticsInspectorPopover(toolManager: toolManager) { _, label in
+                        monitor.showToast(label)
+                    }
+                }
+            }
+        } else if tool.id == .dsStoreManager {
+            TarsierActionButton(
+                L10n.t("管理", "Manage"),
+                variant: .secondary,
+                size: .compact
+            ) {
+                showDSStoreSheet = true
+            }
+        } else if tool.id == .clipboardClean {
+            HStack(spacing: 6) {
+                TarsierActionButton(
+                    L10n.t("洗纯文本", "Plain Text"),
+                    variant: .secondary,
+                    size: .compact
+                ) {
+                    toolManager.stripClipboardFormatting()
+                }
+                .help(L10n.t("去除网页或文档富文本格式，仅保留纯文本", "Strip rich formatting and keep plain text"))
+
+                TarsierActionButton(
+                    L10n.t("清空", "Clear"),
+                    variant: .secondary,
+                    size: .compact
+                ) {
+                    toolManager.runAction(.clipboardClean)
+                }
+            }
+        } else if tool.id == .displaySleepNow {
+            TarsierActionButton(
+                L10n.t("息屏", "Sleep"),
+                variant: .secondary,
+                size: .compact
+            ) {
+                toolManager.runAction(.displaySleepNow)
+            }
+        } else if tool.id == .lockScreen {
+            TarsierActionButton(
+                L10n.t("锁屏", "Lock"),
+                variant: .secondary,
+                size: .compact
+            ) {
+                toolManager.runAction(.lockScreen)
+            }
+        } else if tool.id == .screenTest {
+            TarsierActionButton(
+                toolManager.isScreenTestActive ? L10n.t("退出", "Exit") : L10n.t("开始检测", "Start"),
+                variant: toolManager.isScreenTestActive ? .primary(accent: TarsierPalette.gpu) : .secondary,
+                size: .compact
+            ) {
+                toolManager.runAction(.screenTest)
             }
         } else if isRunning {
             ProgressView()
@@ -1067,6 +1330,18 @@ struct ToolboxView: View {
                 .toggleStyle(.switch)
                 .controlSize(.small)
 
+            case .toggleAppearance:
+                Toggle(
+                    "",
+                    isOn: Binding(
+                        get: { toolManager.isSystemDarkMode },
+                        set: { _ in toolManager.toggleSystemAppearance() }
+                    )
+                )
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+
             default:
                 TarsierActionButton(
                     L10n.t("执行", "Run"),
@@ -1085,6 +1360,52 @@ struct ToolboxView: View {
         showProxyInspectorPopover = true
         if toolManager.proxySnapshots.isEmpty && !toolManager.isInspectingProxies {
             toolManager.refreshProxySnapshots()
+        }
+    }
+
+    private func openExternalVolumesPopover() {
+        showExternalVolumesPopover = true
+        if !toolManager.isRefreshingExternalVolumes {
+            toolManager.refreshExternalVolumes()
+        }
+    }
+
+    private func openSleepInspectorPopover() {
+        showSleepInspectorPopover = true
+        toolManager.refreshSleepAssertions()
+        if !toolManager.wakeLogLoadedOnce && !toolManager.isLoadingWakeEvents {
+            toolManager.refreshWakeEvents()
+        }
+    }
+
+    private func openNetworkDiagnosticsPopover() {
+        showNetworkDiagnosticsPopover = true
+        if !toolManager.isRefreshingNetworkSnapshot {
+            toolManager.refreshNetworkSnapshot()
+        }
+    }
+
+    private func consumePendingInspector() {
+        guard let target = toolManager.pendingInspectorTool else { return }
+        toolManager.pendingInspectorTool = nil
+        switch target {
+        case .sleepAssertions:
+            selectedCategory = .all
+            openSleepInspectorPopover()
+        case .clearQuarantine:
+            selectedCategory = .all
+            showQuarantineSheet = true
+        case .ejectAllVolumes:
+            selectedCategory = .all
+            openExternalVolumesPopover()
+        case .networkDiagnostics:
+            selectedCategory = .all
+            openNetworkDiagnosticsPopover()
+        case .dsStoreManager:
+            selectedCategory = .all
+            showDSStoreSheet = true
+        default:
+            break
         }
     }
 
@@ -1428,10 +1749,22 @@ struct ToolboxView: View {
             return L10n.t("重启蓝牙守护进程解决外设反复断连", "Restart bluetoothd when peripherals fail to reconnect")
         case .rebuildLaunchServices:
             return L10n.t("清理文件右键「打开方式」中重复的旧版应用", "Remove duplicate entries in Finder's Open With menu")
+        case .resetQuickLook:
+            return L10n.t("重启预览服务并清空缩略图缓存，修复空格预览卡死", "Reset Quick Look server and clear thumbnail caches")
         case .hideDesktopIcons:
             return L10n.t("共享屏幕或录屏时隐藏桌面全部文件图标", "Hide desktop icons while presenting or recording")
         case .showHiddenFiles:
             return L10n.t("在访达中显示 .env、.git 等隐藏文件", "Show dotfiles like .env and .git in Finder")
+        case .clearQuarantine:
+            return L10n.t("拖入应用或文件检查来源与签名，安全移除隔离标记", "Inspect quarantine origin and signature before clearing")
+        case .displaySleepNow:
+            return L10n.t("仅关闭屏幕背光，系统保持运行（挂机下载/编译）", "Turn off display without sleeping the Mac")
+        case .lockScreen:
+            return L10n.t("立即锁定桌面并显示锁屏界面，离开时快速保护隐私", "Immediately lock your Mac session")
+        case .screenTest:
+            return L10n.t("全屏纯色 / 50% 灰 / 渐变 / 棋盘格检测坏点、漏光与烧屏", "Full-screen test for dead pixels, bleed, and burn-in")
+        case .clipboardClean:
+            return L10n.t("清空敏感剪贴板内容，或剥离网页富文本格式", "Clear sensitive clipboard contents or convert to plain text")
         default:
             return SystemToolRegistry.descriptor(for: id).localizedSubtitle
         }

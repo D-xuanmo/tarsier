@@ -705,6 +705,14 @@ struct PopoverAtomicWidgetView: View {
 
         return Button {
             guard !isEditorPreview else { return }
+            if toolID == .sleepAssertions
+                || toolID == .clearQuarantine
+                || toolID == .networkDiagnostics
+                || toolID == .dsStoreManager {
+                toolManager.requestOpenInspector(toolID)
+                onOpenMainWindow?(.toolbox, nil)
+                return
+            }
             toolManager.runAction(toolID)
         } label: {
             Group {
@@ -920,6 +928,8 @@ struct PopoverAtomicWidgetView: View {
         case .keyboardLock: return manager.isKeyboardLocked
         case .hideDesktopIcons: return manager.isDesktopIconsHidden
         case .showHiddenFiles: return manager.isShowHiddenFilesEnabled
+        case .toggleAppearance: return manager.isSystemDarkMode
+        case .screenTest: return manager.isScreenTestActive
         default: return false
         }
     }
@@ -947,6 +957,32 @@ struct PopoverAtomicWidgetView: View {
             return manager.activeProxyCount > 0
                 ? L10n.t("\(manager.activeProxyCount) 项代理", "\(manager.activeProxyCount) active")
                 : L10n.t("点击检查", "Check")
+        case .ejectAllVolumes:
+            return manager.externalVolumes.isEmpty
+                ? L10n.t("无外接卷", "None")
+                : L10n.t("\(manager.externalVolumes.count) 个外接卷", "\(manager.externalVolumes.count) mounted")
+        case .sleepAssertions:
+            return manager.sleepAssertions.isEmpty
+                ? L10n.t("可正常休眠", "Clear")
+                : L10n.t("\(manager.sleepAssertions.count) 项阻止", "\(manager.sleepAssertions.count) active")
+        case .clearQuarantine:
+            return L10n.t("拖入检查", "Inspect")
+        case .toggleAppearance:
+            return manager.isSystemDarkMode ? L10n.t("深色", "Dark") : L10n.t("浅色", "Light")
+        case .networkDiagnostics:
+            return manager.networkSnapshot?.localIPv4 ?? L10n.t("点击检查", "Inspect")
+        case .dsStoreManager:
+            return (manager.dsStorePrefs.dontWriteUSBStores || manager.dsStorePrefs.dontWriteNetworkStores)
+                ? L10n.t("已防护", "Protected")
+                : L10n.t("点击管理", "Manage")
+        case .clipboardClean:
+            return L10n.t("点击清空", "Clear")
+        case .displaySleepNow:
+            return L10n.t("点击息屏", "Sleep")
+        case .lockScreen:
+            return L10n.t("点击锁屏", "Lock")
+        case .screenTest:
+            return manager.isScreenTestActive ? L10n.t("检测中", "Active") : L10n.t("全屏检测", "Test")
         default:
             return L10n.t("点击执行", "Run")
         }

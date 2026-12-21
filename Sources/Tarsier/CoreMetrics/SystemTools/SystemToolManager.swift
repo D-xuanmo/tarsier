@@ -12,6 +12,7 @@ final class SystemToolManager: ObservableObject {
     private let keepAwakeService = KeepAwakeService()
     private let keyboardLockService = KeyboardCleaningLockService()
     private let chargeLimitService = BatteryChargeLimitService()
+    private let screenTestController = ScreenTestOverlayController()
     private let executionQueue = DispatchQueue(label: "com.tarsier.systemtools.exec", qos: .userInitiated)
 
     // MARK: - Stateful Tool States
@@ -41,6 +42,8 @@ final class SystemToolManager: ObservableObject {
 
     @Published var isDesktopIconsHidden: Bool = false
     @Published var isShowHiddenFilesEnabled: Bool = false
+    @Published var isSystemDarkMode: Bool = false
+    @Published var isScreenTestActive: Bool = false
 
     // MARK: - Proxy Inspector & Running States
 
@@ -48,6 +51,34 @@ final class SystemToolManager: ObservableObject {
     @Published private(set) var proxyReadError: String?
     @Published var isInspectingProxies: Bool = false
     @Published var clearingProxyServiceName: String? = nil
+
+    // MARK: - External Volumes, Sleep Diagnostics & Quarantine States
+
+    @Published var externalVolumes: [ExternalVolumeSummary] = []
+    @Published var isRefreshingExternalVolumes: Bool = false
+    @Published var ejectingVolumePath: String? = nil
+    @Published var lastEjectReport: EjectAllVolumesReport? = nil
+
+    @Published var sleepAssertions: [SleepAssertionItem] = []
+    @Published var isInspectingSleepAssertions: Bool = false
+    @Published var recentWakeEvents: [WakeLogEvent] = []
+    @Published var isLoadingWakeEvents: Bool = false
+    @Published var wakeLogLoadedOnce: Bool = false
+
+    @Published var quarantineInspection: QuarantineInspectionResult? = nil
+    @Published var isInspectingQuarantine: Bool = false
+
+    @Published var dsStorePrefs: DSStorePreferences = DSStorePreferences(dontWriteUSBStores: false, dontWriteNetworkStores: false)
+    @Published var dsStoreScanResult: DSStoreScanResult? = nil
+    @Published var isScanningDSStores: Bool = false
+
+    @Published var networkSnapshot: NetworkSnapshot? = nil
+    @Published var isRefreshingNetworkSnapshot: Bool = false
+    @Published var connectivityReport: ConnectivityProbeReport? = nil
+    @Published var isProbingConnectivity: Bool = false
+
+    @Published var pendingInspectorTool: SystemToolID? = nil
+
     @Published var runningToolIDs: Set<SystemToolID> = []
     @Published var lastFeedbackByTool: [SystemToolID: (message: String, isError: Bool)] = [:]
     @Published var pinnedToolIDs: Set<SystemToolID> = []
@@ -87,6 +118,9 @@ final class SystemToolManager: ObservableObject {
         chargeLimitService.onFeedback = { [weak self] outcome in
             self?.handleOutcome(outcome, for: .chargeLimit)
         }
+        screenTestController.onStateChange = { [weak self] in
+            self?.isScreenTestActive = self?.screenTestController.isActive ?? false
+        }
         syncChargeLimitState()
     }
 
@@ -109,6 +143,9 @@ final class SystemToolManager: ObservableObject {
         syncKeyboardLockState()
         refreshFinderTweaks()
         refreshProxySnapshots()
+        refreshExternalVolumes()
+        refreshSleepAssertions()
+        refreshNetworkSnapshot()
     }
 
     func refreshPermissions() {
@@ -119,9 +156,13 @@ final class SystemToolManager: ObservableObject {
         executionQueue.async { [weak self] in
             let hiddenDesktop = SystemMaintenanceExecutor.readIsDesktopIconsHidden()
             let showHidden = SystemMaintenanceExecutor.readShowHiddenFiles()
+            let darkMode = SystemMaintenanceExecutor.readIsSystemDarkMode()
+            let dsPrefs = SystemMaintenanceExecutor.readDSStorePreferences()
             Task { @MainActor in
                 self?.isDesktopIconsHidden = hiddenDesktop
                 self?.isShowHiddenFilesEnabled = showHidden
+                self?.isSystemDarkMode = darkMode
+                self?.dsStorePrefs = dsPrefs
             }
         }
     }
@@ -144,6 +185,247 @@ final class SystemToolManager: ObservableObject {
                 }
             }
         }
+    }
+
+    // MARK: - External Volumes, Sleep Diagnostics & Quarantine Actions
+
+    func refreshExternalVolumes() {
+        guard !isRefreshingExternalVolumes else { return }
+        isRefreshingExternalVolumes = true
+        executionQueue.async { [weak self] in
+            let volumes = SystemMaintenanceExecutor.listExternalVolumes()
+            Task { @MainActor in
+                guard let self else { return }
+                self.isRefreshingExternalVolumes = false
+                self.externalVolumes = volumes
+            }
+        }
+    }
+
+    func ejectExternalVolume(mountPath: String) {
+        guard !runningToolIDs.contains(.ejectAllVolumes) else { return }
+        let matched = externalVolumes.first(where: { $0.mountPath == mountPath })
+            ?? ExternalVolumeSummary(
+                name: (mountPath as NSString).lastPathComponent,
+                mountPath: mountPath,
+                fileSystemType: "",
+                totalBytes: 0,
+                isNetworkVolume: false
+            )
+        runningToolIDs.insert(.ejectAllVolumes)
+        ejectingVolumePath = mountPath
+
+        executionQueue.async { [weak self] in
+            let report = SystemMaintenanceExecutor.ejectVolumes([matched])
+            let outcome = SystemMaintenanceExecutor.outcomeForEjectReport(report)
+            let freshVolumes = SystemMaintenanceExecutor.listExternalVolumes()
+            Task { @MainActor in
+                guard let self else { return }
+                self.runningToolIDs.remove(.ejectAllVolumes)
+                self.ejectingVolumePath = nil
+                self.lastEjectReport = report
+                self.externalVolumes = freshVolumes
+                SystemMonitor.shared.refreshStorageVolumes()
+                self.handleOutcome(outcome, for: .ejectAllVolumes)
+            }
+        }
+    }
+
+    func refreshSleepAssertions() {
+        guard !isInspectingSleepAssertions else { return }
+        isInspectingSleepAssertions = true
+        executionQueue.async { [weak self] in
+            let items = SystemMaintenanceExecutor.inspectSleepAssertions()
+            Task { @MainActor in
+                guard let self else { return }
+                self.isInspectingSleepAssertions = false
+                self.sleepAssertions = items
+            }
+        }
+    }
+
+    func refreshWakeEvents() {
+        guard !isLoadingWakeEvents else { return }
+        isLoadingWakeEvents = true
+        executionQueue.async { [weak self] in
+            let events = SystemMaintenanceExecutor.readRecentWakeEvents(limit: 8)
+            Task { @MainActor in
+                guard let self else { return }
+                self.isLoadingWakeEvents = false
+                self.wakeLogLoadedOnce = true
+                self.recentWakeEvents = events
+            }
+        }
+    }
+
+    func inspectQuarantine(at path: String) {
+        isInspectingQuarantine = true
+        executionQueue.async { [weak self] in
+            let result = SystemMaintenanceExecutor.inspectQuarantine(at: path)
+            Task { @MainActor in
+                guard let self else { return }
+                self.isInspectingQuarantine = false
+                self.quarantineInspection = result
+                if result == nil {
+                    self.onToast?(L10n.t("目标路径不存在或无法读取", "Target path does not exist or cannot be read"))
+                }
+            }
+        }
+    }
+
+    func clearQuarantine(at path: String) {
+        guard !runningToolIDs.contains(.clearQuarantine) else { return }
+        runningToolIDs.insert(.clearQuarantine)
+        executionQueue.async { [weak self] in
+            let outcome = SystemMaintenanceExecutor.clearQuarantine(at: path)
+            let updatedInspection = SystemMaintenanceExecutor.inspectQuarantine(at: path)
+            Task { @MainActor in
+                guard let self else { return }
+                self.runningToolIDs.remove(.clearQuarantine)
+                self.quarantineInspection = updatedInspection
+                self.handleOutcome(outcome, for: .clearQuarantine)
+            }
+        }
+    }
+
+    func clearQuarantineForCurrentTarget() {
+        guard let path = quarantineInspection?.path else { return }
+        clearQuarantine(at: path)
+    }
+
+    func requestOpenInspector(_ id: SystemToolID) {
+        pendingInspectorTool = id
+    }
+
+    // MARK: - Tier 2 Actions (Appearance, .DS_Store, Network Diagnostics, Clipboard)
+
+    func toggleSystemAppearance() {
+        guard !runningToolIDs.contains(.toggleAppearance) else { return }
+        let targetDark = !isSystemDarkMode
+        runningToolIDs.insert(.toggleAppearance)
+        executionQueue.async { [weak self] in
+            let outcome = SystemMaintenanceExecutor.setSystemDarkMode(targetDark)
+            let fresh = SystemMaintenanceExecutor.readIsSystemDarkMode()
+            Task { @MainActor in
+                guard let self else { return }
+                self.runningToolIDs.remove(.toggleAppearance)
+                self.isSystemDarkMode = fresh
+                self.handleOutcome(outcome, for: .toggleAppearance)
+            }
+        }
+    }
+
+    func setDSStoreUSBDisabled(_ enabled: Bool) {
+        guard !runningToolIDs.contains(.dsStoreManager) else { return }
+        runningToolIDs.insert(.dsStoreManager)
+        executionQueue.async { [weak self] in
+            let outcome = SystemMaintenanceExecutor.setDSStorePreference(
+                key: SystemMaintenanceExecutor.dsStoreUSBKey,
+                enabled: enabled
+            )
+            let freshPrefs = SystemMaintenanceExecutor.readDSStorePreferences()
+            Task { @MainActor in
+                guard let self else { return }
+                self.runningToolIDs.remove(.dsStoreManager)
+                self.dsStorePrefs = freshPrefs
+                self.handleOutcome(outcome, for: .dsStoreManager)
+            }
+        }
+    }
+
+    func setDSStoreNetworkDisabled(_ enabled: Bool) {
+        guard !runningToolIDs.contains(.dsStoreManager) else { return }
+        runningToolIDs.insert(.dsStoreManager)
+        executionQueue.async { [weak self] in
+            let outcome = SystemMaintenanceExecutor.setDSStorePreference(
+                key: SystemMaintenanceExecutor.dsStoreNetworkKey,
+                enabled: enabled
+            )
+            let freshPrefs = SystemMaintenanceExecutor.readDSStorePreferences()
+            Task { @MainActor in
+                guard let self else { return }
+                self.runningToolIDs.remove(.dsStoreManager)
+                self.dsStorePrefs = freshPrefs
+                self.handleOutcome(outcome, for: .dsStoreManager)
+            }
+        }
+    }
+
+    func scanDSStores(in path: String) {
+        guard !isScanningDSStores else { return }
+        isScanningDSStores = true
+        executionQueue.async { [weak self] in
+            let result = SystemMaintenanceExecutor.scanDSStores(in: path)
+            Task { @MainActor in
+                guard let self else { return }
+                self.isScanningDSStores = false
+                self.dsStoreScanResult = result
+                if result == nil {
+                    self.onToast?(L10n.t("请选择有效的文件夹路径", "Please choose a valid folder"))
+                }
+            }
+        }
+    }
+
+    func cleanScannedDSStores() {
+        guard let scan = dsStoreScanResult, !runningToolIDs.contains(.dsStoreManager) else { return }
+        runningToolIDs.insert(.dsStoreManager)
+        executionQueue.async { [weak self] in
+            let outcome = SystemMaintenanceExecutor.cleanDSStores(
+                paths: scan.filePaths,
+                directoryPath: scan.directoryPath
+            )
+            let rescanned = SystemMaintenanceExecutor.scanDSStores(in: scan.directoryPath)
+            Task { @MainActor in
+                guard let self else { return }
+                self.runningToolIDs.remove(.dsStoreManager)
+                self.dsStoreScanResult = rescanned
+                self.handleOutcome(outcome, for: .dsStoreManager)
+            }
+        }
+    }
+
+    func refreshNetworkSnapshot() {
+        guard !isRefreshingNetworkSnapshot else { return }
+        isRefreshingNetworkSnapshot = true
+        executionQueue.async { [weak self] in
+            let snap = SystemMaintenanceExecutor.inspectLocalNetworkSnapshot()
+            Task { @MainActor in
+                guard let self else { return }
+                self.isRefreshingNetworkSnapshot = false
+                self.networkSnapshot = snap
+            }
+        }
+    }
+
+    func runConnectivityProbe() {
+        guard !isProbingConnectivity else { return }
+        isProbingConnectivity = true
+        let cachedSnap = networkSnapshot
+        executionQueue.async { [weak self] in
+            let snap = cachedSnap ?? SystemMaintenanceExecutor.inspectLocalNetworkSnapshot()
+            let report = SystemMaintenanceExecutor.runConnectivityProbe(snapshot: snap)
+            Task { @MainActor in
+                guard let self else { return }
+                self.isProbingConnectivity = false
+                self.networkSnapshot = snap
+                self.connectivityReport = report
+            }
+        }
+    }
+
+    func stripClipboardFormatting() {
+        let outcome = SystemMaintenanceExecutor.stripClipboardFormatting()
+        handleOutcome(outcome, for: .clipboardClean)
+    }
+
+    func toggleScreenTest() {
+        if screenTestController.isActive {
+            screenTestController.close()
+        } else {
+            screenTestController.show()
+        }
+        isScreenTestActive = screenTestController.isActive
     }
 
     // MARK: - Pin / Unpin
@@ -311,6 +593,31 @@ final class SystemToolManager: ObservableObject {
         case .showHiddenFiles:
             toggleShowHiddenFiles()
             return
+        case .toggleAppearance:
+            toggleSystemAppearance()
+            return
+        case .clipboardClean:
+            let outcome = SystemMaintenanceExecutor.clearClipboard()
+            handleOutcome(outcome, for: .clipboardClean)
+            return
+        case .screenTest:
+            toggleScreenTest()
+            return
+        case .sleepAssertions:
+            refreshSleepAssertions()
+            requestOpenInspector(.sleepAssertions)
+            return
+        case .clearQuarantine:
+            requestOpenInspector(.clearQuarantine)
+            return
+        case .networkDiagnostics:
+            refreshNetworkSnapshot()
+            requestOpenInspector(.networkDiagnostics)
+            return
+        case .dsStoreManager:
+            refreshFinderTweaks()
+            requestOpenInspector(.dsStoreManager)
+            return
         default:
             break
         }
@@ -322,7 +629,15 @@ final class SystemToolManager: ObservableObject {
 
         executionQueue.async { [weak self] in
             let outcome: SystemToolExecutionOutcome
+            var ejectReportToPublish: EjectAllVolumesReport? = nil
+            var freshVolumesToPublish: [ExternalVolumeSummary]? = nil
             switch id {
+            case .ejectAllVolumes:
+                let targets = SystemMaintenanceExecutor.listExternalVolumes()
+                let report = SystemMaintenanceExecutor.ejectVolumes(targets)
+                ejectReportToPublish = report
+                freshVolumesToPublish = SystemMaintenanceExecutor.listExternalVolumes()
+                outcome = SystemMaintenanceExecutor.outcomeForEjectReport(report)
             case .flushDNS:
                 outcome = SystemMaintenanceExecutor.flushDNSCache(installPrompt: installPrompt, adminPrompt: adminPrompt)
             case .systemProxyReset:
@@ -348,13 +663,28 @@ final class SystemToolManager: ObservableObject {
                 outcome = SystemMaintenanceExecutor.restartBluetooth(installPrompt: installPrompt, adminPrompt: adminPrompt)
             case .rebuildLaunchServices:
                 outcome = SystemMaintenanceExecutor.rebuildLaunchServices()
-            case .chargeLimit, .keyboardLock, .keepAwake, .hideDesktopIcons, .showHiddenFiles:
+            case .resetQuickLook:
+                outcome = SystemMaintenanceExecutor.resetQuickLook()
+            case .displaySleepNow:
+                outcome = SystemMaintenanceExecutor.sleepDisplayNow()
+            case .lockScreen:
+                outcome = SystemMaintenanceExecutor.lockScreenNow()
+            case .chargeLimit, .keyboardLock, .keepAwake, .sleepAssertions, .screenTest,
+                 .networkDiagnostics, .hideDesktopIcons, .showHiddenFiles,
+                 .toggleAppearance, .clipboardClean, .clearQuarantine, .dsStoreManager:
                 outcome = .cancelled
             }
 
             Task { @MainActor in
                 guard let self else { return }
                 self.runningToolIDs.remove(id)
+                if let ejectReportToPublish {
+                    self.lastEjectReport = ejectReportToPublish
+                }
+                if let freshVolumesToPublish {
+                    self.externalVolumes = freshVolumesToPublish
+                    SystemMonitor.shared.refreshStorageVolumes()
+                }
                 self.handleOutcome(outcome, for: id)
                 if isPrivilegedAction {
                     FanHelperManager.shared.refreshStatus()
@@ -394,6 +724,8 @@ final class SystemToolManager: ObservableObject {
 
     /// 退出 App 时强制释放键盘锁与防休眠声明，并按策略恢复正常充电，杜绝残留
     func cleanupOnAppTerminate() {
+        screenTestController.close()
+        isScreenTestActive = false
         chargeLimitService.restoreOnAppTerminateIfNeeded()
         keyboardLockService.stop(notify: false)
         keepAwakeService.stop(notify: false)

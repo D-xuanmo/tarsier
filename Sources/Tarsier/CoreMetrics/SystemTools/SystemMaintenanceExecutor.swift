@@ -247,28 +247,45 @@ enum SystemMaintenanceExecutor {
         }
     }
 
-    static func rebuildLaunchServices() -> SystemToolExecutionOutcome {
+    static func rebuildLaunchServices(
+        run: (String, [String], TimeInterval) -> ToolProcess.CommandOutput = SystemToolCommandRunner.run,
+        isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
+    ) -> SystemToolExecutionOutcome {
         let lsregister = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
-        guard FileManager.default.isExecutableFile(atPath: lsregister) else {
+        guard isExecutable(lsregister) else {
             return .failed(
                 messageZh: "未找到系统 lsregister 工具",
                 messageEn: "System lsregister utility not found"
             )
         }
 
-        let res = SystemToolCommandRunner.run(
-            lsregister,
-            arguments: ["-kill", "-r", "-domain", "local", "-domain", "system", "-domain", "user"],
-            timeout: 45
-        )
-        if res.exitCode == 0 {
-            _ = SystemToolCommandRunner.run("/usr/bin/killall", arguments: ["Finder"])
-            return .succeeded(
-                messageZh: "已重建「打开方式」数据库并刷新访达",
-                messageEn: "LaunchServices rebuilt and Finder refreshed"
+        // Apple removed `-kill` in modern macOS; use `-gc` + domain rescan instead.
+        let gcRes = run(lsregister, ["-gc"], 30)
+        guard gcRes.exitCode == 0 else {
+            let msg = gcRes.stderr.isEmpty ? gcRes.stdout : gcRes.stderr
+            return .failed(
+                messageZh: "清理 LaunchServices 过期条目失败：\(msg)",
+                messageEn: "Failed to garbage-collect LaunchServices: \(msg)"
             )
         }
-        let msg = res.stderr.isEmpty ? res.stdout : res.stderr
+
+        var rescanRes = run(lsregister, ["-r", "-all", "local,system,user"], 45)
+        if rescanRes.exitCode != 0 {
+            let errText = rescanRes.stderr.isEmpty ? rescanRes.stdout : rescanRes.stderr
+            let lower = errText.lowercased()
+            if lower.contains("unknown option") || lower.contains("unrecognized option") || lower.contains("invalid option") {
+                rescanRes = run(lsregister, ["-r", "-domain", "local", "-domain", "system", "-domain", "user"], 45)
+            }
+        }
+
+        if rescanRes.exitCode == 0 {
+            _ = run("/usr/bin/killall", ["Finder"], 10)
+            return .succeeded(
+                messageZh: "已清理并重建「打开方式」数据库，已刷新访达",
+                messageEn: "LaunchServices cleaned, rescanned, and Finder refreshed"
+            )
+        }
+        let msg = rescanRes.stderr.isEmpty ? rescanRes.stdout : rescanRes.stderr
         return .failed(
             messageZh: "重建 LaunchServices 失败：\(msg)",
             messageEn: "Failed to rebuild LaunchServices: \(msg)"

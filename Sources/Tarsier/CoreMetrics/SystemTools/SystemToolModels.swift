@@ -39,11 +39,17 @@ enum SystemToolID: String, CaseIterable, Identifiable, Codable, Sendable {
     case chargeLimit
     case keyboardLock
     case keepAwake
+    case ejectAllVolumes
+    case sleepAssertions
+    case displaySleepNow
+    case lockScreen
+    case screenTest
 
     // Network & Proxy
     case flushDNS
     case systemProxyReset
     case restartWiFi
+    case networkDiagnostics
 
     // System Service Recovery
     case restartFinder
@@ -51,10 +57,15 @@ enum SystemToolID: String, CaseIterable, Identifiable, Codable, Sendable {
     case restartCoreAudio
     case restartBluetooth
     case rebuildLaunchServices
+    case resetQuickLook
 
     // Finder & Tweaks
     case hideDesktopIcons
     case showHiddenFiles
+    case toggleAppearance
+    case clipboardClean
+    case clearQuarantine
+    case dsStoreManager
 
     var id: String { rawValue }
 }
@@ -241,6 +252,183 @@ struct SystemProxySnapshot: Identifiable, Sendable, Equatable {
     }
 }
 
+// MARK: - External Volumes Ejection Models
+
+struct ExternalVolumeSummary: Identifiable, Sendable, Equatable {
+    var id: String { mountPath }
+    let name: String
+    let mountPath: String
+    let fileSystemType: String
+    let totalBytes: UInt64
+    let isNetworkVolume: Bool
+}
+
+struct EjectVolumeFailure: Identifiable, Sendable, Equatable {
+    var id: String { mountPath }
+    let name: String
+    let mountPath: String
+    let isBusy: Bool
+    let message: String
+}
+
+struct EjectAllVolumesReport: Sendable, Equatable {
+    let attemptedCount: Int
+    let ejectedNames: [String]
+    let failures: [EjectVolumeFailure]
+    let timestamp: Date
+}
+
+// MARK: - Sleep Blockers & Wake Log Models
+
+struct SleepAssertionItem: Identifiable, Sendable, Equatable {
+    let id: String
+    let pid: Int32
+    let processName: String
+    let assertionType: String
+    let reason: String
+    let blocksDisplaySleep: Bool
+    let blocksSystemSleep: Bool
+}
+
+struct WakeLogEvent: Identifiable, Sendable, Equatable {
+    enum Kind: String, Sendable, Equatable {
+        case wake
+        case darkWake
+        case sleep
+    }
+
+    let id: String
+    let timestampText: String
+    let kind: Kind
+    let reason: String
+}
+
+// MARK: - Quarantine Inspection Model
+
+struct QuarantineInspectionResult: Sendable, Equatable {
+    let path: String
+    let displayName: String
+    let isAppBundle: Bool
+    let hasQuarantine: Bool
+    let quarantineRawValue: String?
+    let quarantineAgent: String?
+    let quarantineTimestamp: Date?
+    let codeSignSummary: String
+    let isProtectedSystemPath: Bool
+}
+
+// MARK: - Tier 2 Tool Models (.DS_Store & Network Diagnostics)
+
+struct DSStorePreferences: Sendable, Equatable {
+    let dontWriteUSBStores: Bool
+    let dontWriteNetworkStores: Bool
+}
+
+struct DSStoreScanResult: Sendable, Equatable {
+    let directoryPath: String
+    let displayName: String
+    let filePaths: [String]
+    let totalBytes: UInt64
+    let isProtectedSystemPath: Bool
+}
+
+struct NetworkSnapshot: Sendable, Equatable {
+    let primaryInterface: String?
+    let localIPv4: String?
+    let localIPv6: String?
+    let gateway: String?
+    let dnsServers: [String]
+    let vpnInterfaces: [String]
+    let capturedAt: Date
+}
+
+struct ConnectivityStageResult: Identifiable, Sendable, Equatable {
+    enum Status: String, Sendable, Equatable {
+        case passed
+        case failed
+        case skipped
+    }
+
+    let id: String
+    let titleZh: String
+    let titleEn: String
+    let status: Status
+    let latencyMs: Int?
+    let detailZh: String
+    let detailEn: String
+}
+
+struct ConnectivityProbeReport: Sendable, Equatable {
+    let stages: [ConnectivityStageResult]
+    let summaryZh: String
+    let summaryEn: String
+    let allPassed: Bool
+    let timestamp: Date
+}
+
+// MARK: - Screen & Pixel Test Patterns
+
+enum ScreenTestPattern: Int, CaseIterable, Identifiable, Equatable, Sendable {
+    case pureRed = 0
+    case pureGreen = 1
+    case pureBlue = 2
+    case pureWhite = 3
+    case pureBlack = 4
+    case midGray50 = 5
+    case grayscaleGradient = 6
+    case rgbGradientBars = 7
+    case pixelGrid = 8
+
+    var id: Int { rawValue }
+
+    func next() -> ScreenTestPattern {
+        let all = Self.allCases
+        let nextIndex = (rawValue + 1) % all.count
+        return all[nextIndex]
+    }
+
+    func previous() -> ScreenTestPattern {
+        let all = Self.allCases
+        let prevIndex = (rawValue - 1 + all.count) % all.count
+        return all[prevIndex]
+    }
+
+    @MainActor
+    var localizedTitle: String {
+        switch self {
+        case .pureRed: return L10n.t("纯红 · 坏点检测", "Pure Red")
+        case .pureGreen: return L10n.t("纯绿 · 坏点检测", "Pure Green")
+        case .pureBlue: return L10n.t("纯蓝 · 坏点检测", "Pure Blue")
+        case .pureWhite: return L10n.t("纯白 · 亮点与偏色", "Pure White")
+        case .pureBlack: return L10n.t("纯黑 · 漏光与暗点", "Pure Black")
+        case .midGray50: return L10n.t("50% 灰 · 烧屏与均匀度", "50% Gray")
+        case .grayscaleGradient: return L10n.t("灰阶渐变 · 断层检测", "Grayscale Gradient")
+        case .rgbGradientBars: return L10n.t("RGB 彩条 · 色彩过渡", "RGB Color Bars")
+        case .pixelGrid: return L10n.t("网格棋盘 · 锐度对齐", "Pixel Grid")
+        }
+    }
+
+    @MainActor
+    var localizedHint: String {
+        switch self {
+        case .pureRed, .pureGreen, .pureBlue:
+            return L10n.t("检查子像素坏点、常亮或常暗像素", "Check for dead or stuck subpixels")
+        case .pureWhite:
+            return L10n.t("检查黑点、灰尘阴影、阴阳屏或亮度不均", "Check for dark spots, dust, or color tint")
+        case .pureBlack:
+            return L10n.t("检查亮点及屏幕边缘背光漏光（建议调高亮度）", "Check for bright pixels and backlight bleed")
+        case .midGray50:
+            return L10n.t("最易发现 OLED 烧屏残影、脏屏效应与局部发暗", "Best for spotting burn-in, banding, and DSE")
+        case .grayscaleGradient:
+            return L10n.t("观察明暗过渡是否顺滑，有无明显色带断层", "Verify smooth tonal transitions without banding")
+        case .rgbGradientBars:
+            return L10n.t("检查红/绿/蓝/白四通道渐变与色彩饱和度", "Check R/G/B/W channel gradients and saturation")
+        case .pixelGrid:
+            return L10n.t("检查清晰度、字体/边缘畸变与几何对齐", "Inspect sharpness, alignment, and uniformity")
+        }
+    }
+}
+
 // MARK: - Built-in Tool Registry
 
 enum SystemToolRegistry {
@@ -282,6 +470,66 @@ enum SystemToolRegistry {
             accent: .battery
         ),
         SystemToolDescriptor(
+            id: .ejectAllVolumes,
+            category: .peripherals,
+            kind: .action,
+            requirement: .none,
+            titleZh: "推出全部外接磁盘",
+            titleEn: "Eject External Volumes",
+            subtitleZh: "安全推出所有外接硬盘、U 盘与磁盘镜像；遇到占用失败时可直接联动排查占用进程",
+            subtitleEn: "Safely eject all mounted external drives, USB disks, and DMGs, with direct File Locks diagnosis on busy volumes",
+            symbolName: "eject.circle",
+            accent: .disk
+        ),
+        SystemToolDescriptor(
+            id: .sleepAssertions,
+            category: .peripherals,
+            kind: .action,
+            requirement: .none,
+            titleZh: "休眠阻止项与唤醒速查",
+            titleEn: "Sleep Blockers & Wake Log",
+            subtitleZh: "查看当前阻止 Mac 休眠或息屏的进程断言，并查阅最近的休眠与唤醒原因记录",
+            subtitleEn: "Inspect processes holding active sleep assertions and review recent sleep/wake log entries",
+            symbolName: "moon.zzz",
+            accent: .battery
+        ),
+        SystemToolDescriptor(
+            id: .displaySleepNow,
+            category: .peripherals,
+            kind: .action,
+            requirement: .none,
+            titleZh: "立即关闭显示器",
+            titleEn: "Sleep Display",
+            subtitleZh: "仅关闭屏幕背光而不让 Mac 进入系统休眠，适合挂机编译或下载时省电防窥",
+            subtitleEn: "Turns off the display immediately without sleeping the system — ideal during builds or downloads",
+            symbolName: "powersleep",
+            accent: .battery
+        ),
+        SystemToolDescriptor(
+            id: .lockScreen,
+            category: .peripherals,
+            kind: .action,
+            requirement: .none,
+            titleZh: "立即锁屏",
+            titleEn: "Lock Screen",
+            subtitleZh: "立即锁定当前桌面并显示锁屏界面，离开座位时快速保护隐私（免密调用系统原生锁屏）",
+            subtitleEn: "Immediately locks the Mac screen to protect your session when stepping away",
+            symbolName: "lock.desktopcomputer",
+            accent: .battery
+        ),
+        SystemToolDescriptor(
+            id: .screenTest,
+            category: .peripherals,
+            kind: .action,
+            requirement: .none,
+            titleZh: "屏幕坏点与色彩检测",
+            titleEn: "Screen & Pixel Test",
+            subtitleZh: "覆盖全部显示器的全屏纯色/50% 灰/渐变/棋盘格检测，快速排查坏点、漏光与烧屏残影",
+            subtitleEn: "Multi-display full-screen color, 50% gray, gradient, and grid test for dead pixels, bleed, and burn-in",
+            symbolName: "checkerboard.rectangle",
+            accent: .gpu
+        ),
+        SystemToolDescriptor(
             id: .flushDNS,
             category: .network,
             kind: .action,
@@ -315,6 +563,18 @@ enum SystemToolRegistry {
             subtitleZh: "Wi-Fi 假死或连上无网时快速开关无线网卡并重连，恢复网络栈状态",
             subtitleEn: "Cycles the Wi-Fi interface to recover stalled connections and renew network state",
             symbolName: "wifi.circle",
+            accent: .network
+        ),
+        SystemToolDescriptor(
+            id: .networkDiagnostics,
+            category: .network,
+            kind: .action,
+            requirement: .none,
+            titleZh: "本机网络速查与自检",
+            titleEn: "Network Diagnostics",
+            subtitleZh: "速查局域网 IP、默认网关、生效 DNS 与 VPN 接口，支持手动触发分段连通性自检",
+            subtitleEn: "Inspect local IP, gateway, active DNS, and VPN interfaces with an on-demand connectivity probe",
+            symbolName: "antenna.radiowaves.left.and.right",
             accent: .network
         ),
         SystemToolDescriptor(
@@ -378,6 +638,18 @@ enum SystemToolRegistry {
             accent: .memory
         ),
         SystemToolDescriptor(
+            id: .resetQuickLook,
+            category: .recovery,
+            kind: .action,
+            requirement: .none,
+            titleZh: "重置快速查看 (Quick Look)",
+            titleEn: "Reset Quick Look",
+            subtitleZh: "重启 Quick Look 预览服务并清空缩略图缓存，修复空格预览卡死或缩略图错乱",
+            subtitleEn: "Resets the Quick Look server and clears thumbnail caches to fix stuck previews or broken thumbnails",
+            symbolName: "doc.text.magnifyingglass",
+            accent: .cpu
+        ),
+        SystemToolDescriptor(
             id: .hideDesktopIcons,
             category: .finder,
             kind: .stateful,
@@ -400,6 +672,54 @@ enum SystemToolRegistry {
             subtitleEn: "Toggles Finder visibility of dotfiles such as .env, .git, and .zshrc",
             symbolName: "doc.viewfinder",
             accent: .thermal
+        ),
+        SystemToolDescriptor(
+            id: .toggleAppearance,
+            category: .finder,
+            kind: .stateful,
+            requirement: .none,
+            titleZh: "深浅色外观切换",
+            titleEn: "Dark / Light Mode",
+            subtitleZh: "在浅色与深色系统外观之间一键切换，适合强光办公或演示录屏",
+            subtitleEn: "Switches macOS between Light and Dark appearance in one click",
+            symbolName: "circle.lefthalf.filled",
+            accent: .memory
+        ),
+        SystemToolDescriptor(
+            id: .clipboardClean,
+            category: .finder,
+            kind: .action,
+            requirement: .none,
+            titleZh: "剪贴板清理 / 转纯文本",
+            titleEn: "Clear Clipboard",
+            subtitleZh: "一键清空剪贴板敏感内容，或剥离网页富文本格式仅保留纯文本",
+            subtitleEn: "Clear sensitive clipboard contents or strip rich formatting down to plain text",
+            symbolName: "doc.on.clipboard",
+            accent: .thermal
+        ),
+        SystemToolDescriptor(
+            id: .clearQuarantine,
+            category: .finder,
+            kind: .action,
+            requirement: .none,
+            titleZh: "解除应用隔离属性",
+            titleEn: "Clear App Quarantine",
+            subtitleZh: "检查应用或文件的隔离标记与签名状态，确认后安全移除 com.apple.quarantine 属性",
+            subtitleEn: "Inspects quarantine metadata and code signature status, then safely removes com.apple.quarantine",
+            symbolName: "checkmark.shield",
+            accent: .gpu
+        ),
+        SystemToolDescriptor(
+            id: .dsStoreManager,
+            category: .finder,
+            kind: .action,
+            requirement: .none,
+            titleZh: ".DS_Store 防生成与清理",
+            titleEn: ".DS_Store Manager",
+            subtitleZh: "禁止在 U 盘或网络卷生成 .DS_Store，并支持拖入目录递归扫描与安全清理",
+            subtitleEn: "Prevent .DS_Store creation on USB/network drives and recursively clean a chosen folder",
+            symbolName: "folder.badge.minus",
+            accent: .disk
         )
     ]
 

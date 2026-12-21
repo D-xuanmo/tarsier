@@ -665,11 +665,23 @@ final class SystemMonitor: ObservableObject {
             let includePorts = layout.needsPortsRefresh(activeGroupTab: popoverTab)
             sampleNow(includeConnections: includePorts, forceAll: true)
             refreshStorageVolumes()
-            if layout.contains(.toolHideDesktopIcons) || layout.contains(.toolShowHiddenFiles) {
+            if layout.contains(.toolHideDesktopIcons)
+                || layout.contains(.toolShowHiddenFiles)
+                || layout.contains(.toolToggleAppearance)
+                || layout.contains(.toolDSStoreManager) {
                 SystemToolManager.shared.refreshFinderTweaks()
             }
             if layout.contains(.toolSystemProxyReset) {
                 SystemToolManager.shared.refreshProxySnapshots()
+            }
+            if layout.contains(.toolEjectAllVolumes) {
+                SystemToolManager.shared.refreshExternalVolumes()
+            }
+            if layout.contains(.toolSleepAssertions) {
+                SystemToolManager.shared.refreshSleepAssertions()
+            }
+            if layout.contains(.toolNetworkDiagnostics) {
+                SystemToolManager.shared.refreshNetworkSnapshot()
             }
         }
     }
