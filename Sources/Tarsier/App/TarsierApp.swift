@@ -21,6 +21,9 @@ final class TarsierAppDelegate: NSObject, NSApplicationDelegate {
         menuBar.onLeftClick = { [weak self] anchor in
             self?.floatingPanel.toggle(relativeTo: anchor)
         }
+        menuBar.onStatusItemLengthChange = { [weak self] in
+            self?.floatingPanel.syncPopoverAnchorIfNeeded()
+        }
         menuBar.onOpenMainWindow = { [weak self] in
             self?.mainWindow.show()
         }

@@ -162,6 +162,59 @@ struct MenuBarStatusTests {
         #expect(stabilizer.resolveLength(desired: 160, layoutSignature: sigB, force: false) == 160)
     }
 
+    @Test func widthStabilizerPausesShrinkWhilePopoverIsOpen() {
+        var stabilizer = MenuBarWidthStabilizer()
+        let sigA = MenuBarReadings(showIcon: true, cpu: "98%").layoutSignature
+        let sigB = MenuBarReadings(showIcon: true, cpu: "98%", memory: "16.0G").layoutSignature
+
+        #expect(stabilizer.resolveLength(desired: 180, layoutSignature: sigA, force: false, allowShrink: false) == 180)
+        // 浮窗展开时仍允许立即变宽，避免文字被裁切
+        #expect(stabilizer.resolveLength(desired: 192, layoutSignature: sigA, force: false, allowShrink: false) == 192)
+        // 浮窗展开时暂缓自动收缩，即使连续多次超过收缩确认阈值也不收缩
+        for _ in 0..<(MenuBarWidthStabilizer.shrinkConfirmationCount + 2) {
+            #expect(stabilizer.resolveLength(desired: 180, layoutSignature: sigA, force: false, allowShrink: false) == nil)
+        }
+        // 显式强制更新或显示项变化仍立即生效
+        #expect(stabilizer.resolveLength(desired: 180, layoutSignature: sigA, force: true, allowShrink: false) == 180)
+        #expect(stabilizer.resolveLength(desired: 160, layoutSignature: sigB, force: false, allowShrink: false) == 160)
+        // 浮窗关闭后恢复正常的连续确认收缩逻辑
+        for _ in 1..<MenuBarWidthStabilizer.shrinkConfirmationCount {
+            #expect(stabilizer.resolveLength(desired: 150, layoutSignature: sigB, force: false, allowShrink: true) == nil)
+        }
+        #expect(stabilizer.resolveLength(desired: 150, layoutSignature: sigB, force: false, allowShrink: true) == 150)
+    }
+
+    @Test func rightAnchoredPopoverPositioningKeepsScreenXStableAcrossLeftwardResizes() {
+        let screenMaxX: CGFloat = 1200
+        var positioning = RightAnchoredPopoverPositioning()
+
+        let initialBounds = NSRect(x: 0, y: 0, width: 180, height: 22)
+        let initialRect = positioning.anchorToCenter(of: initialBounds)
+        let initialScreenX = (screenMaxX - initialBounds.width) + initialRect.midX
+
+        // 状态栏向左撑开与回缩时，锚点在屏幕上的绝对 X 坐标应完全不变
+        for width in [CGFloat(187), CGFloat(204), CGFloat(180)] {
+            let bounds = NSRect(x: 0, y: 0, width: width, height: 22)
+            let rect = positioning.resolveRect(in: bounds)
+            let screenX = (screenMaxX - bounds.width) + rect.midX
+            #expect(screenX == initialScreenX)
+            #expect(rect.minX >= bounds.minX)
+            #expect(rect.maxX <= bounds.maxX)
+        }
+
+        // 布局剧烈收缩导致原偏移超出边界时，应夹回 bounds 内并更新参考距离
+        let shrunkBounds = NSRect(x: 0, y: 0, width: 30, height: 22)
+        let clampedRect = positioning.resolveRect(in: shrunkBounds)
+        #expect(clampedRect.minX >= shrunkBounds.minX)
+        #expect(clampedRect.maxX <= shrunkBounds.maxX)
+        let clampedScreenX = (screenMaxX - shrunkBounds.width) + clampedRect.midX
+
+        let reboundBounds = NSRect(x: 0, y: 0, width: 37, height: 22)
+        let reboundRect = positioning.resolveRect(in: reboundBounds)
+        let reboundScreenX = (screenMaxX - reboundBounds.width) + reboundRect.midX
+        #expect(reboundScreenX == clampedScreenX)
+    }
+
     @MainActor
     @Test func monochromeMenuBarUsesTemplateImageAndColorAccentsOptOut() throws {
         let renderer = MenuBarImageRenderer()

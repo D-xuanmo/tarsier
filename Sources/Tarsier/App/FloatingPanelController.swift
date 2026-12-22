@@ -1,11 +1,38 @@
 import AppKit
 import SwiftUI
 
+/// Maintains a popover anchor rect at a constant distance from a status bar button's fixed right edge.
+struct RightAnchoredPopoverPositioning: Equatable {
+    private(set) var distanceFromRight: CGFloat = 0
+
+    mutating func anchorToCenter(of bounds: NSRect) -> NSRect {
+        let width = min(1, max(0, bounds.width))
+        let x = bounds.minX + max(0, floor((bounds.width - width) * 0.5))
+        let rect = NSRect(x: x, y: bounds.minY, width: width, height: bounds.height)
+        distanceFromRight = bounds.maxX - rect.midX
+        return rect
+    }
+
+    mutating func resolveRect(in bounds: NSRect) -> NSRect {
+        let width = min(1, max(0, bounds.width))
+        let desiredX = bounds.maxX - distanceFromRight - width * 0.5
+        let maxX = max(bounds.minX, bounds.maxX - width)
+        let clampedX = min(max(desiredX, bounds.minX), maxX)
+        let rect = NSRect(x: clampedX, y: bounds.minY, width: width, height: bounds.height)
+        if clampedX != desiredX {
+            distanceFromRight = bounds.maxX - rect.midX
+        }
+        return rect
+    }
+}
+
 @MainActor
 final class FloatingPanelController: NSObject, NSPopoverDelegate {
     private let popover = NSPopover()
     private weak var hostingController: NSHostingController<MenuBarPopoverView>?
     private weak var anchorButton: NSStatusBarButton?
+    private weak var observedAnchorButton: NSStatusBarButton?
+    private var anchorPositioning = RightAnchoredPopoverPositioning()
     private var globalClickMonitor: Any?
     private var localClickMonitor: Any?
     private var localKeyMonitor: Any?
@@ -112,7 +139,9 @@ final class FloatingPanelController: NSObject, NSPopoverDelegate {
 
     func show(relativeTo anchorButton: NSStatusBarButton?) {
         guard let button = anchorButton, button.window != nil else { return }
+        removeAnchorFrameObserver()
         self.anchorButton = button
+        button.postsFrameChangedNotifications = true
 
         SystemMonitor.shared.setPopoverVisible(true)
         let targetHeight = resolvedCardHeight()
@@ -124,12 +153,42 @@ final class FloatingPanelController: NSObject, NSPopoverDelegate {
         hostingController = hosting
         applyAppearance()
 
-        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        let initialRect = anchorPositioning.anchorToCenter(of: button.bounds)
+        popover.show(relativeTo: initialRect, of: button, preferredEdge: .minY)
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleAnchorButtonFrameDidChange(_:)),
+            name: NSView.frameDidChangeNotification,
+            object: button
+        )
+        observedAnchorButton = button
         applyAppearance()
         popover.contentViewController?.view.window?.makeKey()
         onVisibilityChange?(true)
 
         installMonitors()
+    }
+
+    @objc private func handleAnchorButtonFrameDidChange(_ notification: Notification) {
+        syncPopoverAnchorIfNeeded()
+    }
+
+    func syncPopoverAnchorIfNeeded() {
+        guard popover.isShown, let button = anchorButton else { return }
+        let targetRect = anchorPositioning.resolveRect(in: button.bounds)
+        if popover.positioningRect != targetRect {
+            popover.positioningRect = targetRect
+        }
+    }
+
+    private func removeAnchorFrameObserver() {
+        guard let observedAnchorButton else { return }
+        NotificationCenter.default.removeObserver(
+            self,
+            name: NSView.frameDidChangeNotification,
+            object: observedAnchorButton
+        )
+        self.observedAnchorButton = nil
     }
 
     func popoverWillShow(_ notification: Notification) {
@@ -153,6 +212,7 @@ final class FloatingPanelController: NSObject, NSPopoverDelegate {
 
     private func cleanupAfterClose() {
         removeMonitors()
+        removeAnchorFrameObserver()
         SystemMonitor.shared.setPopoverVisible(false)
         onVisibilityChange?(false)
         // 关闭后卸载 SwiftUI 视图树，停止后台订阅与 Canvas 重绘

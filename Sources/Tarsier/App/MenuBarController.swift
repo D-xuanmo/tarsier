@@ -12,9 +12,11 @@ final class MenuBarController: NSObject {
     private var suggestionSubscription: AnyCancellable?
     private var lastSuggestionBlink = Date.distantPast
     private var widthStabilizer = MenuBarWidthStabilizer()
+    private var isPopoverOpen = false
 
     var onLeftClick: ((NSStatusBarButton?) -> Void)?
     var onOpenMainWindow: (() -> Void)?
+    var onStatusItemLengthChange: (() -> Void)?
 
     override init() {
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -56,6 +58,7 @@ final class MenuBarController: NSObject {
     }
 
     func setPopoverOpen(_ open: Bool) {
+        isPopoverOpen = open
         eyeAnimator.setPopoverOpen(open)
     }
 
@@ -75,9 +78,11 @@ final class MenuBarController: NSObject {
         if let updatedLength = widthStabilizer.resolveLength(
             desired: desired,
             layoutSignature: layoutSignature,
-            force: force
+            force: force,
+            allowShrink: !isPopoverOpen
         ) {
             statusItem.length = updatedLength
+            onStatusItemLengthChange?()
         }
         refreshButtonImage(desiredWidth: desired)
     }
@@ -189,7 +194,8 @@ struct MenuBarWidthStabilizer {
     mutating func resolveLength(
         desired: CGFloat,
         layoutSignature: MenuBarReadings.LayoutSignature,
-        force: Bool
+        force: Bool,
+        allowShrink: Bool = true
     ) -> CGFloat? {
         let layoutChanged = layoutSignature != lastLayoutSignature
         if force || appliedLength == 0 || layoutChanged {
@@ -202,6 +208,10 @@ struct MenuBarWidthStabilizer {
             appliedLength = desired
             shrinkStreak = 0
             return desired
+        }
+        guard allowShrink else {
+            shrinkStreak = 0
+            return nil
         }
         if appliedLength - desired >= Self.shrinkThreshold {
             shrinkStreak += 1
