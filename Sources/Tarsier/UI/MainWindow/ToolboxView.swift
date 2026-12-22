@@ -930,44 +930,46 @@ struct ToolboxView: View {
         let showAdminLock = tool.requirement == .administrator && !fanHelper.status.isReady
 
         return HStack(spacing: 11) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 7.5, style: .continuous)
-                    .fill(groupAccent.opacity(0.11))
-                    .frame(width: 28, height: 28)
-                Image(systemName: tool.symbolName)
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(groupAccent)
-            }
-
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 5) {
-                    Text(tool.localizedTitle)
-                        .font(.system(size: 13, weight: .semibold))
-                        .lineLimit(1)
-
-                    if showAdminLock {
-                        Image(systemName: "lock.fill")
-                            .font(.system(size: 9))
-                            .foregroundStyle(.tertiary)
-                            .help(L10n.t("首次执行需管理员授权安装免密助手，之后免密", "Requires one-time admin approval to enable passwordless helper"))
-                    }
-
-                    if tool.id == .systemProxyReset {
-                        Button {
-                            openProxyInspectorPopover()
-                        } label: {
-                            Image(systemName: "info.circle")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(showProxyInspectorPopover ? TarsierPalette.accent : Color.secondary.opacity(0.72))
-                                .frame(width: 16, height: 16)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .help(L10n.t("查看系统代理说明与各网络接口详情", "View system proxy explanation and interface details"))
-                    }
+            HStack(spacing: 11) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                        .fill(groupAccent.opacity(0.11))
+                        .frame(width: 28, height: 28)
+                    Image(systemName: tool.symbolName)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(groupAccent)
                 }
 
-                rowSubtitle(for: tool)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 5) {
+                        Text(tool.localizedTitle)
+                            .font(.system(size: 13, weight: .semibold))
+                            .lineLimit(1)
+
+                        if showAdminLock {
+                            Image(systemName: "lock.fill")
+                                .font(.system(size: 9))
+                                .foregroundStyle(.tertiary)
+                                .help(L10n.t("首次执行需管理员授权安装免密助手，之后免密", "Requires one-time admin approval to enable passwordless helper"))
+                        }
+
+                        if tool.id == .systemProxyReset {
+                            Button {
+                                openProxyInspectorPopover()
+                            } label: {
+                                Image(systemName: "info.circle")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(showProxyInspectorPopover ? TarsierPalette.accent : Color.secondary.opacity(0.72))
+                                    .frame(width: 16, height: 16)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help(L10n.t("查看系统代理说明与各网络接口详情", "View system proxy explanation and interface details"))
+                        }
+                    }
+
+                    rowSubtitle(for: tool)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())

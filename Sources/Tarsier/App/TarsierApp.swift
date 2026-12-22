@@ -50,6 +50,10 @@ final class TarsierAppDelegate: NSObject, NSApplicationDelegate {
         monitor.advisor.feedback = { [weak monitor] message in monitor?.showToast(message) }
         monitor.advisor.refresh = { [weak monitor] in monitor?.sampleNow(forceAll: true) }
         SystemToolManager.shared.onToast = { [weak monitor] message in monitor?.showToast(message) }
+        SystemToolManager.shared.onWillStartScreenTest = { [weak self] in
+            guard let self, self.floatingPanel.isVisible, !self.floatingPanel.isPinned else { return }
+            self.floatingPanel.hide()
+        }
         SystemToolManager.shared.bootstrapChargeLimit()
         // 首次启动时等待首帧完整采样就绪后再展开浮窗（并保留短超时兜底），避免弹出全 0 空白界面
         monitor.onInitialSampleComplete = { [weak self] in

@@ -272,8 +272,11 @@ final class FloatingPanelController: NSObject, NSPopoverDelegate {
 
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             if event.keyCode == 53 { // ESC
+                guard let self, !self.isPinned, self.popover.isShown, NSApp.modalWindow == nil, !SystemToolManager.shared.isScreenTestActive else {
+                    return event
+                }
                 Task { @MainActor in
-                    guard let self, !self.isPinned, self.popover.isShown, NSApp.modalWindow == nil else { return }
+                    guard !self.isPinned, self.popover.isShown, NSApp.modalWindow == nil, !SystemToolManager.shared.isScreenTestActive else { return }
                     self.hide()
                 }
                 return nil

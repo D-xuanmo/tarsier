@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 @testable import Tarsier
@@ -662,5 +663,39 @@ struct SystemToolsTests {
         #expect(all.first?.previous() == all.last)
         #expect(ScreenTestPattern.pureRed.next() == .pureGreen)
         #expect(ScreenTestPattern.pureGreen.previous() == .pureRed)
+    }
+
+    @MainActor
+    @Test func screenTestOverlayControllerCancelsPendingPresentationOnClose() {
+        let controller = ScreenTestOverlayController()
+        var states: [Bool] = []
+        controller.onStateChange = { [weak controller] in
+            if let controller {
+                states.append(controller.isActive)
+            }
+        }
+
+        #expect(!controller.isActive)
+
+        guard !NSScreen.screens.isEmpty else {
+            controller.show()
+            #expect(!controller.isActive)
+            controller.close()
+            #expect(!controller.isActive)
+            return
+        }
+
+        controller.show()
+        #expect(controller.isActive)
+        #expect(states == [true])
+
+        controller.close()
+        #expect(!controller.isActive)
+        #expect(states == [true, false])
+
+        // Let the queued async presentation block execute and verify close() cancelled it.
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        #expect(!controller.isActive)
+        #expect(states == [true, false])
     }
 }

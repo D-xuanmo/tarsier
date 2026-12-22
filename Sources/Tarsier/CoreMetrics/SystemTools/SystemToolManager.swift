@@ -84,6 +84,7 @@ final class SystemToolManager: ObservableObject {
     @Published var pinnedToolIDs: Set<SystemToolID> = []
 
     var onToast: ((String) -> Void)?
+    var onWillStartScreenTest: (() -> Void)?
 
     /// 当前持续生效的工具数量（用于侧边栏徽章与顶栏状态胶囊）
     var activeStatefulCount: Int {
@@ -423,6 +424,7 @@ final class SystemToolManager: ObservableObject {
         if screenTestController.isActive {
             screenTestController.close()
         } else {
+            onWillStartScreenTest?()
             screenTestController.show()
         }
         isScreenTestActive = screenTestController.isActive

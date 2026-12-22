@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-private final class ScreenTestWindow: NSWindow {
+private final class ScreenTestWindow: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
@@ -32,8 +32,9 @@ final class ScreenTestOverlayController {
         }
     }
 
-    private var windows: [NSWindow] = []
+    private var windows: [NSPanel] = []
     private var eventMonitor: Any?
+    private var presentationGeneration: Int = 0
     private let model = Model()
 
     private(set) var isActive: Bool = false
@@ -42,14 +43,33 @@ final class ScreenTestOverlayController {
     func show() {
         close()
 
-        let screens = NSScreen.screens
-        guard !screens.isEmpty else { return }
+        guard !NSScreen.screens.isEmpty else { return }
 
         model.pattern = .pureRed
         model.showHUD = true
 
+        presentationGeneration &+= 1
+        let generation = presentationGeneration
+        isActive = true
+        onStateChange?()
+
+        DispatchQueue.main.async { [weak self] in
+            self?.presentWindows(for: generation)
+        }
+    }
+
+    private func presentWindows(for generation: Int) {
+        guard isActive, presentationGeneration == generation else { return }
+
+        let screens = NSScreen.screens
+        guard !screens.isEmpty else {
+            close()
+            return
+        }
+
         let primaryScreen = NSScreen.main ?? screens[0]
-        var created: [NSWindow] = []
+        var created: [NSPanel] = []
+        var primaryWindow: ScreenTestWindow?
 
         for screen in screens {
             let isPrimary = (screen == primaryScreen)
@@ -60,35 +80,47 @@ final class ScreenTestOverlayController {
                 onPrevious: { [weak self] in self?.model.previous() },
                 onClose: { [weak self] in self?.close() }
             )
-            let hostingView = NSHostingView(rootView: view)
-            hostingView.frame = NSRect(origin: .zero, size: screen.frame.size)
-            hostingView.autoresizingMask = [.width, .height]
+            let hosting = NSHostingController(rootView: view)
+            hosting.sizingOptions = []
+            hosting.view.frame = NSRect(origin: .zero, size: screen.frame.size)
+            hosting.view.autoresizingMask = [.width, .height]
 
             let window = ScreenTestWindow(
                 contentRect: screen.frame,
-                styleMask: [.borderless],
+                styleMask: [.borderless, .nonactivatingPanel],
                 backing: .buffered,
                 defer: false
             )
             window.isReleasedWhenClosed = false
-            window.contentView = hostingView
-            window.setFrame(screen.frame, display: true)
+            window.isFloatingPanel = true
+            window.becomesKeyOnlyIfNeeded = false
+            window.hidesOnDeactivate = false
             window.level = .screenSaver
-            window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+            window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
             window.isOpaque = true
             window.hasShadow = false
             window.backgroundColor = .black
             window.ignoresMouseEvents = false
+            window.animationBehavior = .none
+
+            window.contentViewController = hosting
+            window.setFrame(screen.frame, display: true)
+            hosting.view.layoutSubtreeIfNeeded()
+            window.displayIfNeeded()
             window.orderFrontRegardless()
+
             created.append(window)
+            if isPrimary {
+                primaryWindow = window
+            }
         }
 
         windows = created
-        isActive = true
 
         NSApp.activate(ignoringOtherApps: true)
-        if let mainWin = created.first(where: { $0.frame == primaryScreen.frame }) ?? created.first {
-            mainWin.makeKeyAndOrderFront(nil)
+        (primaryWindow ?? created.first)?.makeKeyAndOrderFront(nil)
+        for win in created {
+            win.orderFrontRegardless()
         }
 
         eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .rightMouseDown]) { [weak self] event in
@@ -102,11 +134,10 @@ final class ScreenTestOverlayController {
             }
             return event
         }
-
-        onStateChange?()
     }
 
     func close() {
+        presentationGeneration &+= 1
         if let monitor = eventMonitor {
             NSEvent.removeMonitor(monitor)
             eventMonitor = nil
@@ -115,6 +146,7 @@ final class ScreenTestOverlayController {
         windows.removeAll()
         for win in existing {
             win.orderOut(nil)
+            win.contentViewController = nil
             win.contentView = nil
         }
 
