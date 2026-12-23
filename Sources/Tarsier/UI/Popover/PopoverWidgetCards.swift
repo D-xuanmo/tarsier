@@ -732,16 +732,8 @@ struct PopoverAtomicWidgetView: View {
                 switch span {
                 case 2:
                     // 2/12 格：纯图标模式
-                    ZStack {
-                        if isBusy {
-                            ProgressView().controlSize(.mini)
-                        } else {
-                            Image(systemName: kind.symbolName)
-                                .font(.system(size: 14.5, weight: .semibold))
-                                .foregroundStyle(isActive ? accent : .primary)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, minHeight: 40, maxHeight: .infinity)
+                    toolGlyph(isBusy: isBusy, isActive: isActive, accent: accent, size: 14.5)
+                        .frame(maxWidth: .infinity, minHeight: 40, maxHeight: .infinity)
 
                 case 3:
                     // 3/12 格：图标 + 短字
@@ -852,9 +844,10 @@ struct PopoverAtomicWidgetView: View {
         if isBusy {
             ProgressView().controlSize(.mini)
         } else {
+            let glyphColor: Color = isActive ? accent : (isHovered ? .primary : .secondary)
             Image(systemName: kind.symbolName)
-                .font(.system(size: size, weight: .semibold))
-                .foregroundStyle(isActive ? accent : .secondary)
+                .font(.system(size: size, weight: isActive ? .semibold : .medium))
+                .foregroundStyle(glyphColor)
         }
     }
 
