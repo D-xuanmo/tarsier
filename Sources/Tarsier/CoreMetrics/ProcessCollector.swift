@@ -185,6 +185,54 @@ final class ProcessCollector {
         return ([], 0)
     }
 
+    /// 轻量枚举全机存活进程 PID 与名称，供端口扫描脱离完整 rusage/能耗采集运行。
+    static func listProcessTargets(
+        knownNames: [Int32: (startTimeKey: UInt64, name: String)] = [:]
+    ) -> [(pid: Int32, name: String)] {
+        let (kprocs, procCount) = Self.listKernelProcesses()
+        guard procCount > 0 else { return [] }
+
+        var targets: [(pid: Int32, name: String)] = []
+        targets.reserveCapacity(procCount)
+
+        let pathBufferSize = Int(MAXPATHLEN) * 4
+        var pathBuffer: [CChar]? = nil
+
+        for kp in kprocs.prefix(procCount) {
+            let pid = kp.kp_proc.p_pid
+            if pid <= 0 { continue }
+
+            let startKey = Self.startTimeKey(sec: kp.kp_proc.p_starttime.tv_sec, usec: kp.kp_proc.p_starttime.tv_usec)
+            if let known = knownNames[pid], known.startTimeKey == startKey {
+                targets.append((pid: pid, name: known.name))
+                continue
+            }
+
+            if pathBuffer == nil {
+                pathBuffer = [CChar](repeating: 0, count: pathBufferSize)
+            }
+            var resolvedName: String? = nil
+            let pathLen = pathBuffer!.withUnsafeMutableBufferPointer { buf in
+                proc_pidpath(pid, buf.baseAddress, UInt32(pathBufferSize))
+            }
+            if pathLen > 0, let buf = pathBuffer {
+                let execPath = String(cString: buf)
+                if let slashIdx = execPath.lastIndex(of: "/") {
+                    let tail = String(execPath[execPath.index(after: slashIdx)...])
+                    if !tail.isEmpty {
+                        resolvedName = tail
+                    }
+                } else if !execPath.isEmpty {
+                    resolvedName = execPath
+                }
+            }
+
+            let name = resolvedName ?? Self.extractCString(from: kp.kp_proc.p_comm) ?? "PID \(pid)"
+            targets.append((pid: pid, name: name))
+        }
+        return targets
+    }
+
     static func nanoseconds(_ ticks: UInt64) -> UInt64 {
         ticks * UInt64(timebase.numer) / max(1, UInt64(timebase.denom))
     }

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// nettop 按进程分组提供系统连接快照。仅补充 libproc 读不到的记录，不能据此结束进程。
@@ -45,7 +46,15 @@ enum SystemConnectionTable {
         return (pid, name.isEmpty ? "PID \(pid)" : name, counters)
     }
 
-    static func read(processNames: [Int32: String], onlyPID: Int32?) throws -> Snapshot {
+    static func read(
+        processNames: [Int32: String],
+        onlyPID: Int32?,
+        shouldCancel: (@Sendable () -> Bool)? = nil,
+        registerCancel: ((@escaping @Sendable () -> Void) -> Bool)? = nil
+    ) throws -> Snapshot {
+        if shouldCancel?() == true {
+            throw CancellationError()
+        }
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/usr/bin/nettop")
         var arguments = ["-n", "-L", "1", "-J", "state"]
@@ -56,14 +65,31 @@ enum SystemConnectionTable {
         task.standardOutput = pipe
         task.standardError = FileHandle.nullDevice
         try task.run()
-        // 采样队列还负责其余系统指标，系统工具异常时避免一直阻塞。
-        let timeout = DispatchWorkItem { [weak task] in
-            if let task, task.isRunning { task.terminate() }
+        let terminateTask: @Sendable () -> Void = { [weak task] in
+            guard let task, task.isRunning else { return }
+            let pid = task.processIdentifier
+            task.terminate()
+            if pid > 0 {
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.3) { [weak task] in
+                    guard let task, task.isRunning, task.processIdentifier == pid else { return }
+                    _ = Darwin.kill(pid, SIGKILL)
+                }
+            }
         }
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2, execute: timeout)
+        if let registerCancel, !registerCancel(terminateTask) {
+            terminateTask()
+            task.waitUntilExit()
+            throw CancellationError()
+        }
+        // 采样队列还负责其余系统指标，高负载下也须以较高 QoS 触发超时避免阻塞。
+        let timeout = DispatchWorkItem(block: terminateTask)
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 2, execute: timeout)
         defer { timeout.cancel() }
         let data = try pipe.fileHandleForReading.readToEnd() ?? Data()
         task.waitUntilExit()
+        if shouldCancel?() == true {
+            throw CancellationError()
+        }
         guard task.terminationReason == .exit, task.terminationStatus == 0 else {
             throw CocoaError(.fileReadUnknown)
         }

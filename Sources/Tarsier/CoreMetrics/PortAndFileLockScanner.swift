@@ -1,7 +1,7 @@
 import Foundation
 import Darwin
 
-final class PortAndFileLockScanner {
+final class PortAndFileLockScanner: Sendable {
 
     func scanConnections(forPid pid: Int32, processName: String, allowSystemTableFallback: Bool = true) -> PortScanResult {
         scanConnections(targets: [(pid, processName)], onlyPID: pid, allowSystemTableFallback: allowSystemTableFallback)
@@ -11,10 +11,13 @@ final class PortAndFileLockScanner {
         scanConnections(targets: processes.map { ($0.pid, $0.name) }, onlyPID: nil, allowSystemTableFallback: true)
     }
 
-    private func scanConnections(
+    func scanConnections(
         targets: [(pid: Int32, name: String)],
-        onlyPID: Int32?,
-        allowSystemTableFallback: Bool
+        onlyPID: Int32? = nil,
+        allowSystemTableFallback: Bool = true,
+        shouldCancel: (@Sendable () -> Bool)? = nil,
+        registerCancel: ((@escaping @Sendable () -> Void) -> Bool)? = nil,
+        onPartialResult: ((PortScanResult) -> Void)? = nil
     ) -> PortScanResult {
         var results: [PortConnection] = []
         var incomplete: [Int32: String] = [:]
@@ -27,10 +30,25 @@ final class PortAndFileLockScanner {
         // 可完整读取的进程无需二次采样，尤其避免每次打开普通进程详情都启动 nettop。
         var tableUnavailable = false
         if allowSystemTableFallback && (!incomplete.isEmpty || targets.isEmpty) {
+            if shouldCancel?() == true {
+                return PortScanResult(connections: results, processListUnavailable: targets.isEmpty,
+                                      systemTableUnavailable: true)
+            }
+            if let onPartialResult, !results.isEmpty {
+                onPartialResult(PortScanResult(connections: results, processListUnavailable: targets.isEmpty,
+                                               systemTableUnavailable: false))
+            }
             do {
-                let table = try SystemConnectionTable.read(processNames: incomplete, onlyPID: onlyPID)
+                let table = try SystemConnectionTable.read(
+                    processNames: incomplete,
+                    onlyPID: onlyPID,
+                    shouldCancel: shouldCancel,
+                    registerCancel: registerCancel
+                )
                 results += table.connections
                 tableUnavailable = table.incomplete
+            } catch is CancellationError {
+                tableUnavailable = true
             } catch {
                 tableUnavailable = true
             }

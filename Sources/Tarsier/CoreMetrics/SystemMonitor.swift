@@ -107,6 +107,8 @@ final class SystemMonitor: ObservableObject {
     @MainActor
     final class ConnectionsState: ObservableObject {
         @Published var scan = PortScanResult()
+        @Published var isScanning: Bool = false
+        @Published var hasCompletedInitialScan: Bool = false
         var listenPortCount: Int { scan.listenPortCount }
     }
 
@@ -429,10 +431,57 @@ final class SystemMonitor: ObservableObject {
     private var isPopoverVisible: Bool = false
     private var popoverTab: PopoverTab = .procs
 
-    // Collectors (metrics on workerQueue, process/port polling on processQueue, one-off scans on auxiliaryQueue)
+    // Collectors (metrics on workerQueue, process polling on processQueue, port polling on connectionsQueue, one-off scans on auxiliaryQueue)
     private let workerQueue = DispatchQueue(label: "com.tarsier.metrics.worker", qos: .default)
     private let processQueue = DispatchQueue(label: "com.tarsier.process.worker", qos: .default)
+    private let connectionsQueue = DispatchQueue(label: "com.tarsier.connections.worker", qos: .userInitiated)
     private let auxiliaryQueue = DispatchQueue(label: "com.tarsier.auxiliary.worker", qos: .userInitiated)
+    private let connectionsScanner = PortAndFileLockScanner()
+
+    private final class ConnectionsScanControl: @unchecked Sendable {
+        private let lock = NSLock()
+        private var generation: UInt64 = 0
+        private var cancelActiveTask: (@Sendable () -> Void)?
+
+        func bumpGeneration() -> UInt64 {
+            let cancelToRun: (@Sendable () -> Void)?
+            let next: UInt64
+            lock.lock()
+            generation &+= 1
+            next = generation
+            cancelToRun = cancelActiveTask
+            cancelActiveTask = nil
+            lock.unlock()
+            cancelToRun?()
+            return next
+        }
+
+        func isCurrent(_ gen: UInt64) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return generation == gen
+        }
+
+        func registerCancel(_ handler: (@escaping @Sendable () -> Void), for gen: UInt64) -> Bool {
+            lock.lock()
+            guard generation == gen else {
+                lock.unlock()
+                return false
+            }
+            cancelActiveTask = handler
+            lock.unlock()
+            return true
+        }
+
+        func clearCancel(for gen: UInt64) {
+            lock.lock()
+            if generation == gen {
+                cancelActiveTask = nil
+            }
+            lock.unlock()
+        }
+    }
+    private let connectionsScanControl = ConnectionsScanControl()
     private let storageScanQueue = DispatchQueue(label: "com.tarsier.storage.scan", qos: .utility)
     private let trashActionQueue = DispatchQueue(label: "com.tarsier.storage.trash", qos: .userInitiated)
     private let trashDialogController = TarsierModalDialogWindowController()
@@ -488,10 +537,9 @@ final class SystemMonitor: ObservableObject {
     nonisolated(unsafe) private var lastHistoryRecordTime: TimeInterval = 0
     nonisolated(unsafe) private var lastPruneTime: TimeInterval = 0
 
-    // Process/port/energy timestamps (exclusively on processQueue)
+    // Process/energy timestamps (exclusively on processQueue)
     nonisolated(unsafe) private var lastEnergySampleTime: TimeInterval = 0
     nonisolated(unsafe) private var lastRuleProcessScanTime: TimeInterval = 0
-    nonisolated(unsafe) private var lastConnectionsScanTime: TimeInterval = 0
     nonisolated(unsafe) private var lastSelectedPidPortScanTime: TimeInterval = 0
 
     // Per-app energy accumulator state (accessed exclusively on processQueue)
@@ -525,7 +573,10 @@ final class SystemMonitor: ObservableObject {
     private var isSamplingMetrics: Bool = false
     private var pendingMetricsForceAll: Bool = false
     private var isSamplingProcesses: Bool = false
-    private var pendingProcessRefresh: (connections: Bool, forceAll: Bool)?
+    private var pendingProcessForceAll: Bool = false
+    private var isSamplingConnections: Bool = false
+    private var pendingConnectionsForce: Bool = false
+    private var lastConnectionsScanTime: TimeInterval = 0
     private var hasCompletedInitialMetrics: Bool = false
     private var hasCompletedInitialProcesses: Bool = false
     private var deferredChangeWorkItem: DispatchWorkItem?
@@ -586,7 +637,10 @@ final class SystemMonitor: ObservableObject {
             self.samplingActivity = nil
         }
         pendingMetricsForceAll = false
-        pendingProcessRefresh = nil
+        pendingProcessForceAll = false
+        pendingConnectionsForce = false
+        _ = connectionsScanControl.bumpGeneration()
+        connectionsState.isScanning = false
         deferredChangeWorkItem?.cancel()
         deferredChangeWorkItem = nil
     }
@@ -741,7 +795,8 @@ final class SystemMonitor: ObservableObject {
 
     func sampleNow(includeConnections: Bool = false, forceAll: Bool = false) {
         sampleMetricsNow(forceAll: forceAll)
-        sampleProcessesNow(includeConnections: includeConnections, forceAll: forceAll)
+        sampleProcessesNow(forceAll: forceAll)
+        sampleConnectionsNow(force: includeConnections)
     }
 
     private func completeInitialSampleIfReady() {
@@ -969,7 +1024,80 @@ final class SystemMonitor: ObservableObject {
         }
     }
 
-    private func sampleProcessesNow(includeConnections: Bool, forceAll: Bool) {
+    private func sampleConnectionsNow(force: Bool) {
+        let viewingPorts = (isMainWindowVisible && activeNav == .connections)
+            || (isPopoverVisible && AppSettings.shared.popoverLayout.needsPortsRefresh(activeGroupTab: popoverTab))
+        guard force || viewingPorts else { return }
+
+        let now = Date().timeIntervalSinceReferenceDate
+        if !force, lastConnectionsScanTime != 0, (now - lastConnectionsScanTime) < 3.0 {
+            return
+        }
+
+        if isSamplingConnections {
+            if force {
+                pendingConnectionsForce = true
+                _ = connectionsScanControl.bumpGeneration()
+            }
+            return
+        }
+
+        isSamplingConnections = true
+        if force || !connectionsState.hasCompletedInitialScan {
+            connectionsState.isScanning = true
+        }
+        let emitProgressivePartial = !connectionsState.hasCompletedInitialScan
+        let generation = connectionsScanControl.bumpGeneration()
+        let control = connectionsScanControl
+        let scanner = connectionsScanner
+
+        var knownSnapshot: [Int32: (startTimeKey: UInt64, name: String)] = [:]
+        knownSnapshot.reserveCapacity(processes.count)
+        for proc in processes {
+            knownSnapshot[proc.pid] = (startTimeKey: proc.startTimeKey, name: proc.name)
+        }
+
+        connectionsQueue.async(qos: .userInitiated) { [weak self] in
+            let targets = ProcessCollector.listProcessTargets(knownNames: knownSnapshot)
+            let onPartial: ((PortScanResult) -> Void)? = emitProgressivePartial ? { partial in
+                guard control.isCurrent(generation) else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, control.isCurrent(generation) else { return }
+                    self.connectionsState.scan = partial
+                    self.connectionsState.hasCompletedInitialScan = true
+                }
+            } : nil
+
+            let finalScan = scanner.scanConnections(
+                targets: targets,
+                onlyPID: nil,
+                allowSystemTableFallback: true,
+                shouldCancel: { !control.isCurrent(generation) },
+                registerCancel: { handler in control.registerCancel(handler, for: generation) },
+                onPartialResult: onPartial
+            )
+            control.clearCancel(for: generation)
+            let completedAt = Date().timeIntervalSinceReferenceDate
+
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if control.isCurrent(generation) {
+                    self.connectionsState.scan = finalScan
+                    self.connectionsState.hasCompletedInitialScan = true
+                    self.lastConnectionsScanTime = completedAt
+                }
+                self.isSamplingConnections = false
+                if self.pendingConnectionsForce {
+                    self.pendingConnectionsForce = false
+                    self.sampleConnectionsNow(force: true)
+                } else {
+                    self.connectionsState.isScanning = false
+                }
+            }
+        }
+    }
+
+    private func sampleProcessesNow(forceAll: Bool) {
         let settings = AppSettings.shared
         let rules = settings.automationRules.filter(\.isEnabled)
         let mainVisible = isMainWindowVisible
@@ -981,36 +1109,33 @@ final class SystemMonitor: ObservableObject {
         let processPage = mainVisible && nav == .processes
         let viewingProcesses = (popVisible && (popoverLayout.contains(.procList) || (popoverLayout.contains(.tabGroup) && popoverTab == .procs))) || processPage
         let viewingBatteryPerf = mainVisible && nav == .performance && perfTab == .battery
-        let viewingPorts = (mainVisible && nav == .connections) || (popVisible && popoverLayout.needsPortsRefresh(activeGroupTab: popoverTab))
         let currentSelectedPid = processPage ? selectedPid : nil
         let needsInitialProcesses = processes.isEmpty
         let existingEnergyEmpty = appEnergyState.isEmpty
         let isFirstProcessSample = !hasCompletedInitialProcesses
         let totalMemoryBytes = memory.totalBytes
 
-        guard viewingProcesses || viewingBatteryPerf || viewingPorts || includeConnections || !rules.isEmpty || forceAll || needsInitialProcesses || currentSelectedPid != nil else {
+        guard viewingProcesses || viewingBatteryPerf || !rules.isEmpty || forceAll || needsInitialProcesses || currentSelectedPid != nil else {
             return
         }
 
         guard !isSamplingProcesses else {
-            if forceAll || includeConnections {
-                pendingProcessRefresh = (includeConnections || pendingProcessRefresh?.connections == true,
-                                         forceAll || pendingProcessRefresh?.forceAll == true)
+            if forceAll {
+                pendingProcessForceAll = true
             }
             return
         }
         isSamplingProcesses = true
 
-        let qos: DispatchQoS = (isFirstProcessSample || anyVisible || forceAll || includeConnections) ? .userInitiated : .default
+        let qos: DispatchQoS = (isFirstProcessSample || anyVisible || forceAll) ? .userInitiated : .default
         processQueue.async(qos: qos) { [weak self] in
             guard let self else { return }
             let now = Date().timeIntervalSinceReferenceDate
 
             let shouldScanEnergy = viewingBatteryPerf && (forceAll || existingEnergyEmpty || self.lastEnergySampleTime == 0 || (now - self.lastEnergySampleTime) >= 2.0)
-            let shouldScanConnections = includeConnections || (viewingPorts && (self.lastConnectionsScanTime == 0 || (now - self.lastConnectionsScanTime) >= 3.0))
             let shouldScanRules = !rules.isEmpty && (self.lastRuleProcessScanTime == 0 || (now - self.lastRuleProcessScanTime) >= 3.0)
             let shouldScanSelectedPorts = currentSelectedPid != nil && (forceAll || self.lastSelectedPidPortScanTime == 0 || (now - self.lastSelectedPidPortScanTime) >= 2.0)
-            let shouldScanProcesses = viewingProcesses || shouldScanEnergy || shouldScanConnections || shouldScanRules || forceAll || needsInitialProcesses
+            let shouldScanProcesses = viewingProcesses || shouldScanEnergy || shouldScanRules || forceAll || needsInitialProcesses
             let publishProcesses = viewingProcesses || forceAll || needsInitialProcesses
 
             var procList: [ProcessItem]? = nil
@@ -1065,13 +1190,6 @@ final class SystemMonitor: ObservableObject {
                 }
             }
 
-            // 仅当用户正在看端口页面或手动刷新时，才扫描全机 Socket 端口
-            var portScan: PortScanResult?
-            if shouldScanConnections, let procList {
-                portScan = self.processSampling.portLockScanner.scanConnections(processes: procList)
-                self.lastConnectionsScanTime = now
-            }
-
             // 进程页右侧详情：仅针对当前选中的单个 PID 扫端口；受限进程降频，已退出进程不拉起 nettop。
             var selectedPorts: PortScanResult?
             if let selPid = currentSelectedPid, shouldScanSelectedPorts {
@@ -1119,9 +1237,6 @@ final class SystemMonitor: ObservableObject {
                     }
                     self.processListSignal.bumpRevision()
                 }
-                if let portScan {
-                    self.connectionsState.scan = portScan
-                }
                 if let selectedPorts, self.selectedPid == currentSelectedPid {
                     self.selectedProcessPorts = selectedPorts
                 }
@@ -1142,12 +1257,9 @@ final class SystemMonitor: ObservableObject {
                     }
                     self.completeInitialSampleIfReady()
                 }
-                if let pending = self.pendingProcessRefresh {
-                    self.pendingProcessRefresh = nil
-                    let needsConnections = pending.connections && portScan == nil
-                    if needsConnections || pending.forceAll {
-                        self.sampleProcessesNow(includeConnections: needsConnections, forceAll: pending.forceAll)
-                    }
+                if self.pendingProcessForceAll {
+                    self.pendingProcessForceAll = false
+                    self.sampleProcessesNow(forceAll: true)
                 }
             }
         }
@@ -2548,7 +2660,7 @@ final class SystemMonitor: ObservableObject {
     }
 
     func refreshConnectionsNow() {
-        sampleNow(includeConnections: true)
+        sampleConnectionsNow(force: true)
     }
 
     func refreshStartupItems() {

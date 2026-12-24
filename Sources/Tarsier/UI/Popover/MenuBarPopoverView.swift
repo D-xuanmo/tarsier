@@ -607,9 +607,15 @@ struct MenuBarPopoverView: View {
                 Button {
                     monitor.refreshConnectionsNow()
                 } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(.secondary)
+                    if connectionsState.isScanning {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .frame(width: 12, height: 12)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 .buttonStyle(.plain)
                 .help(L10n.t("刷新端口列表", "Refresh Ports"))
@@ -756,7 +762,15 @@ struct MenuBarPopoverView: View {
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 4)
             }
-            if listening.isEmpty && (scan.warning == nil || !scan.connections.isEmpty) {
+            if !connectionsState.hasCompletedInitialScan && connectionsState.isScanning {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(L10n.t("正在扫描端口...", "Scanning ports..."))
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 28)
+            } else if listening.isEmpty && (scan.warning == nil || !scan.connections.isEmpty) {
                 Text(L10n.t("当前没有匹配的监听端口", "No matching listening ports"))
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)

@@ -166,4 +166,161 @@ struct PortScanTests {
         let remaining = try await refresh()
         #expect(Set(remaining.map(\.id)).isDisjoint(with: expected.map(\.id)))
     }
+
+    @Test(.timeLimit(.minutes(1))) @MainActor func connectionsRefreshDoesNotBlockBehindSlowProcessScan() async throws {
+        final class Gate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var didEnter = false
+            private let releaseSemaphore = DispatchSemaphore(value: 0)
+
+            func enterAndWait() {
+                lock.lock()
+                let shouldWait = !didEnter
+                didEnter = true
+                lock.unlock()
+                if shouldWait {
+                    _ = releaseSemaphore.wait(timeout: .now() + 10.0)
+                }
+            }
+
+            func hasEntered() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return didEnter
+            }
+
+            func release() {
+                releaseSemaphore.signal()
+            }
+        }
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let gate = Gate()
+        let slowCollector = ProcessCollector(runningAppsProvider: {
+            gate.enterAndWait()
+            return [:]
+        })
+        let monitor = SystemMonitor(
+            historyStore: HistoryStore(dbURL: dir.appendingPathComponent("history.sqlite")),
+            processCollector: slowCollector
+        )
+        defer {
+            gate.release()
+            monitor.stop()
+        }
+
+        var hints = addrinfo()
+        hints.ai_flags = AI_NUMERICHOST
+        hints.ai_socktype = SOCK_STREAM
+        var addresses: UnsafeMutablePointer<addrinfo>?
+        let status = getaddrinfo("127.0.0.1", "0", &hints, &addresses)
+        try #require(status == 0)
+        let address = try #require(addresses)
+        defer { freeaddrinfo(address) }
+
+        let fd = socket(address.pointee.ai_family, SOCK_STREAM, 0)
+        try #require(fd >= 0)
+        defer { _ = Darwin.close(fd) }
+        try #require(Darwin.bind(fd, address.pointee.ai_addr, address.pointee.ai_addrlen) == 0)
+        try #require(Darwin.listen(fd, 1) == 0)
+
+        var boundAddr = sockaddr_in()
+        var addrLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let gotName = withUnsafeMutablePointer(to: &boundAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                getsockname(fd, sockPtr, &addrLen)
+            }
+        }
+        try #require(gotName == 0)
+        let listeningPort = UInt16(bigEndian: boundAddr.sin_port)
+
+        // 先让 processQueue 阻塞在慢进程扫描中
+        monitor.sampleNow(includeConnections: false, forceAll: true)
+        for _ in 0..<100 where !gate.hasEntered() {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        #expect(gate.hasEntered())
+
+        // 在 processQueue 仍阻塞时触发端口刷新，必须独立完成并命中监听端口
+        monitor.refreshConnectionsNow()
+        for _ in 0..<250 {
+            let found = monitor.connectionsState.scan.filtered("", listeningOnly: true)
+                .contains { $0.pid == getpid() && $0.localPort == listeningPort }
+            if found && monitor.connectionsState.hasCompletedInitialScan {
+                break
+            }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        #expect(monitor.connectionsState.hasCompletedInitialScan)
+        #expect(monitor.connectionsState.scan.filtered("", listeningOnly: true)
+            .contains { $0.pid == getpid() && $0.localPort == listeningPort })
+        #expect(monitor.processes.isEmpty)
+    }
+
+    @Test(.timeLimit(.minutes(1))) @MainActor func connectionsScanStateTransitionsAndClearsLoading() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let monitor = SystemMonitor(historyStore: HistoryStore(dbURL: dir.appendingPathComponent("history.sqlite")))
+        defer { monitor.stop() }
+
+        #expect(!monitor.connectionsState.hasCompletedInitialScan)
+        #expect(!monitor.connectionsState.isScanning)
+
+        monitor.refreshConnectionsNow()
+        #expect(monitor.connectionsState.isScanning)
+
+        for _ in 0..<250 where !monitor.connectionsState.hasCompletedInitialScan || monitor.connectionsState.isScanning {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        #expect(monitor.connectionsState.hasCompletedInitialScan)
+        #expect(!monitor.connectionsState.isScanning)
+    }
+
+    @Test func progressivePartialResultDeliversOwnSocketsBeforeFallback() throws {
+        var hints = addrinfo()
+        hints.ai_flags = AI_NUMERICHOST
+        hints.ai_socktype = SOCK_STREAM
+        var addresses: UnsafeMutablePointer<addrinfo>?
+        let status = getaddrinfo("127.0.0.1", "0", &hints, &addresses)
+        try #require(status == 0)
+        let address = try #require(addresses)
+        defer { freeaddrinfo(address) }
+
+        let fd = socket(address.pointee.ai_family, SOCK_STREAM, 0)
+        try #require(fd >= 0)
+        defer { _ = Darwin.close(fd) }
+        try #require(Darwin.bind(fd, address.pointee.ai_addr, address.pointee.ai_addrlen) == 0)
+        try #require(Darwin.listen(fd, 1) == 0)
+
+        var boundAddr = sockaddr_in()
+        var addrLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let gotName = withUnsafeMutablePointer(to: &boundAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                getsockname(fd, sockPtr, &addrLen)
+            }
+        }
+        try #require(gotName == 0)
+        let listeningPort = UInt16(bigEndian: boundAddr.sin_port)
+
+        let pid = getpid()
+        var partialResults: [PortScanResult] = []
+        let final = PortAndFileLockScanner().scanConnections(
+            targets: [(pid, "self"), (1, "launchd")],
+            onlyPID: nil,
+            allowSystemTableFallback: true,
+            onPartialResult: { partial in
+                partialResults.append(partial)
+            }
+        )
+
+        #expect(partialResults.count == 1)
+        let partial = try #require(partialResults.first)
+        #expect(partial.filtered("", listeningOnly: true).contains { $0.pid == pid && $0.localPort == listeningPort })
+        #expect(final.filtered("", listeningOnly: true).contains { $0.pid == pid && $0.localPort == listeningPort })
+    }
 }

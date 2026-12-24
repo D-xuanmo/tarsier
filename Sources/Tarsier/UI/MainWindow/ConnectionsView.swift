@@ -33,16 +33,26 @@ struct ConnectionsView: View {
                 Button {
                     monitor.refreshConnectionsNow()
                 } label: {
-                    Label(L10n.t("刷新", "Refresh"), systemImage: "arrow.clockwise")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5.5)
-                        .background(TarsierPalette.subtleSurface, in: RoundedRectangle(cornerRadius: 7.5, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 7.5, style: .continuous)
-                                .strokeBorder(TarsierPalette.hairline, lineWidth: 0.75)
-                        )
+                    HStack(spacing: 5) {
+                        if connectionsState.isScanning {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .frame(width: 11, height: 11)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 11.5, weight: .medium))
+                        }
+                        Text(connectionsState.isScanning ? L10n.t("扫描中", "Scanning") : L10n.t("刷新", "Refresh"))
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5.5)
+                    .background(TarsierPalette.subtleSurface, in: RoundedRectangle(cornerRadius: 7.5, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                            .strokeBorder(TarsierPalette.hairline, lineWidth: 0.75)
+                    )
                 }
                 .buttonStyle(.plain)
 
@@ -108,7 +118,15 @@ struct ConnectionsView: View {
 
             ScrollView {
                 LazyVStack(spacing: 1) {
-                    if filtered.isEmpty && (scan.warning == nil || !scan.connections.isEmpty) {
+                    if !connectionsState.hasCompletedInitialScan && connectionsState.isScanning {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text(L10n.t("正在扫描端口...", "Scanning ports..."))
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 36)
+                    } else if filtered.isEmpty && (scan.warning == nil || !scan.connections.isEmpty) {
                         Text(L10n.t("暂无匹配的端口连接", "No matching connections"))
                             .font(.system(size: 12))
                             .foregroundStyle(.secondary)
