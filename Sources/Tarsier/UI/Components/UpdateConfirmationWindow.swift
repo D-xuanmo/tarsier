@@ -46,20 +46,10 @@ final class UpdateConfirmationWindowController: NSObject, NSWindowDelegate {
         let hosting = NSHostingController(rootView: rootView)
         hosting.sizingOptions = []
 
-        var styleMask: NSWindow.StyleMask = [.titled, .closable, .fullSizeContentView]
-        if hasNotes {
-            styleMask.insert(.resizable)
-        }
-
-        let win = NSWindow(contentViewController: hosting)
-        win.styleMask = styleMask
-        win.titleVisibility = .hidden
-        win.titlebarAppearsTransparent = true
-        win.isMovableByWindowBackground = true
-        win.isReleasedWhenClosed = false
-        win.backgroundColor = TarsierPalette.canvasNSColor
-        win.standardWindowButton(.miniaturizeButton)?.isHidden = true
-        win.standardWindowButton(.zoomButton)?.isHidden = true
+        let win = TarsierDialogWindowChrome.makeWindow(
+            contentViewController: hosting,
+            resizable: hasNotes
+        )
 
         if hasNotes {
             let initialSize = NSSize(width: 560, height: 520)
@@ -76,7 +66,7 @@ final class UpdateConfirmationWindowController: NSObject, NSWindowDelegate {
 
         win.delegate = self
 
-        positionWindow(win)
+        TarsierDialogWindowChrome.positionWindow(win)
         self.window = win
 
         NSApp.activate(ignoringOtherApps: true)
@@ -109,19 +99,6 @@ final class UpdateConfirmationWindowController: NSObject, NSWindowDelegate {
         let callback = onDismiss
         onDismiss = nil
         callback?()
-    }
-
-    private func positionWindow(_ win: NSWindow) {
-        // 如主窗口当前可见，居中叠加在其上方；否则屏幕居中
-        if let parent = NSApp.windows.first(where: { $0 !== win && $0.isVisible && $0.canBecomeMain && $0.frame.width >= 600 }) {
-            let parentFrame = parent.frame
-            let size = win.frame.size
-            let x = parentFrame.midX - size.width * 0.5
-            let y = parentFrame.midY - size.height * 0.5
-            win.setFrameOrigin(NSPoint(x: round(x), y: round(y)))
-        } else {
-            win.center()
-        }
     }
 }
 

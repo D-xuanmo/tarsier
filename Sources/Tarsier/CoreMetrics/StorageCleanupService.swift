@@ -50,7 +50,7 @@ enum CleanupRiskLevel: String, Sendable, Equatable {
     }
 }
 
-/// 只删除扫描时预览过的废纸篓项目，重新验证废纸篓目录实体以及每个直接子项。
+/// 废纸篓目录与条目快照：校验废纸篓目录实体以及每个直接子项与目录子树内容摘要。
 struct TrashSnapshot: Sendable, Equatable {
     /// 废纸篓根目录标识：只校验设备号与 inode（允许访达更新 `.DS_Store` 引起目录 ctime 变动，但防目录替换/符号链接劫持）
     struct DirectoryIdentity: Sendable, Equatable {
@@ -68,16 +68,91 @@ struct TrashSnapshot: Sendable, Equatable {
     struct Identity: Sendable, Equatable {
         let device: dev_t
         let inode: ino_t
-        let seconds: Int
-        let nanoseconds: Int
+        let fileType: mode_t
+        let size: off_t
+        let mtimeSeconds: Int
+        let mtimeNanoseconds: Int
+
+        init(stat info: stat) {
+            let type = info.st_mode & S_IFMT
+            device = info.st_dev
+            inode = info.st_ino
+            fileType = type
+            // 目录不绑定 size/mtime，避免访达更新目录内 `.DS_Store` 或扩展属性导致误判；
+            // 目录子树本身的增删改由 Entry 的递归摘要保障。
+            if type == S_IFDIR {
+                size = 0
+                mtimeSeconds = 0
+                mtimeNanoseconds = 0
+            } else {
+                size = info.st_size
+                mtimeSeconds = info.st_mtimespec.tv_sec
+                mtimeNanoseconds = info.st_mtimespec.tv_nsec
+            }
+        }
 
         init?(_ path: String, directory: Bool = false) {
             var info = stat()
-            guard lstat(path, &info) == 0, !directory || info.st_mode & S_IFMT == S_IFDIR else { return nil }
-            device = info.st_dev
-            inode = info.st_ino
-            seconds = info.st_ctimespec.tv_sec
-            nanoseconds = info.st_ctimespec.tv_nsec
+            guard lstat(path, &info) == 0, !directory || (info.st_mode & S_IFMT) == S_IFDIR else { return nil }
+            self.init(stat: info)
+        }
+    }
+
+    fileprivate static func isIgnoredDirectoryEntry(_ buf: UnsafeRawBufferPointer) -> Bool {
+        let count = buf.count
+        if count == 1 { return buf[0] == 0x2E } // "."
+        if count == 2 { return buf[0] == 0x2E && buf[1] == 0x2E } // ".."
+        if count == 9 {
+            return buf[0] == 0x2E && buf[1] == 0x44 && buf[2] == 0x53
+                && buf[3] == 0x5F && buf[4] == 0x53 && buf[5] == 0x74
+                && buf[6] == 0x6F && buf[7] == 0x72 && buf[8] == 0x65 // ".DS_Store"
+        }
+        return false
+    }
+
+    fileprivate static func withDirectoryEntryName<R>(
+        _ entryPtr: UnsafeMutablePointer<dirent>,
+        _ body: (UnsafeRawBufferPointer, UnsafePointer<CChar>) -> R
+    ) -> R {
+        let nameLen = Int(entryPtr.pointee.d_namlen)
+        return withUnsafePointer(to: &entryPtr.pointee.d_name) { tuplePtr in
+            tuplePtr.withMemoryRebound(to: CChar.self, capacity: nameLen + 1) { cStr in
+                body(UnsafeRawBufferPointer(start: cStr, count: nameLen), cStr)
+            }
+        }
+    }
+
+    private static func mixEntryHash(
+        acc0: inout UInt64,
+        acc1: inout UInt64,
+        acc2: inout UInt64,
+        acc3: inout UInt64,
+        parentInode: ino_t,
+        device: dev_t,
+        inode: ino_t,
+        fileType: mode_t,
+        size: off_t,
+        mtimeSec: Int,
+        mtimeNsec: Int,
+        unreadableFlag: UInt8,
+        nameBytes: UnsafeRawBufferPointer
+    ) {
+        var hash = SHA256()
+        withUnsafeBytes(of: parentInode) { hash.update(bufferPointer: $0) }
+        withUnsafeBytes(of: device) { hash.update(bufferPointer: $0) }
+        withUnsafeBytes(of: inode) { hash.update(bufferPointer: $0) }
+        withUnsafeBytes(of: fileType) { hash.update(bufferPointer: $0) }
+        withUnsafeBytes(of: size) { hash.update(bufferPointer: $0) }
+        withUnsafeBytes(of: mtimeSec) { hash.update(bufferPointer: $0) }
+        withUnsafeBytes(of: mtimeNsec) { hash.update(bufferPointer: $0) }
+        withUnsafeBytes(of: unreadableFlag) { hash.update(bufferPointer: $0) }
+        hash.update(bufferPointer: nameBytes)
+        let digest = hash.finalize()
+        digest.withUnsafeBytes { raw in
+            acc0 &+= raw.loadUnaligned(fromByteOffset: 0, as: UInt64.self)
+            acc1 &+= raw.loadUnaligned(fromByteOffset: 8, as: UInt64.self)
+            acc2 &+= raw.loadUnaligned(fromByteOffset: 16, as: UInt64.self)
+            acc3 &+= raw.loadUnaligned(fromByteOffset: 24, as: UInt64.self)
         }
     }
 
@@ -88,32 +163,128 @@ struct TrashSnapshot: Sendable, Equatable {
         let allocatedBytes: UInt64
 
         init?(_ path: String) {
-            guard let initial = Identity(path) else { return nil }
-            var hash = SHA256()
+            var rootStat = stat()
+            guard lstat(path, &rootStat) == 0 else { return nil }
+            let initial = Identity(stat: rootStat)
+
+            if initial.fileType != S_IFDIR {
+                var hash = SHA256()
+                withUnsafeBytes(of: initial.device) { hash.update(bufferPointer: $0) }
+                withUnsafeBytes(of: initial.inode) { hash.update(bufferPointer: $0) }
+                withUnsafeBytes(of: initial.fileType) { hash.update(bufferPointer: $0) }
+                withUnsafeBytes(of: initial.size) { hash.update(bufferPointer: $0) }
+                withUnsafeBytes(of: initial.mtimeSeconds) { hash.update(bufferPointer: $0) }
+                withUnsafeBytes(of: initial.mtimeNanoseconds) { hash.update(bufferPointer: $0) }
+                identity = initial
+                digest = Data(hash.finalize())
+                allocatedBytes = UInt64(max(0, rootStat.st_blocks)) &* 512
+                return
+            }
+
+            var acc0: UInt64 = 0
+            var acc1: UInt64 = 0
+            var acc2: UInt64 = 0
+            var acc3: UInt64 = 0
             var size: UInt64 = 0
-            var pending = [path]
-            while let current = pending.popLast() {
-                var info = stat()
-                guard lstat(current, &info) == 0, info.st_dev == initial.device else { return nil }
-                let stamp = info.st_ctimespec
-                hash.update(data: Data("\(info.st_ino):\(stamp.tv_sec):\(stamp.tv_nsec):\(current)\0".utf8))
-                if info.st_mode & S_IFMT == S_IFDIR {
-                    if let names = try? FileManager.default.contentsOfDirectory(atPath: current) {
-                        for name in names.sorted() {
-                            pending.append((current as NSString).appendingPathComponent(name))
-                        }
-                    } else {
+            var pending: [(path: String, info: stat)] = [(path, rootStat)]
+
+            func scanDirectory(current: String, currentInfo: stat) -> Bool {
+                guard let dir = opendir(current) else {
+                    let code = errno
+                    if code == EACCES || code == EPERM {
                         // 子目录如为 0000/0111 等不可读权限，记录不可读标记而非令整份废纸篓快照失效；
                         // 真正删除阶段会在废纸篓边界内先补齐属主读写权限再移除。
-                        hash.update(data: Data("UNREADABLE:\(info.st_ino):\(stamp.tv_sec):\(stamp.tv_nsec):\(current)\0".utf8))
+                        let empty = UnsafeRawBufferPointer(start: nil, count: 0)
+                        TrashSnapshot.mixEntryHash(
+                            acc0: &acc0, acc1: &acc1, acc2: &acc2, acc3: &acc3,
+                            parentInode: currentInfo.st_ino,
+                            device: currentInfo.st_dev,
+                            inode: currentInfo.st_ino,
+                            fileType: S_IFDIR,
+                            size: currentInfo.st_size,
+                            mtimeSec: currentInfo.st_mtimespec.tv_sec,
+                            mtimeNsec: currentInfo.st_mtimespec.tv_nsec,
+                            unreadableFlag: 1,
+                            nameBytes: empty
+                        )
+                        return true
                     }
-                } else {
-                    size &+= UInt64(max(0, info.st_blocks)) &* 512
+                    return false
                 }
+                defer { closedir(dir) }
+
+                let fd = dirfd(dir)
+                let parentInode = currentInfo.st_ino
+                let basePath = current.hasSuffix("/") ? current : current + "/"
+                while let entryPtr = readdir(dir) {
+                    var childStat = stat()
+                    var entryOK = true
+                    var isSubdir = false
+                    var childNameForDir: String?
+                    TrashSnapshot.withDirectoryEntryName(entryPtr) { nameBytes, cStr in
+                        if TrashSnapshot.isIgnoredDirectoryEntry(nameBytes) {
+                            return
+                        }
+                        guard fstatat(fd, cStr, &childStat, AT_SYMLINK_NOFOLLOW) == 0,
+                              childStat.st_dev == initial.device else {
+                            entryOK = false
+                            return
+                        }
+                        let fileType = childStat.st_mode & S_IFMT
+                        if fileType == S_IFDIR {
+                            isSubdir = true
+                            childNameForDir = String(decoding: nameBytes, as: UTF8.self)
+                            TrashSnapshot.mixEntryHash(
+                                acc0: &acc0, acc1: &acc1, acc2: &acc2, acc3: &acc3,
+                                parentInode: parentInode,
+                                device: childStat.st_dev,
+                                inode: childStat.st_ino,
+                                fileType: fileType,
+                                size: 0,
+                                mtimeSec: 0,
+                                mtimeNsec: 0,
+                                unreadableFlag: 0,
+                                nameBytes: nameBytes
+                            )
+                        } else {
+                            size &+= UInt64(max(0, childStat.st_blocks)) &* 512
+                            TrashSnapshot.mixEntryHash(
+                                acc0: &acc0, acc1: &acc1, acc2: &acc2, acc3: &acc3,
+                                parentInode: parentInode,
+                                device: childStat.st_dev,
+                                inode: childStat.st_ino,
+                                fileType: fileType,
+                                size: childStat.st_size,
+                                mtimeSec: childStat.st_mtimespec.tv_sec,
+                                mtimeNsec: childStat.st_mtimespec.tv_nsec,
+                                unreadableFlag: 0,
+                                nameBytes: nameBytes
+                            )
+                        }
+                    }
+                    guard entryOK else { return false }
+                    if isSubdir, let childName = childNameForDir {
+                        pending.append((basePath + childName, childStat))
+                    }
+                }
+                return true
             }
+
+            while let (current, currentInfo) = pending.popLast() {
+                guard scanDirectory(current: current, currentInfo: currentInfo) else { return nil }
+            }
+
             guard Identity(path) == initial else { return nil }
+            var finalHash = SHA256()
+            withUnsafeBytes(of: initial.device) { finalHash.update(bufferPointer: $0) }
+            withUnsafeBytes(of: initial.inode) { finalHash.update(bufferPointer: $0) }
+            withUnsafeBytes(of: initial.fileType) { finalHash.update(bufferPointer: $0) }
+            withUnsafeBytes(of: acc0) { finalHash.update(bufferPointer: $0) }
+            withUnsafeBytes(of: acc1) { finalHash.update(bufferPointer: $0) }
+            withUnsafeBytes(of: acc2) { finalHash.update(bufferPointer: $0) }
+            withUnsafeBytes(of: acc3) { finalHash.update(bufferPointer: $0) }
             identity = initial
-            digest = Data(hash.finalize())
+            digest = Data(finalHash.finalize())
             allocatedBytes = size
         }
     }
@@ -136,19 +307,35 @@ struct TrashSnapshot: Sendable, Equatable {
         var dirIdentities: [String: DirectoryIdentity] = [:]
         var entries: [String: Entry] = [:]
 
+        func readChildNames(in dirPath: String) -> [String]? {
+            guard let dir = opendir(dirPath) else { return nil }
+            defer { closedir(dir) }
+            var names: [String] = []
+            while let entryPtr = readdir(dir) {
+                TrashSnapshot.withDirectoryEntryName(entryPtr) { nameBytes, _ in
+                    if TrashSnapshot.isIgnoredDirectoryEntry(nameBytes) {
+                        return
+                    }
+                    names.append(String(decoding: nameBytes, as: UTF8.self))
+                }
+            }
+            return names
+        }
+
         for raw in rawPaths {
             let dir = StorageActionService.normalizedPath(raw)
             guard !dir.isEmpty, seenDirs.insert(dir).inserted else { continue }
             let isRequired = (normPrimary != nil && dir == normPrimary)
 
             guard let dirID = DirectoryIdentity(dir),
-                  let names = try? FileManager.default.contentsOfDirectory(atPath: dir) else {
+                  let names = readChildNames(in: dir) else {
                 if isRequired { return nil }
                 continue
             }
 
-            for name in names where name != ".DS_Store" {
-                let child = StorageActionService.normalizedPath((dir as NSString).appendingPathComponent(name))
+            let baseDir = dir.hasSuffix("/") ? dir : dir + "/"
+            for name in names {
+                let child = StorageActionService.normalizedPath(baseDir + name)
                 guard let entry = Entry(child) else {
                     if isRequired { return nil }
                     continue
@@ -547,6 +734,57 @@ final class StorageCleanupService: @unchecked Sendable {
         case unavailable(reasonZh: String, reasonEn: String)
     }
 
+    struct QuickTrashItem: Sendable, Equatable {
+        let path: String
+        let parentDir: String
+        let parentIdentity: TrashSnapshot.DirectoryIdentity
+        let device: dev_t
+        let inode: ino_t
+        let fileType: mode_t
+        var allocatedBytes: UInt64
+    }
+
+    struct QuickTrashPlan: Sendable, Equatable {
+        let directories: [String: TrashSnapshot.DirectoryIdentity]
+        let items: [QuickTrashItem]
+        let totalBytes: UInt64
+        let isSizeApproximate: Bool
+    }
+
+    enum QuickTrashInspectionResult: Sendable, Equatable {
+        case ready(QuickTrashPlan)
+        case empty
+        case permissionDenied
+        case unavailable(reasonZh: String, reasonEn: String)
+    }
+
+    struct TrashFailedItem: Sendable, Equatable {
+        let name: String
+        let path: String
+        let reason: String
+    }
+
+    struct TrashLockingProcess: Sendable, Equatable {
+        let pid: Int32
+        let startTimeKey: UInt64
+        let name: String
+        let executablePath: String
+        var lockedItemPaths: [String]
+    }
+
+    struct TrashFailureAnalysis: Sendable, Equatable {
+        let failedItems: [TrashFailedItem]
+        let lockingProcesses: [TrashLockingProcess]
+        let primaryLockedPath: String?
+        let hasPermissionOrRootOwnedFailure: Bool
+    }
+
+    struct TrashProcessReleaseResult: Sendable, Equatable {
+        let terminatedCount: Int
+        let remainingProcesses: [TrashLockingProcess]
+        let permissionDeniedCount: Int
+    }
+
     /// 发现当前用户关联的全部有效废纸篓目录：
     /// 1) 本地主废纸篓 `<home>/.Trash`
     /// 2) iCloud 云盘废纸篓 `<home>/Library/Mobile Documents/.Trash`（开启 iCloud 桌面/文稿后删除的文件在此）
@@ -673,6 +911,487 @@ final class StorageCleanupService: @unchecked Sendable {
             trashSnapshot: snapshot
         )
         return .ready(target)
+    }
+
+    /// 悬浮窗一键清空专用轻量检查：只枚举各废纸篓顶层条目并按时间预算统计占块大小，不做全树 SHA-256。
+    func inspectTrashQuick(
+        homeDirectory: String = NSHomeDirectory(),
+        volumeMountPaths: [String] = [],
+        includeExternalVolumes: Bool? = nil,
+        sizeTimeBudget: TimeInterval = 0.25
+    ) -> QuickTrashInspectionResult {
+        let normHome = StorageActionService.normalizedPath(homeDirectory)
+        let trashPath = StorageActionService.normalizedPath((normHome as NSString).appendingPathComponent(".Trash"))
+        let allTrashDirs = Self.discoverTrashDirectories(
+            homeDirectory: normHome,
+            volumeMountPaths: volumeMountPaths,
+            includeExternalVolumes: includeExternalVolumes
+        )
+
+        var st = stat()
+        var primaryAccessible = false
+        if lstat(trashPath, &st) == 0 {
+            if (st.st_mode & S_IFMT) == S_IFDIR {
+                if let dir = opendir(trashPath) {
+                    closedir(dir)
+                    primaryAccessible = true
+                } else {
+                    let code = errno
+                    if code == EACCES || code == EPERM {
+                        return .permissionDenied
+                    }
+                    let message = String(cString: strerror(code))
+                    return .unavailable(reasonZh: message, reasonEn: message)
+                }
+            } else {
+                return .unavailable(
+                    reasonZh: "废纸篓目录异常或已被替换",
+                    reasonEn: "Trash directory is invalid or replaced"
+                )
+            }
+        } else {
+            let code = errno
+            if code == EACCES || code == EPERM { return .permissionDenied }
+            if code != ENOENT {
+                let message = String(cString: strerror(code))
+                return .unavailable(reasonZh: message, reasonEn: message)
+            }
+        }
+
+        var dirIdentities: [String: TrashSnapshot.DirectoryIdentity] = [:]
+        var items: [QuickTrashItem] = []
+
+        func readDirectChildren(in dirPath: String, parentID: TrashSnapshot.DirectoryIdentity) -> [QuickTrashItem]? {
+            guard let dir = opendir(dirPath) else { return nil }
+            defer { closedir(dir) }
+            let fd = dirfd(dir)
+            let baseDir = dirPath.hasSuffix("/") ? dirPath : dirPath + "/"
+            var found: [QuickTrashItem] = []
+            while let entryPtr = readdir(dir) {
+                var childItem: QuickTrashItem?
+                TrashSnapshot.withDirectoryEntryName(entryPtr) { nameBytes, cStr in
+                    if TrashSnapshot.isIgnoredDirectoryEntry(nameBytes) { return }
+                    var childStat = stat()
+                    guard fstatat(fd, cStr, &childStat, AT_SYMLINK_NOFOLLOW) == 0 else { return }
+                    let fileType = childStat.st_mode & S_IFMT
+                    let name = String(decoding: nameBytes, as: UTF8.self)
+                    let childPath = StorageActionService.normalizedPath(baseDir + name)
+                    let allocBytes: UInt64 = (fileType == S_IFDIR) ? 0 : (UInt64(max(0, childStat.st_blocks)) &* 512)
+                    childItem = QuickTrashItem(
+                        path: childPath,
+                        parentDir: dirPath,
+                        parentIdentity: parentID,
+                        device: childStat.st_dev,
+                        inode: childStat.st_ino,
+                        fileType: fileType,
+                        allocatedBytes: allocBytes
+                    )
+                }
+                if let childItem {
+                    found.append(childItem)
+                }
+            }
+            return found
+        }
+
+        for dir in allTrashDirs {
+            let normDir = StorageActionService.normalizedPath(dir)
+            guard let dirID = TrashSnapshot.DirectoryIdentity(normDir),
+                  let children = readDirectChildren(in: normDir, parentID: dirID),
+                  TrashSnapshot.DirectoryIdentity(normDir) == dirID else {
+                if primaryAccessible && normDir == trashPath {
+                    return .unavailable(
+                        reasonZh: "废纸篓正在变动或部分文件受系统保护",
+                        reasonEn: "Trash is changing or contains protected items"
+                    )
+                }
+                continue
+            }
+            dirIdentities[normDir] = dirID
+            items.append(contentsOf: children)
+        }
+
+        if primaryAccessible && dirIdentities[trashPath] == nil {
+            return .unavailable(
+                reasonZh: "废纸篓正在变动或部分文件受系统保护",
+                reasonEn: "Trash is changing or contains protected items"
+            )
+        }
+        guard !items.isEmpty else { return .empty }
+
+        let deadline = CFAbsoluteTimeGetCurrent() + max(0, sizeTimeBudget)
+        var isSizeApproximate = false
+        var totalBytes: UInt64 = 0
+
+        for idx in items.indices {
+            if items[idx].fileType == S_IFDIR {
+                if isSizeApproximate {
+                    continue
+                }
+                if sizeTimeBudget <= 0 {
+                    isSizeApproximate = true
+                    continue
+                }
+                let sized = Self.measureAllocatedSizeWithDeadline(
+                    atPath: items[idx].path,
+                    expectedDevice: items[idx].device,
+                    deadline: deadline
+                )
+                items[idx].allocatedBytes = sized.bytes
+                totalBytes &+= sized.bytes
+                if !sized.completed {
+                    isSizeApproximate = true
+                }
+            } else {
+                totalBytes &+= items[idx].allocatedBytes
+            }
+        }
+
+        return .ready(QuickTrashPlan(
+            directories: dirIdentities,
+            items: items,
+            totalBytes: totalBytes,
+            isSizeApproximate: isSizeApproximate
+        ))
+    }
+
+    /// 执行悬浮窗快捷清空：仅做 O(1) 边界与条目身份校验，不做确认后全树重扫。
+    /// 单项变动只跳过该项，不阻断其余已确认项目的删除。
+    func executeQuickTrashEmpty(
+        plan: QuickTrashPlan,
+        volumeMountPaths: [String] = [],
+        homeDirectory: String = NSHomeDirectory(),
+        includeExternalVolumes: Bool? = nil
+    ) -> StorageCleanupExecutionReport {
+        let normHome = StorageActionService.normalizedPath(homeDirectory)
+        let allowedTrashDirSet = Set(Self.discoverTrashDirectories(
+            homeDirectory: normHome,
+            volumeMountPaths: volumeMountPaths,
+            includeExternalVolumes: includeExternalVolumes
+        ))
+
+        var freed: UInt64 = 0
+        var hadFailure = false
+        var lockedPaths: [String] = []
+        var failedTargets: [(name: String, path: String, reason: String)] = []
+
+        for item in plan.items {
+            let normChild = StorageActionService.normalizedPath(item.path)
+            let normParent = StorageActionService.normalizedPath((normChild as NSString).deletingLastPathComponent)
+            let expectedParent = StorageActionService.normalizedPath(item.parentDir)
+            let childName = (normChild as NSString).lastPathComponent
+
+            guard !childName.isEmpty,
+                  childName != ".",
+                  childName != "..",
+                  normChild != normParent,
+                  normParent == expectedParent,
+                  allowedTrashDirSet.contains(normParent),
+                  TrashSnapshot.DirectoryIdentity(normParent) == item.parentIdentity else {
+                hadFailure = true
+                failedTargets.append((childName, normChild, "Refused permanent delete outside Trash"))
+                continue
+            }
+
+            var st = stat()
+            if lstat(normChild, &st) != 0 {
+                if errno == ENOENT {
+                    freed &+= item.allocatedBytes
+                    continue
+                }
+                hadFailure = true
+                failedTargets.append((childName, normChild, String(cString: strerror(errno))))
+                continue
+            }
+            guard st.st_dev == item.device,
+                  st.st_ino == item.inode,
+                  (st.st_mode & S_IFMT) == item.fileType else {
+                hadFailure = true
+                failedTargets.append((childName, normChild, "Item changed since scan"))
+                continue
+            }
+
+            let removalError = Self.removeTrashItemReliably(
+                atPath: normChild,
+                expectedDevice: item.device
+            )
+            if let removalError {
+                let outcome = StorageActionService.classifyTrashError(removalError, path: normChild)
+                switch outcome {
+                case .notFound:
+                    freed &+= item.allocatedBytes
+                case .busyOrLocked(let p, let msg):
+                    hadFailure = true
+                    lockedPaths.append(p)
+                    failedTargets.append((childName, p, msg))
+                case .permissionDenied(let p, let msg):
+                    hadFailure = true
+                    failedTargets.append((childName, p, msg))
+                case .protectedPath(_, let en):
+                    hadFailure = true
+                    failedTargets.append((childName, normChild, en))
+                case .failed(let msg):
+                    hadFailure = true
+                    failedTargets.append((childName, normChild, msg))
+                case .succeeded:
+                    freed &+= item.allocatedBytes
+                }
+            } else {
+                freed &+= item.allocatedBytes
+            }
+        }
+
+        return StorageCleanupExecutionReport(
+            cleanedTargetCount: hadFailure ? 0 : 1,
+            movedToTrashBytes: 0,
+            permanentlyFreedBytes: freed,
+            lockedPaths: lockedPaths,
+            failedTargets: failedTargets
+        )
+    }
+
+    /// 废纸篓删除失败后的按需诊断：仅在确有失败条目且仍存在于磁盘时反查占用进程，并检查是否存在 root/受保护标志。
+    func analyzeTrashRemovalFailures(
+        failedTargets: [(name: String, path: String, reason: String)],
+        processes: [ProcessItem]? = nil,
+        lockScanner: PortAndFileLockScanner = PortAndFileLockScanner()
+    ) -> TrashFailureAnalysis {
+        let failedItems = failedTargets.map {
+            TrashFailedItem(name: $0.name, path: StorageActionService.normalizedPath($0.path), reason: $0.reason)
+        }
+        guard !failedItems.isEmpty else {
+            return TrashFailureAnalysis(
+                failedItems: [],
+                lockingProcesses: [],
+                primaryLockedPath: nil,
+                hasPermissionOrRootOwnedFailure: false
+            )
+        }
+
+        var existingItems: [TrashFailedItem] = []
+        for item in failedItems {
+            var st = stat()
+            if lstat(item.path, &st) == 0 {
+                existingItems.append(item)
+            }
+        }
+
+        var hasPermOrRoot = failedItems.contains { item in
+            let lower = item.reason.lowercased()
+            return lower.contains("permission")
+                || lower.contains("not permitted")
+                || item.reason.contains("没有权限")
+                || item.reason.contains("无权限")
+        }
+
+        guard !existingItems.isEmpty else {
+            return TrashFailureAnalysis(
+                failedItems: failedItems,
+                lockingProcesses: [],
+                primaryLockedPath: nil,
+                hasPermissionOrRootOwnedFailure: hasPermOrRoot
+            )
+        }
+
+        let currentUID = getuid()
+        if !hasPermOrRoot {
+            for item in existingItems {
+                if Self.containsForeignOwnerOrProtectedFlags(atPath: item.path, expectedUID: currentUID, maxEntries: 2000) {
+                    hasPermOrRoot = true
+                    break
+                }
+            }
+        }
+
+        let selfPid = getpid()
+        let allProcs = processes ?? ProcessCollector().collectProcesses(includeInspectorDetails: false)
+        var procByPid: [Int32: ProcessItem] = [:]
+        procByPid.reserveCapacity(allProcs.count)
+        for proc in allProcs {
+            procByPid[proc.pid] = proc
+        }
+
+        var orderedPids: [Int32] = []
+        var lockingByPid: [Int32: TrashLockingProcess] = [:]
+        var primaryLockedPath: String?
+
+        for item in existingItems {
+            let scanResult = lockScanner.scanFileLocks(targetPath: item.path, processes: allProcs)
+            var itemHadLock = false
+            for lock in scanResult.locks {
+                let pid = lock.pid
+                guard pid > 1, pid != selfPid else { continue }
+                itemHadLock = true
+                if var existing = lockingByPid[pid] {
+                    if !existing.lockedItemPaths.contains(item.path) {
+                        existing.lockedItemPaths.append(item.path)
+                        lockingByPid[pid] = existing
+                    }
+                } else {
+                    let proc = procByPid[pid]
+                    let displayName: String
+                    if let appName = proc?.appName, !appName.isEmpty {
+                        displayName = appName
+                    } else if let name = proc?.name, !name.isEmpty {
+                        displayName = name
+                    } else {
+                        displayName = lock.processName
+                    }
+                    let execPath = proc?.executablePath.isEmpty == false ? (proc?.executablePath ?? lock.executablePath) : lock.executablePath
+                    orderedPids.append(pid)
+                    lockingByPid[pid] = TrashLockingProcess(
+                        pid: pid,
+                        startTimeKey: proc?.startTimeKey ?? 0,
+                        name: displayName,
+                        executablePath: execPath,
+                        lockedItemPaths: [item.path]
+                    )
+                }
+            }
+            if itemHadLock && primaryLockedPath == nil {
+                primaryLockedPath = item.path
+            }
+        }
+
+        let lockingProcesses = orderedPids.compactMap { lockingByPid[$0] }
+        return TrashFailureAnalysis(
+            failedItems: failedItems,
+            lockingProcesses: lockingProcesses,
+            primaryLockedPath: primaryLockedPath,
+            hasPermissionOrRootOwnedFailure: hasPermOrRoot
+        )
+    }
+
+    /// 优雅结束占用废纸篓项目的进程（含其子进程树），并等待最多 `timeoutSeconds` 确认退出。
+    static func releaseLockingProcesses(
+        _ targets: [TrashLockingProcess],
+        timeoutSeconds: TimeInterval = 2.0
+    ) -> TrashProcessReleaseResult {
+        let selfPid = getpid()
+        let freshProcs = ProcessCollector().collectProcesses(includeInspectorDetails: false)
+        var procByPid: [Int32: ProcessItem] = [:]
+        procByPid.reserveCapacity(freshProcs.count)
+        for proc in freshProcs {
+            procByPid[proc.pid] = proc
+        }
+
+        var orderedToSignal: [(pid: Int32, startTimeKey: UInt64?)] = []
+        var seenPids: Set<Int32> = []
+
+        for target in targets {
+            guard target.pid > 1, target.pid != selfPid else { continue }
+            let expectedKey: UInt64? = target.startTimeKey == 0 ? nil : target.startTimeKey
+            guard ProcessCollector.isProcessAlive(pid: target.pid, expectedStartTimeKey: expectedKey) else {
+                continue
+            }
+            let treePids = ProcessCollector.collectProcessTreePids(rootPid: target.pid, allProcesses: freshProcs)
+            for pid in treePids {
+                guard pid > 1, pid != selfPid, seenPids.insert(pid).inserted else { continue }
+                let key = (pid == target.pid) ? expectedKey : procByPid[pid]?.startTimeKey
+                orderedToSignal.append((pid: pid, startTimeKey: key))
+            }
+            if seenPids.insert(target.pid).inserted {
+                orderedToSignal.append((pid: target.pid, startTimeKey: expectedKey))
+            }
+        }
+
+        var signaled: [(pid: Int32, startTimeKey: UInt64?)] = []
+        var permissionDeniedCount = 0
+
+        for entry in orderedToSignal {
+            guard ProcessCollector.isProcessAlive(pid: entry.pid, expectedStartTimeKey: entry.startTimeKey) else {
+                continue
+            }
+            switch ProcessCollector.sendSignal(pid: entry.pid, force: false) {
+            case .succeeded:
+                signaled.append(entry)
+            case .permissionDenied:
+                permissionDeniedCount += 1
+            case .notFound, .failed:
+                break
+            }
+        }
+
+        if !signaled.isEmpty && timeoutSeconds > 0 {
+            let deadline = Date().addingTimeInterval(timeoutSeconds)
+            while Date() < deadline {
+                let anyAlive = signaled.contains {
+                    ProcessCollector.isProcessAlive(pid: $0.pid, expectedStartTimeKey: $0.startTimeKey)
+                }
+                if !anyAlive { break }
+                Thread.sleep(forTimeInterval: 0.08)
+            }
+        }
+
+        var remaining: [TrashLockingProcess] = []
+        var terminatedCount = 0
+        for target in targets {
+            guard target.pid > 1, target.pid != selfPid else { continue }
+            let expectedKey: UInt64? = target.startTimeKey == 0 ? nil : target.startTimeKey
+            if ProcessCollector.isProcessAlive(pid: target.pid, expectedStartTimeKey: expectedKey) {
+                remaining.append(target)
+            } else {
+                terminatedCount += 1
+            }
+        }
+
+        return TrashProcessReleaseResult(
+            terminatedCount: terminatedCount,
+            remainingProcesses: remaining,
+            permissionDeniedCount: permissionDeniedCount
+        )
+    }
+
+    private static func containsForeignOwnerOrProtectedFlags(
+        atPath rootPath: String,
+        expectedUID: uid_t,
+        maxEntries: Int
+    ) -> Bool {
+        // SF_RESTRICTED (0x0008_0000) 在部分 Swift Darwin 导出中不可见，按常量位检查
+        let protectedMask = UInt32(SF_IMMUTABLE | SF_APPEND) | 0x0008_0000
+        var rootStat = stat()
+        guard lstat(rootPath, &rootStat) == 0 else { return false }
+        if rootStat.st_uid != expectedUID || (rootStat.st_flags & protectedMask) != 0 {
+            return true
+        }
+        guard (rootStat.st_mode & S_IFMT) == S_IFDIR else { return false }
+
+        var visited = 1
+        var stack: [String] = [rootPath]
+        while let current = stack.popLast(), visited < maxEntries {
+            var matched = false
+            func inspectDir(_ dirPath: String) {
+                guard let dir = opendir(dirPath) else { return }
+                defer { closedir(dir) }
+                let fd = dirfd(dir)
+                let baseDir = dirPath.hasSuffix("/") ? dirPath : dirPath + "/"
+                while let entryPtr = readdir(dir) {
+                    visited &+= 1
+                    var subdirName: String?
+                    TrashSnapshot.withDirectoryEntryName(entryPtr) { nameBytes, cStr in
+                        if nameBytes.count == 1 && nameBytes[0] == 0x2E { return } // "."
+                        if nameBytes.count == 2 && nameBytes[0] == 0x2E && nameBytes[1] == 0x2E { return } // ".."
+                        var st = stat()
+                        guard fstatat(fd, cStr, &st, AT_SYMLINK_NOFOLLOW) == 0 else { return }
+                        if st.st_uid != expectedUID || (st.st_flags & protectedMask) != 0 {
+                            matched = true
+                            return
+                        }
+                        if (st.st_mode & S_IFMT) == S_IFDIR {
+                            subdirName = String(decoding: nameBytes, as: UTF8.self)
+                        }
+                    }
+                    if matched { return }
+                    if let subdirName {
+                        stack.append(baseDir + subdirName)
+                    }
+                    if visited >= maxEntries { return }
+                }
+            }
+            inspectDir(current)
+            if matched { return true }
+        }
+        return false
     }
 
     /// 扫描全部清理规则、动态大体积第三方应用缓存以及下载目录中的旧安装包
@@ -936,8 +1655,21 @@ final class StorageCleanupService: @unchecked Sendable {
             guard let snapshot = target.trashSnapshot,
                   snapshot.items.count == target.itemCount,
                   !snapshot.directories.isEmpty,
-                  snapshot.directories.keys.allSatisfy({ allowedTrashDirSet.contains($0) }),
-                  TrashSnapshot(directories: allowedTrashDirs, requirePrimaryPath: snapshot.directories[expectedTrashDir] != nil ? expectedTrashDir : nil) == snapshot else {
+                  snapshot.directories.keys.allSatisfy({ allowedTrashDirSet.contains($0) }) else {
+                failedTargets.append((target.nameEn, normPath, "Trash changed or unavailable. Review the new scan."))
+                continue
+            }
+            let primaryRequiredDir: String? = snapshot.directories[expectedTrashDir] != nil ? expectedTrashDir : nil
+            let referencedDirs = Set(snapshot.items.keys.map {
+                StorageActionService.normalizedPath(($0 as NSString).deletingLastPathComponent)
+            })
+            guard let currentSnapshot = TrashSnapshot(directories: allowedTrashDirs, requirePrimaryPath: primaryRequiredDir),
+                  currentSnapshot.items == snapshot.items,
+                  referencedDirs.allSatisfy({ dir in
+                      guard let expectedID = snapshot.directories[dir] else { return false }
+                      return currentSnapshot.directories[dir] == expectedID
+                  }),
+                  (primaryRequiredDir == nil || currentSnapshot.directories[expectedTrashDir] == snapshot.directories[expectedTrashDir]) else {
                 failedTargets.append((target.nameEn, normPath, "Trash changed or unavailable. Review the new scan."))
                 continue
             }
@@ -947,13 +1679,14 @@ final class StorageCleanupService: @unchecked Sendable {
                 let normChild = StorageActionService.normalizedPath(childPath)
                 let parentDir = StorageActionService.normalizedPath((normChild as NSString).deletingLastPathComponent)
                 let child = (normChild as NSString).lastPathComponent
-                guard let expectedParentID = snapshot.directories[parentDir],
+                guard allowedTrashDirSet.contains(parentDir),
+                      let expectedParentID = snapshot.directories[parentDir],
                       TrashSnapshot.DirectoryIdentity(parentDir) == expectedParentID else {
                     hadFailure = true
                     failedTargets.append((child, normChild, "Trash directory changed or replaced"))
                     continue
                 }
-                guard TrashSnapshot.Entry(normChild) == entry else {
+                guard TrashSnapshot.Identity(normChild) == entry.identity else {
                     hadFailure = true
                     failedTargets.append((child, normChild, "Item changed since scan"))
                     continue
@@ -1076,6 +1809,55 @@ final class StorageCleanupService: @unchecked Sendable {
                 }
             }
         }
+    }
+
+    private static func measureAllocatedSizeWithDeadline(
+        atPath rootPath: String,
+        expectedDevice: dev_t,
+        deadline: CFAbsoluteTime
+    ) -> (bytes: UInt64, completed: Bool) {
+        if CFAbsoluteTimeGetCurrent() >= deadline {
+            return (0, false)
+        }
+        var total: UInt64 = 0
+        var visited = 0
+        var stack: [String] = [rootPath]
+
+        func scanOneDir(_ current: String) -> Bool {
+            guard let dir = opendir(current) else { return true }
+            defer { closedir(dir) }
+            let fd = dirfd(dir)
+            let baseDir = current.hasSuffix("/") ? current : current + "/"
+            while let entryPtr = readdir(dir) {
+                visited &+= 1
+                if (visited & 0xFF) == 0 && CFAbsoluteTimeGetCurrent() >= deadline {
+                    return false
+                }
+                var subdirName: String?
+                TrashSnapshot.withDirectoryEntryName(entryPtr) { nameBytes, cStr in
+                    if TrashSnapshot.isIgnoredDirectoryEntry(nameBytes) { return }
+                    var st = stat()
+                    guard fstatat(fd, cStr, &st, AT_SYMLINK_NOFOLLOW) == 0,
+                          st.st_dev == expectedDevice else { return }
+                    if (st.st_mode & S_IFMT) == S_IFDIR {
+                        subdirName = String(decoding: nameBytes, as: UTF8.self)
+                    } else {
+                        total &+= UInt64(max(0, st.st_blocks)) &* 512
+                    }
+                }
+                if let subdirName {
+                    stack.append(baseDir + subdirName)
+                }
+            }
+            return true
+        }
+
+        while let current = stack.popLast() {
+            if !scanOneDir(current) {
+                return (total, false)
+            }
+        }
+        return (total, true)
     }
 
     private static func measureDirectory(

@@ -41,6 +41,9 @@ final class TarsierAppDelegate: NSObject, NSApplicationDelegate {
         SystemMonitor.shared.onMenuBarLayoutChange = { [weak menuBar] in
             menuBar?.updateSize(force: true)
         }
+        SystemMonitor.shared.onOpenMainWindowTab = { [weak self] tab in
+            self?.mainWindow.show(tab: tab)
+        }
 
         let monitor = SystemMonitor.shared
         monitor.advisor.showPopover = { [weak self] in

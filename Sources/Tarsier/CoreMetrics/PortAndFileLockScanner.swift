@@ -186,6 +186,18 @@ final class PortAndFileLockScanner {
                     diagnostics.skippedOtherUserProcesses += 1
                 }
             }
+
+            // 3. 检查进程自身可执行文件路径（防止从废纸篓或待删目录直接启动的程序漏报）
+            if !p.executablePath.isEmpty && Self.pathMatchesAny(candidate: p.executablePath, targets: targets) {
+                locks.append(FileLockItem(
+                    pid: pid,
+                    processName: p.name,
+                    fd: "exe",
+                    accessMode: .readOnly,
+                    path: p.executablePath,
+                    executablePath: p.executablePath
+                ))
+            }
         }
 
         var seen = Set<String>()

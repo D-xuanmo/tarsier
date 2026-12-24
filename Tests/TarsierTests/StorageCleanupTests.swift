@@ -304,4 +304,234 @@ struct StorageCleanupTests {
         #expect(!fm.fileExists(atPath: icloudFile.path))
         #expect(service.inspectTrash(homeDirectory: home.path) == .empty)
     }
+
+    @Test func nestedDSStoreChangeDoesNotInvalidateTrashSnapshot() throws {
+        let fm = FileManager.default
+        let home = fm.temporaryDirectory.appendingPathComponent("tarsier-trash-dsstore-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: home) }
+
+        let trash = home.appendingPathComponent(".Trash", isDirectory: true)
+        let nested = trash.appendingPathComponent("Project/Subdir", isDirectory: true)
+        try fm.createDirectory(at: nested, withIntermediateDirectories: true)
+        try Data(repeating: 5, count: 16 * 1024).write(to: nested.appendingPathComponent("data.bin"))
+
+        let service = StorageCleanupService()
+        var target = try #require(service.scan(homeDirectory: home.path).targets.first { $0.isPermanentTrashEmpty })
+        target.isSelected = true
+
+        // 模拟访达在确认清空前向废纸篓子目录写入或更新 .DS_Store
+        try Data([0x01, 0x02, 0x03]).write(to: nested.appendingPathComponent(".DS_Store"))
+
+        let report = service.execute(selectedTargets: [target], homeDirectory: home.path)
+        #expect(report.failedTargets.isEmpty)
+        #expect(report.cleanedTargetCount == 1)
+        #expect(service.inspectTrash(homeDirectory: home.path) == .empty)
+    }
+
+    @Test func inspectTrashQuickRespectsBudgetAndEmptiesReliably() throws {
+        let fm = FileManager.default
+        let home = fm.temporaryDirectory.appendingPathComponent("tarsier-quick-trash-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            let trash = home.appendingPathComponent(".Trash")
+            if let enumerator = fm.enumerator(atPath: trash.path) {
+                for case let rel as String in enumerator {
+                    let full = trash.appendingPathComponent(rel).path
+                    _ = chflags(full, 0)
+                    _ = chmod(full, 0o700)
+                }
+            }
+            try? fm.removeItem(at: home)
+        }
+
+        let trash = home.appendingPathComponent(".Trash", isDirectory: true)
+        try fm.createDirectory(at: trash, withIntermediateDirectories: true)
+
+        // 1. 常规文件
+        let regularFile = trash.appendingPathComponent("regular.bin")
+        try Data(repeating: 0x11, count: 16 * 1024).write(to: regularFile)
+
+        // 2. 只读目录 + uchg 锁定文件
+        let roDir = trash.appendingPathComponent("ReadOnlyDir/Inner", isDirectory: true)
+        try fm.createDirectory(at: roDir, withIntermediateDirectories: true)
+        let lockedFile = roDir.appendingPathComponent("locked.dat")
+        try Data(repeating: 0x22, count: 8 * 1024).write(to: lockedFile)
+        #expect(chmod(lockedFile.path, 0o444) == 0)
+        #expect(chflags(lockedFile.path, UInt32(UF_IMMUTABLE)) == 0)
+        #expect(chmod(roDir.path, 0o555) == 0)
+        #expect(chmod(roDir.deletingLastPathComponent().path, 0o555) == 0)
+
+        // 3. 0000 不可读子目录
+        let unreadableDir = trash.appendingPathComponent("UnreadableDir", isDirectory: true)
+        let secretSubdir = unreadableDir.appendingPathComponent("secret", isDirectory: true)
+        try fm.createDirectory(at: secretSubdir, withIntermediateDirectories: true)
+        try Data(repeating: 0x33, count: 8 * 1024).write(to: secretSubdir.appendingPathComponent("hidden.bin"))
+        #expect(chmod(secretSubdir.path, 0o000) == 0)
+
+        // 4. 指向外部文件的符号链接
+        let outsideFile = home.appendingPathComponent("outside-safe.txt")
+        try Data("safe".utf8).write(to: outsideFile)
+        let trashLink = trash.appendingPathComponent("external-link")
+        try fm.createSymbolicLink(atPath: trashLink.path, withDestinationPath: outsideFile.path)
+
+        let service = StorageCleanupService()
+
+        // 预算为 0 时遇到目录应标记为近似大小，但仍返回完整顶层条目列表
+        guard case .ready(let approxPlan) = service.inspectTrashQuick(homeDirectory: home.path, sizeTimeBudget: 0) else {
+            Issue.record("Expected .ready quick trash plan with budget 0")
+            return
+        }
+        #expect(approxPlan.isSizeApproximate)
+        #expect(approxPlan.items.count == 4)
+
+        // 充足预算时应精确计算且不标记近似（遇到 0000 目录也不失败）
+        guard case .ready(let exactPlan) = service.inspectTrashQuick(homeDirectory: home.path, sizeTimeBudget: 5) else {
+            Issue.record("Expected .ready quick trash plan with budget 5")
+            return
+        }
+        #expect(!exactPlan.isSizeApproximate)
+        #expect(exactPlan.items.count == 4)
+        #expect(exactPlan.totalBytes >= 16 * 1024)
+
+        let report = service.executeQuickTrashEmpty(plan: exactPlan, homeDirectory: home.path)
+        #expect(report.failedTargets.isEmpty)
+        #expect(report.cleanedTargetCount == 1)
+        #expect(report.permanentlyFreedBytes > 0)
+        #expect(service.inspectTrashQuick(homeDirectory: home.path) == .empty)
+        #expect(fm.fileExists(atPath: outsideFile.path))
+    }
+
+    @Test func executeQuickTrashEmptyRefusesForgedPathsAndPreservesConcurrentNewItems() throws {
+        let fm = FileManager.default
+        let home = fm.temporaryDirectory.appendingPathComponent("tarsier-quick-guard-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: home) }
+
+        let trash = home.appendingPathComponent(".Trash", isDirectory: true)
+        let outsideDir = home.appendingPathComponent("Documents", isDirectory: true)
+        try fm.createDirectory(at: trash, withIntermediateDirectories: true)
+        try fm.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+
+        let oldTrashFile = trash.appendingPathComponent("old.tmp")
+        let outsideFile = outsideDir.appendingPathComponent("important.txt")
+        try Data(repeating: 0xAA, count: 8 * 1024).write(to: oldTrashFile)
+        try Data(repeating: 0xBB, count: 8 * 1024).write(to: outsideFile)
+
+        let service = StorageCleanupService()
+
+        // 1. 伪造废纸篓外部路径必须被拒绝
+        let fakeParentID = try #require(TrashSnapshot.DirectoryIdentity(outsideDir.path))
+        var outsideStat = stat()
+        #expect(lstat(outsideFile.path, &outsideStat) == 0)
+        let forgedPlan = StorageCleanupService.QuickTrashPlan(
+            directories: [outsideDir.path: fakeParentID],
+            items: [
+                StorageCleanupService.QuickTrashItem(
+                    path: outsideFile.path,
+                    parentDir: outsideDir.path,
+                    parentIdentity: fakeParentID,
+                    device: outsideStat.st_dev,
+                    inode: outsideStat.st_ino,
+                    fileType: outsideStat.st_mode & S_IFMT,
+                    allocatedBytes: UInt64(max(0, outsideStat.st_blocks)) &* 512
+                )
+            ],
+            totalBytes: UInt64(max(0, outsideStat.st_blocks)) &* 512,
+            isSizeApproximate: false
+        )
+        let refused = service.executeQuickTrashEmpty(plan: forgedPlan, homeDirectory: home.path)
+        #expect(!refused.failedTargets.isEmpty)
+        #expect(refused.cleanedTargetCount == 0)
+        #expect(fm.fileExists(atPath: outsideFile.path))
+
+        // 2. 扫描后新增到废纸篓的新文件不应阻止已确认旧项被清空，且新文件完好保留
+        guard case .ready(let validPlan) = service.inspectTrashQuick(homeDirectory: home.path) else {
+            Issue.record("Expected .ready quick trash plan")
+            return
+        }
+        let concurrentNewFile = trash.appendingPathComponent("arrived-later.txt")
+        try Data(repeating: 0xCC, count: 4 * 1024).write(to: concurrentNewFile)
+
+        let partialOk = service.executeQuickTrashEmpty(plan: validPlan, homeDirectory: home.path)
+        #expect(partialOk.failedTargets.isEmpty)
+        #expect(partialOk.cleanedTargetCount == 1)
+        #expect(!fm.fileExists(atPath: oldTrashFile.path))
+        #expect(fm.fileExists(atPath: concurrentNewFile.path))
+    }
+
+    @Test func analyzeTrashRemovalFailuresDetectsLockingProcessAndExcludesSelf() throws {
+        let fm = FileManager.default
+        let home = fm.temporaryDirectory.appendingPathComponent("tarsier-lock-trash-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: home) }
+
+        let trash = home.appendingPathComponent(".Trash", isDirectory: true)
+        let projectDir = trash.appendingPathComponent("busy-project", isDirectory: true)
+        try fm.createDirectory(at: projectDir, withIntermediateDirectories: true)
+
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        child.arguments = ["30"]
+        child.currentDirectoryURL = projectDir
+        try child.run()
+        defer {
+            if child.isRunning {
+                child.terminate()
+                child.waitUntilExit()
+            }
+        }
+        Thread.sleep(forTimeInterval: 0.1)
+
+        let service = StorageCleanupService()
+        let analysis = service.analyzeTrashRemovalFailures(
+            failedTargets: [("busy-project", projectDir.path, "Directory not empty")]
+        )
+        #expect(analysis.primaryLockedPath == projectDir.path)
+        #expect(analysis.lockingProcesses.contains(where: { $0.pid == child.processIdentifier }))
+        #expect(!analysis.lockingProcesses.contains(where: { $0.pid == getpid() }))
+
+        let targetLocks = analysis.lockingProcesses.filter { $0.pid == child.processIdentifier }
+        let release = StorageCleanupService.releaseLockingProcesses(targetLocks, timeoutSeconds: 2.0)
+        child.waitUntilExit()
+        #expect(release.remainingProcesses.isEmpty)
+        #expect(release.terminatedCount == 1)
+
+        guard case .ready(let plan) = service.inspectTrashQuick(homeDirectory: home.path, sizeTimeBudget: 1) else {
+            Issue.record("Expected .ready quick trash plan")
+            return
+        }
+        let report = service.executeQuickTrashEmpty(plan: plan, homeDirectory: home.path)
+        #expect(report.failedTargets.isEmpty)
+        #expect(!fm.fileExists(atPath: projectDir.path))
+    }
+
+    @Test func scanFileLocksMatchesExecutablePathInsideTarget() {
+        let targetDir = "/tmp/tarsier-exe-match-\(UUID().uuidString)"
+        let fakeProc = ProcessItem(
+            pid: 999999,
+            ppid: 1,
+            uid: getuid(),
+            user: "test",
+            name: "my-tool",
+            appName: "my-tool",
+            bundlePath: nil,
+            executablePath: "\(targetDir)/bin/my-tool",
+            cpuPercent: 0,
+            memoryBytes: 0,
+            diskReadBytesPerSec: 0,
+            diskWriteBytesPerSec: 0,
+            totalDiskReadBytes: 0,
+            totalDiskWriteBytes: 0,
+            architecture: .apple,
+            isEfficiencyMode: false,
+            cpuTimes: nil,
+            niceValue: 0,
+            threadCount: 1,
+            handleCount: 0,
+            isMainAppProcess: false,
+            isSystemRestricted: false,
+            startTimeKey: 0
+        )
+        let expectedExePath = "\(targetDir)/bin/my-tool"
+        let result = PortAndFileLockScanner().scanFileLocks(targetPath: targetDir, processes: [fakeProc])
+        let matched = result.locks.first(where: { $0.pid == 999999 && $0.fd == "exe" })
+        #expect(matched?.executablePath == expectedExePath)
+    }
 }

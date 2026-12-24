@@ -434,6 +434,8 @@ final class SystemMonitor: ObservableObject {
     private let processQueue = DispatchQueue(label: "com.tarsier.process.worker", qos: .default)
     private let auxiliaryQueue = DispatchQueue(label: "com.tarsier.auxiliary.worker", qos: .userInitiated)
     private let storageScanQueue = DispatchQueue(label: "com.tarsier.storage.scan", qos: .utility)
+    private let trashActionQueue = DispatchQueue(label: "com.tarsier.storage.trash", qos: .userInitiated)
+    private let trashDialogController = TarsierModalDialogWindowController()
     private let iconLoaderQueue = DispatchQueue(label: "com.tarsier.icon.loader", qos: .userInitiated)
     /// 轻量系统指标采集器的可变状态只在 workerQueue 读写。
     private final class MetricsSamplingState: @unchecked Sendable {
@@ -541,6 +543,7 @@ final class SystemMonitor: ObservableObject {
 
     var onMenuBarUpdate: (() -> Void)?
     var onMenuBarLayoutChange: (() -> Void)?
+    var onOpenMainWindowTab: ((MainNavTab) -> Void)?
     var onInitialSampleComplete: (() -> Void)?
 
     init(historyStore: HistoryStore, processCollector: ProcessCollector = ProcessCollector()) {
@@ -1247,6 +1250,7 @@ final class SystemMonitor: ObservableObject {
     // MARK: - Actions
 
     func openFileLocksForPath(_ path: String) {
+        onOpenMainWindowTab?(.fileLocks)
         selectNav(.fileLocks)
         scanFileLocks(for: path)
     }
@@ -1634,15 +1638,15 @@ final class SystemMonitor: ObservableObject {
         }
     }
 
-    /// 悬浮面板磁盘卡片一键清空废纸篓入口：先扫描快照并弹出二次确认，确认后再永久删除并强制刷新卷容量
+    /// 悬浮面板磁盘卡片一键清空废纸篓入口：轻量枚举并弹出二次确认，确认后直接按条目身份执行永久删除并局部刷新废纸篓状态
     func promptAndEmptyTrashFromPopover() {
         guard !storageState.isEmptyingTrashQuick, !storageState.isExecutingCleanup else { return }
         storageState.isEmptyingTrashQuick = true
 
         let initialMountPaths = (storageState.volumes.isEmpty ? disk.volumes : storageState.volumes).map(\.mountPath)
-        storageScanQueue.async { [weak self] in
+        trashActionQueue.async { [weak self] in
             guard let self else { return }
-            let inspection = self.storageCleanupService.inspectTrash(volumeMountPaths: initialMountPaths)
+            let inspection = self.storageCleanupService.inspectTrashQuick(volumeMountPaths: initialMountPaths)
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 switch inspection {
@@ -1652,84 +1656,439 @@ final class SystemMonitor: ObservableObject {
 
                 case .permissionDenied:
                     self.storageState.isEmptyingTrashQuick = false
-                    NSApp.activate(ignoringOtherApps: true)
-                    let alert = NSAlert()
-                    alert.alertStyle = .informational
-                    alert.messageText = L10n.t("需要完全磁盘访问权限", "Full Disk Access Required")
-                    alert.informativeText = L10n.t(
-                        "macOS 会保护废纸篓目录（~/.Trash）。授予 Tarsier「完全磁盘访问权限」后即可在此直接清空废纸篓。",
-                        "macOS protects the Trash folder (~/.Trash). Grant Tarsier Full Disk Access to empty Trash directly from here."
-                    )
-                    alert.addButton(withTitle: L10n.t("前往授权", "Grant Access"))
-                    alert.addButton(withTitle: L10n.t("取消", "Cancel"))
-                    if alert.runModal() == .alertFirstButtonReturn {
-                        SystemPermissionCenter.shared.openSystemSettings(for: .fullDiskAccess, showDragGuide: true)
-                    }
+                    self.trashDialogController.show(TarsierDialogSpec(
+                        icon: "lock.shield.fill",
+                        iconTone: .accent,
+                        title: L10n.t("需要完全磁盘访问权限", "Full Disk Access Required"),
+                        message: L10n.t(
+                            "macOS 会保护废纸篓目录（~/.Trash）。授予 Tarsier「完全磁盘访问权限」后即可在此直接清空废纸篓。",
+                            "macOS protects the Trash folder (~/.Trash). Grant Tarsier Full Disk Access to empty Trash directly from here."
+                        ),
+                        footerNote: TarsierDialogFooterNote(
+                            icon: "lock.shield.fill",
+                            text: L10n.t("仅用于读取与清空废纸篓", "Used only to inspect & empty Trash"),
+                            tone: .accent
+                        ),
+                        actions: [
+                            TarsierDialogAction(
+                                title: L10n.t("取消", "Cancel"),
+                                variant: .secondary,
+                                isCancel: true
+                            ) {},
+                            TarsierDialogAction(
+                                title: L10n.t("前往授权", "Grant Access"),
+                                variant: .primary(),
+                                isDefault: true
+                            ) {
+                                SystemPermissionCenter.shared.openSystemSettings(for: .fullDiskAccess, showDragGuide: true)
+                            }
+                        ]
+                    ))
 
                 case .unavailable(let reasonZh, let reasonEn):
                     self.storageState.isEmptyingTrashQuick = false
                     self.showToast(L10n.t(reasonZh, reasonEn))
 
-                case .ready(let target):
-                    NSApp.activate(ignoringOtherApps: true)
-                    let alert = NSAlert()
-                    alert.alertStyle = .warning
-                    alert.messageText = L10n.t("确认清空废纸篓？", "Empty Trash?")
-                    let sizeText = ByteFormat.storageDecimal(target.sizeBytes)
-                    alert.informativeText = L10n.t(
-                        "废纸篓中共有 \(target.itemCount) 项（约 \(sizeText)）。清空后将永久删除且无法还原。",
-                        "Trash contains \(target.itemCount) \(target.itemCount == 1 ? "item" : "items") (\(sizeText)). Emptying permanently deletes them and cannot be undone."
-                    )
-                    let emptyBtn = alert.addButton(withTitle: L10n.t("清空废纸篓", "Empty Trash"))
-                    emptyBtn.hasDestructiveAction = true
-                    alert.addButton(withTitle: L10n.t("取消", "Cancel"))
-
-                    guard alert.runModal() == .alertFirstButtonReturn else {
-                        self.storageState.isEmptyingTrashQuick = false
-                        return
+                case .ready(let plan):
+                    let count = plan.items.count
+                    let sizeText = ByteFormat.storageDecimal(plan.totalBytes)
+                    var badges: [TarsierDialogBadge] = [
+                        TarsierDialogBadge(text: L10n.t("\(count) 项", "\(count) \(count == 1 ? "item" : "items")"))
+                    ]
+                    if !plan.isSizeApproximate {
+                        badges.append(TarsierDialogBadge(text: L10n.t("约 \(sizeText)", sizeText), tone: .accent))
+                    } else if plan.totalBytes > 0 {
+                        badges.append(TarsierDialogBadge(text: L10n.t("至少 \(sizeText)", "At least \(sizeText)"), tone: .warning))
                     }
-
-                    let mountPaths = (self.storageState.volumes.isEmpty ? self.disk.volumes : self.storageState.volumes).map(\.mountPath)
-                    let shouldRefreshCleanup = self.storageState.cleanupResult != nil
-                    self.storageScanQueue.async { [weak self] in
-                        guard let self else { return }
-                        let report = self.storageCleanupService.execute(
-                            selectedTargets: [target],
-                            volumeMountPaths: mountPaths
+                    let callout: TarsierDialogCallout? = plan.isSizeApproximate
+                        ? TarsierDialogCallout(
+                            icon: "info.circle.fill",
+                            text: L10n.t(
+                                "含大量子文件，已跳过完整体积统计以加快响应。",
+                                "Contains many nested files; skipped full size calculation for speed."
+                            ),
+                            tone: .warning
                         )
-                        let refreshedCleanup = shouldRefreshCleanup
-                            ? self.storageCleanupService.scan(volumeMountPaths: mountPaths)
-                            : nil
-                        Task { @MainActor [weak self] in
-                            guard let self else { return }
-                            self.storageState.isEmptyingTrashQuick = false
-                            if let refreshedCleanup {
-                                self.storageState.cleanupResult = refreshedCleanup
+                        : nil
+                    self.trashDialogController.show(TarsierDialogSpec(
+                        icon: "trash.fill",
+                        iconTone: .danger,
+                        title: L10n.t("确认清空废纸篓？", "Empty Trash?"),
+                        badges: badges,
+                        message: L10n.t(
+                            "请确认是否立即永久清空当前废纸篓中的所有项目。",
+                            "Confirm permanently emptying all items currently in Trash."
+                        ),
+                        callout: callout,
+                        footerNote: TarsierDialogFooterNote(
+                            icon: "exclamationmark.shield.fill",
+                            text: L10n.t("永久删除且无法还原", "Permanent & irreversible"),
+                            tone: .danger
+                        ),
+                        actions: [
+                            TarsierDialogAction(
+                                title: L10n.t("取消", "Cancel"),
+                                variant: .secondary,
+                                isCancel: true
+                            ) { [weak self] in
+                                self?.storageState.isEmptyingTrashQuick = false
+                            },
+                            TarsierDialogAction(
+                                title: L10n.t("清空废纸篓", "Empty Trash"),
+                                variant: .destructiveProminent,
+                                isDefault: true
+                            ) { [weak self] in
+                                self?.executeConfirmedQuickTrash(plan: plan)
                             }
-                            if let firstLocked = report.lockedPaths.first {
-                                self.storageState.lastLockedErrorPath = firstLocked
-                            }
-                            self.refreshStorageVolumes()
-
-                            if !report.failedTargets.isEmpty {
-                                let detail = report.failedTargets.first.map { "\($0.name)：\($0.reason)" } ?? ""
-                                self.showToast(L10n.t(
-                                    "部分废纸篓项目未能清空（\(report.failedTargets.count) 项）\(detail.isEmpty ? "" : " · \(detail)")",
-                                    "Failed to remove \(report.failedTargets.count) Trash items\(detail.isEmpty ? "" : " · \(detail)")"
-                                ))
-                            } else if report.permanentlyFreedBytes > 0 {
-                                self.showToast(L10n.t(
-                                    "已清空废纸篓，释放 \(ByteFormat.storageDecimal(report.permanentlyFreedBytes))",
-                                    "Emptied Trash and freed \(ByteFormat.storageDecimal(report.permanentlyFreedBytes))"
-                                ))
-                            } else {
-                                self.showToast(L10n.t("已清空废纸篓", "Trash emptied"))
-                            }
+                        ],
+                        onDismissWithoutAction: { [weak self] in
+                            self?.storageState.isEmptyingTrashQuick = false
                         }
-                    }
+                    ))
                 }
             }
         }
+    }
+
+    @MainActor
+    private func executeConfirmedQuickTrash(plan: StorageCleanupService.QuickTrashPlan) {
+        let count = plan.items.count
+        let mountPaths = (storageState.volumes.isEmpty ? disk.volumes : storageState.volumes).map(\.mountPath)
+        let shouldRefreshCleanup = storageState.cleanupResult != nil
+        trashActionQueue.async { [weak self] in
+            guard let self else { return }
+            let report = self.storageCleanupService.executeQuickTrashEmpty(
+                plan: plan,
+                volumeMountPaths: mountPaths
+            )
+            let failureAnalysis: StorageCleanupService.TrashFailureAnalysis? = report.failedTargets.isEmpty
+                ? nil
+                : self.storageCleanupService.analyzeTrashRemovalFailures(failedTargets: report.failedTargets)
+            let refreshedTrash = shouldRefreshCleanup
+                ? self.storageCleanupService.inspectTrash(volumeMountPaths: mountPaths)
+                : nil
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.storageState.isEmptyingTrashQuick = false
+                if let refreshedTrash {
+                    self.applyRefreshedTrashToCleanupResult(refreshedTrash)
+                }
+                if let firstLocked = failureAnalysis?.primaryLockedPath ?? report.lockedPaths.first {
+                    self.storageState.lastLockedErrorPath = firstLocked
+                }
+                self.refreshStorageVolumes()
+
+                if let failureAnalysis {
+                    self.presentTrashFailureResolutionAlert(
+                        analysis: failureAnalysis,
+                        mountPaths: mountPaths,
+                        shouldRefreshCleanup: shouldRefreshCleanup,
+                        presentNonLockFallback: true
+                    )
+                } else if plan.isSizeApproximate {
+                    if report.permanentlyFreedBytes > 0 {
+                        self.showToast(L10n.t(
+                            "已清空废纸篓（\(count) 项，至少释放 \(ByteFormat.storageDecimal(report.permanentlyFreedBytes))）",
+                            "Emptied Trash (\(count) \(count == 1 ? "item" : "items"), freed at least \(ByteFormat.storageDecimal(report.permanentlyFreedBytes)))"
+                        ))
+                    } else {
+                        self.showToast(L10n.t(
+                            "已清空废纸篓（\(count) 项）",
+                            "Emptied Trash (\(count) \(count == 1 ? "item" : "items"))"
+                        ))
+                    }
+                } else if report.permanentlyFreedBytes > 0 {
+                    self.showToast(L10n.t(
+                        "已清空废纸篓，释放 \(ByteFormat.storageDecimal(report.permanentlyFreedBytes))",
+                        "Emptied Trash and freed \(ByteFormat.storageDecimal(report.permanentlyFreedBytes))"
+                    ))
+                } else {
+                    self.showToast(L10n.t("已清空废纸篓", "Trash emptied"))
+                }
+            }
+        }
+    }
+
+    @MainActor
+    private func presentTrashFailureResolutionAlert(
+        analysis: StorageCleanupService.TrashFailureAnalysis,
+        mountPaths: [String],
+        shouldRefreshCleanup: Bool,
+        presentNonLockFallback: Bool
+    ) {
+        guard let first = analysis.failedItems.first else { return }
+
+        if !analysis.lockingProcesses.isEmpty {
+            let title = analysis.failedItems.count == 1
+                ? L10n.t("「\(first.name)」正被进程占用，无法清空", "\"\(first.name)\" Is in Use")
+                : L10n.t("有 \(analysis.failedItems.count) 项废纸篓项目正被进程占用", "\(analysis.failedItems.count) Trash Items Are in Use")
+            let rows = analysis.lockingProcesses.map { proc in
+                TarsierDialogListRow(
+                    id: "\(proc.pid)-\(proc.startTimeKey)",
+                    title: proc.name,
+                    badge: "PID \(proc.pid)",
+                    tooltip: proc.executablePath.isEmpty ? nil : proc.executablePath
+                )
+            }
+            let targetPath = analysis.primaryLockedPath ?? first.path
+            trashDialogController.show(TarsierDialogSpec(
+                icon: "exclamationmark.triangle.fill",
+                iconTone: .warning,
+                title: title,
+                badges: [
+                    TarsierDialogBadge(
+                        text: L10n.t("\(analysis.lockingProcesses.count) 个占用进程", "\(analysis.lockingProcesses.count) locking"),
+                        tone: .warning
+                    )
+                ],
+                message: L10n.t(
+                    "结束这些进程后可立即重试清空废纸篓。",
+                    "Quit these processes to retry emptying Trash."
+                ),
+                listSection: TarsierDialogListSection(
+                    icon: "cpu",
+                    title: L10n.t("占用进程", "Locking Processes"),
+                    countText: L10n.t("共 \(analysis.lockingProcesses.count) 个", "\(analysis.lockingProcesses.count) total"),
+                    rows: rows
+                ),
+                footerNote: TarsierDialogFooterNote(
+                    icon: "shield.lefthalf.filled",
+                    text: L10n.t("先发 SIGTERM 优雅退出", "Graceful SIGTERM first"),
+                    tone: .accent
+                ),
+                actions: [
+                    TarsierDialogAction(
+                        title: L10n.t("取消", "Cancel"),
+                        variant: .secondary,
+                        isCancel: true
+                    ) {},
+                    TarsierDialogAction(
+                        title: L10n.t("查看文件占用", "Inspect File Locks"),
+                        variant: .secondary
+                    ) { [weak self] in
+                        self?.openFileLocksForPath(targetPath)
+                    },
+                    TarsierDialogAction(
+                        title: L10n.t("结束进程并重试清空", "Quit Processes & Retry"),
+                        variant: .destructiveProminent,
+                        isDefault: true
+                    ) { [weak self] in
+                        self?.retryEmptyFailedTrashItems(
+                            analysis: analysis,
+                            mountPaths: mountPaths,
+                            shouldRefreshCleanup: shouldRefreshCleanup
+                        )
+                    }
+                ]
+            ))
+            return
+        }
+
+        guard presentNonLockFallback else { return }
+
+        let callout: TarsierDialogCallout? = analysis.hasPermissionOrRootOwnedFailure
+            ? TarsierDialogCallout(
+                icon: "lock.fill",
+                text: L10n.t(
+                    "「\(first.name)」包含管理员（root）属主或受系统保护的文件，普通权限无法直接永久删除。你可以在访达中查看或直接通过访达清倒废纸篓。",
+                    "\"\(first.name)\" contains root-owned or system-protected files that cannot be deleted without elevated privileges. Reveal it in Finder or empty Trash from Finder."
+                ),
+                tone: .warning
+            )
+            : nil
+        let message = analysis.hasPermissionOrRootOwnedFailure
+            ? L10n.t("未检测到占用进程，但文件系统拒绝删除该项目。", "No locking process was found, but the filesystem refused removal.")
+            : L10n.t("「\(first.name)」未能删除：\(first.reason)", "\"\(first.name)\" could not be removed: \(first.reason)")
+
+        trashDialogController.show(TarsierDialogSpec(
+            icon: "exclamationmark.triangle.fill",
+            iconTone: .warning,
+            title: L10n.t(
+                "部分废纸篓项目未能清空（\(analysis.failedItems.count) 项）",
+                "Could Not Empty \(analysis.failedItems.count) Trash \(analysis.failedItems.count == 1 ? "Item" : "Items")"
+            ),
+            message: message,
+            callout: callout,
+            footerNote: TarsierDialogFooterNote(
+                icon: "folder.badge.questionmark",
+                text: L10n.t("可在访达中核查", "Inspect in Finder")
+            ),
+            actions: [
+                TarsierDialogAction(
+                    title: L10n.t("查看文件占用", "Inspect File Locks"),
+                    variant: .secondary
+                ) { [weak self] in
+                    self?.openFileLocksForPath(first.path)
+                },
+                TarsierDialogAction(
+                    title: L10n.t("在访达中显示", "Reveal in Finder"),
+                    variant: .primary(),
+                    isDefault: true
+                ) {
+                    StorageActionService.revealInFinder(path: first.path)
+                }
+            ]
+        ))
+    }
+
+    @MainActor
+    private func retryEmptyFailedTrashItems(
+        analysis: StorageCleanupService.TrashFailureAnalysis,
+        mountPaths: [String],
+        shouldRefreshCleanup: Bool
+    ) {
+        guard !storageState.isEmptyingTrashQuick, !storageState.isExecutingCleanup else { return }
+        storageState.isEmptyingTrashQuick = true
+
+        let failedPathSet = Set(analysis.failedItems.map { StorageActionService.normalizedPath($0.path) })
+        let fallbackPath = analysis.primaryLockedPath ?? analysis.failedItems.first?.path ?? ""
+
+        trashActionQueue.async { [weak self] in
+            guard let self else { return }
+            let release = StorageCleanupService.releaseLockingProcesses(
+                analysis.lockingProcesses,
+                timeoutSeconds: 2.0
+            )
+            let inspection = self.storageCleanupService.inspectTrashQuick(
+                volumeMountPaths: mountPaths,
+                sizeTimeBudget: 0
+            )
+            let retryReport: StorageCleanupExecutionReport
+            switch inspection {
+            case .ready(let plan):
+                let filteredItems = plan.items.filter {
+                    failedPathSet.contains(StorageActionService.normalizedPath($0.path))
+                }
+                if filteredItems.isEmpty {
+                    retryReport = StorageCleanupExecutionReport(
+                        cleanedTargetCount: 1,
+                        movedToTrashBytes: 0,
+                        permanentlyFreedBytes: 0,
+                        lockedPaths: [],
+                        failedTargets: []
+                    )
+                } else {
+                    let filteredPlan = StorageCleanupService.QuickTrashPlan(
+                        directories: plan.directories,
+                        items: filteredItems,
+                        totalBytes: filteredItems.reduce(0) { $0 &+ $1.allocatedBytes },
+                        isSizeApproximate: true
+                    )
+                    retryReport = self.storageCleanupService.executeQuickTrashEmpty(
+                        plan: filteredPlan,
+                        volumeMountPaths: mountPaths
+                    )
+                }
+            case .empty:
+                retryReport = StorageCleanupExecutionReport(
+                    cleanedTargetCount: 1,
+                    movedToTrashBytes: 0,
+                    permanentlyFreedBytes: 0,
+                    lockedPaths: [],
+                    failedTargets: []
+                )
+            case .permissionDenied:
+                retryReport = StorageCleanupExecutionReport(
+                    cleanedTargetCount: 0,
+                    movedToTrashBytes: 0,
+                    permanentlyFreedBytes: 0,
+                    lockedPaths: [],
+                    failedTargets: [(analysis.failedItems.first?.name ?? "Trash", fallbackPath, "Permission denied")]
+                )
+            case .unavailable(_, let reasonEn):
+                retryReport = StorageCleanupExecutionReport(
+                    cleanedTargetCount: 0,
+                    movedToTrashBytes: 0,
+                    permanentlyFreedBytes: 0,
+                    lockedPaths: [],
+                    failedTargets: [(analysis.failedItems.first?.name ?? "Trash", fallbackPath, reasonEn)]
+                )
+            }
+
+            let refreshedTrash = shouldRefreshCleanup
+                ? self.storageCleanupService.inspectTrash(volumeMountPaths: mountPaths)
+                : nil
+
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.storageState.isEmptyingTrashQuick = false
+                if let refreshedTrash {
+                    self.applyRefreshedTrashToCleanupResult(refreshedTrash)
+                }
+                self.refreshStorageVolumes()
+
+                if retryReport.failedTargets.isEmpty {
+                    self.storageState.lastLockedErrorPath = nil
+                    self.showToast(L10n.t(
+                        "已结束占用进程并清空废纸篓",
+                        "Quit locking processes and emptied Trash"
+                    ))
+                } else if !release.remainingProcesses.isEmpty {
+                    self.storageState.lastLockedErrorPath = fallbackPath.isEmpty ? nil : fallbackPath
+                    let rows = release.remainingProcesses.map { proc in
+                        TarsierDialogListRow(
+                            id: "\(proc.pid)-\(proc.startTimeKey)",
+                            title: proc.name,
+                            badge: "PID \(proc.pid)",
+                            tooltip: proc.executablePath.isEmpty ? nil : proc.executablePath
+                        )
+                    }
+                    self.trashDialogController.show(TarsierDialogSpec(
+                        icon: "exclamationmark.octagon.fill",
+                        iconTone: .danger,
+                        title: L10n.t("部分占用进程未响应优雅退出", "Some Locking Processes Did Not Quit"),
+                        badges: [
+                            TarsierDialogBadge(
+                                text: L10n.t("\(release.remainingProcesses.count) 个未退出", "\(release.remainingProcesses.count) still running"),
+                                tone: .danger
+                            )
+                        ],
+                        message: L10n.t(
+                            "请前往「文件占用」页面查看并手动强制结束这些进程。",
+                            "Open File Locks to inspect and force quit these processes."
+                        ),
+                        listSection: TarsierDialogListSection(
+                            icon: "cpu",
+                            title: L10n.t("未退出的进程", "Remaining Processes"),
+                            countText: L10n.t("共 \(release.remainingProcesses.count) 个", "\(release.remainingProcesses.count) total"),
+                            rows: rows
+                        ),
+                        actions: [
+                            TarsierDialogAction(
+                                title: L10n.t("前往文件占用处理", "Open File Locks"),
+                                variant: .primary(accent: TarsierPalette.disk),
+                                isDefault: true
+                            ) { [weak self] in
+                                guard !fallbackPath.isEmpty else { return }
+                                self?.openFileLocksForPath(fallbackPath)
+                            }
+                        ]
+                    ))
+                } else {
+                    let firstFailed = retryReport.failedTargets.first
+                    self.storageState.lastLockedErrorPath = firstFailed?.path ?? (fallbackPath.isEmpty ? nil : fallbackPath)
+                    let detail = firstFailed.map { "\($0.name)：\($0.reason)" } ?? ""
+                    self.showToast(L10n.t(
+                        "重试清空失败\(detail.isEmpty ? "" : " · \(detail)")",
+                        "Retry failed\(detail.isEmpty ? "" : " · \(detail)")"
+                    ))
+                }
+            }
+        }
+    }
+
+    private func applyRefreshedTrashToCleanupResult(_ inspection: StorageCleanupService.TrashInspectionResult) {
+        guard var current = storageState.cleanupResult else { return }
+        current.targets.removeAll(where: \.isPermanentTrashEmpty)
+        if case .ready(var freshTrash) = inspection {
+            freshTrash.isSelected = false
+            current.targets.append(freshTrash)
+        }
+        current.targets.sort { a, b in
+            if a.sizeBytes != b.sizeBytes { return a.sizeBytes > b.sizeBytes }
+            return a.nameEn.localizedCaseInsensitiveCompare(b.nameEn) == .orderedAscending
+        }
+        storageState.cleanupResult = current
     }
 
     /// 返回默认的磁盘扫描目标（优先系统根卷，其次首个挂载卷，兜底 `/`）
@@ -2067,7 +2426,10 @@ final class SystemMonitor: ObservableObject {
     }
 
     func executeStorageCleanup() {
-        guard let current = storageState.cleanupResult, !storageState.isExecutingCleanup, !storageState.isScanningCleanup else { return }
+        guard let current = storageState.cleanupResult,
+              !storageState.isExecutingCleanup,
+              !storageState.isScanningCleanup,
+              !storageState.isEmptyingTrashQuick else { return }
         let selected = current.targets.filter(\.isSelected)
         guard !selected.isEmpty else { return }
 
@@ -2083,12 +2445,24 @@ final class SystemMonitor: ObservableObject {
                 selectedTargets: selected,
                 volumeMountPaths: mountPaths
             )
-            let refreshed = self.storageCleanupService.scan(volumeMountPaths: mountPaths)
+            let trashFailureAnalysis: StorageCleanupService.TrashFailureAnalysis? = (wasTrashSelected && !report.failedTargets.isEmpty)
+                ? self.storageCleanupService.analyzeTrashRemovalFailures(failedTargets: report.failedTargets)
+                : nil
+            let refreshedTrash: StorageCleanupService.TrashInspectionResult? = wasTrashSelected
+                ? self.storageCleanupService.inspectTrash(volumeMountPaths: mountPaths)
+                : nil
+            let refreshedFull: StorageCleanupScanResult? = wasTrashSelected
+                ? nil
+                : self.storageCleanupService.scan(volumeMountPaths: mountPaths)
             Task { @MainActor in
                 self.storageState.isExecutingCleanup = false
                 self.storageState.lastCleanupReport = report
-                self.storageState.cleanupResult = refreshed
-                if let firstLocked = report.lockedPaths.first {
+                if let refreshedTrash {
+                    self.applyRefreshedTrashToCleanupResult(refreshedTrash)
+                } else if let refreshedFull {
+                    self.storageState.cleanupResult = refreshedFull
+                }
+                if let firstLocked = trashFailureAnalysis?.primaryLockedPath ?? report.lockedPaths.first {
                     self.storageState.lastLockedErrorPath = firstLocked
                 }
                 self.refreshStorageVolumes()
@@ -2099,6 +2473,14 @@ final class SystemMonitor: ObservableObject {
                         "\(report.failedTargets.count) 项未清理\(detail.isEmpty ? "，请检查权限或重新确认扫描结果" : " · \(detail)")",
                         "\(report.failedTargets.count) failed\(detail.isEmpty ? ". Check permissions or review the refreshed scan." : " · \(detail)")"
                     ))
+                    if let trashFailureAnalysis, !trashFailureAnalysis.lockingProcesses.isEmpty {
+                        self.presentTrashFailureResolutionAlert(
+                            analysis: trashFailureAnalysis,
+                            mountPaths: mountPaths,
+                            shouldRefreshCleanup: true,
+                            presentNonLockFallback: false
+                        )
+                    }
                 } else if wasTrashSelected {
                     if report.permanentlyFreedBytes > 0 {
                         self.showToast(L10n.t(
