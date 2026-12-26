@@ -452,8 +452,8 @@ enum SystemToolRegistry {
             requirement: .accessibility,
             titleZh: "清洁键盘锁",
             titleEn: "Keyboard Cleaning Lock",
-            subtitleZh: "临时屏蔽全部键盘按键与快捷键，仅支持鼠标长按解锁，附自动倒计时兜底防锁死",
-            subtitleEn: "Blocks all keyboard keys and shortcuts while cleaning; unlock by mouse long-press or auto-timer",
+            subtitleZh: "临时屏蔽全部按键与快捷键，支持全屏纯黑幕布擦拭屏幕，仅支持鼠标长按解锁",
+            subtitleEn: "Blocks all keyboard keys while cleaning, with a full-screen pure-black mode for wiping your display",
             symbolName: "keyboard",
             accent: .disk
         ),

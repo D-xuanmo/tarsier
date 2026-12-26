@@ -677,9 +677,66 @@ struct ToolboxView: View {
     }
 
     private var keyboardLockHeroCard: some View {
-        let isActive = toolManager.isKeyboardLocked
+        let isLocked = toolManager.isKeyboardLocked
+        let isBlackout = toolManager.isScreenCleaningBlackoutActive
+        let isActive = isLocked || isBlackout
         let accent = TarsierPalette.disk
         let needsAccess = permissions.accessibilityStatus != .granted
+
+        let subtitleText: String = {
+            if isBlackout && isLocked {
+                return L10n.t(
+                    "黑屏擦屏中 · 已拦截 \(toolManager.keyboardBlockedKeys) 次按键 · 移动鼠标显示解锁条",
+                    "Black screen active · Blocked \(toolManager.keyboardBlockedKeys) keys · Move mouse to unlock"
+                )
+            }
+            if isBlackout {
+                return L10n.t(
+                    "纯黑屏擦屏中（未锁键盘）· 移动鼠标或按 ESC 退出",
+                    "Black screen active (keys unlocked) · Move mouse or press ESC to exit"
+                )
+            }
+            if isLocked {
+                return L10n.t(
+                    "已拦截 \(toolManager.keyboardBlockedKeys) 次按键 · 长按浮窗解锁，或点左侧黑屏擦屏",
+                    "Blocked \(toolManager.keyboardBlockedKeys) keys · Hold overlay to unlock or start Black Screen"
+                )
+            }
+            return L10n.t(
+                "擦拭键盘或屏幕时屏蔽按键，支持全屏纯黑幕布方便看清灰尘指纹",
+                "Block keys while cleaning, with pure-black screen mode for wiping"
+            )
+        }()
+
+        let statusBadgeText: String? = {
+            if isBlackout && isLocked {
+                return toolManager.keyboardRemainingSeconds.map {
+                    L10n.t("黑屏锁定 \(formatTimer($0))", "Blackout \(formatTimer($0))")
+                } ?? L10n.t("黑屏锁定", "Blackout")
+            }
+            if isBlackout {
+                return L10n.t("黑屏擦屏", "Black Screen")
+            }
+            if isLocked {
+                return toolManager.keyboardRemainingSeconds.map {
+                    L10n.t("已锁定 \(formatTimer($0))", "Locked \(formatTimer($0))")
+                } ?? L10n.t("已锁定", "Locked")
+            }
+            return nil
+        }()
+
+        let blackoutHelpText: String = {
+            if isBlackout {
+                return L10n.t("退出全屏纯黑幕布", "Exit pure-black screen overlay")
+            }
+            if isLocked {
+                return L10n.t("覆盖全屏纯黑幕布便于擦拭屏幕（保持键盘锁定）", "Cover displays in pure black for wiping (keeps keyboard locked)")
+            }
+            if needsAccess {
+                return L10n.t("全屏纯黑便于擦拭屏幕（未授辅助功能，仅纯黑屏不锁键盘）", "Pure-black screen for wiping (Accessibility not granted; screen only)")
+            }
+            return L10n.t("全屏纯黑并同步锁定键盘，便于一起擦拭屏幕与键盘", "Pure-black screen + keyboard lock together for cleaning")
+        }()
 
         return VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .center, spacing: 11) {
@@ -687,7 +744,7 @@ struct ToolboxView: View {
                     RoundedRectangle(cornerRadius: 9, style: .continuous)
                         .fill(isActive ? accent : accent.opacity(0.14))
                         .frame(width: 34, height: 34)
-                    Image(systemName: "keyboard.badge.ellipsis")
+                    Image(systemName: (isBlackout && !isLocked) ? "display" : "keyboard.badge.ellipsis")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(isActive ? Color.white : accent)
                 }
@@ -696,34 +753,40 @@ struct ToolboxView: View {
                     HStack(spacing: 6) {
                         Text(L10n.t("清洁键盘锁", "Keyboard Cleaning Lock"))
                             .font(.system(size: 14, weight: .bold))
-                        if isActive {
-                            statusPill(
-                                toolManager.keyboardRemainingSeconds.map { L10n.t("已锁定 \(formatTimer($0))", "Locked \(formatTimer($0))") }
-                                    ?? L10n.t("已锁定", "Locked"),
-                                color: accent
-                            )
+                            .lineLimit(1)
+                        if let statusBadgeText {
+                            statusPill(statusBadgeText, color: accent)
                         }
                     }
-                    Text(
-                        isActive
-                            ? L10n.t("已拦截 \(toolManager.keyboardBlockedKeys) 次按键 · 鼠标长按浮窗可解锁", "Blocked \(toolManager.keyboardBlockedKeys) keys · Hold overlay to unlock")
-                            : L10n.t("擦拭键盘时屏蔽全部按键与快捷键，仅支持鼠标解锁", "Block all keys & shortcuts while cleaning; unlock with mouse")
-                    )
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(isActive ? accent : .secondary)
-                    .lineLimit(1)
+                    Text(subtitleText)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(isActive ? accent : .secondary)
+                        .lineLimit(1)
                 }
 
                 Spacer(minLength: 8)
 
-                TarsierActionButton(
-                    isActive ? L10n.t("解除锁定", "Unlock") : L10n.t("锁定键盘", "Lock"),
-                    systemImage: isActive ? "lock.open.fill" : "lock.fill",
-                    variant: isActive ? .destructive : .primary(accent: accent),
-                    size: .compact
-                ) {
-                    toolManager.toggleKeyboardLock()
+                HStack(spacing: 6) {
+                    TarsierActionButton(
+                        isBlackout ? L10n.t("退出黑屏", "Exit Black") : L10n.t("黑屏擦屏", "Black Screen"),
+                        systemImage: isBlackout ? "xmark" : "display",
+                        variant: isBlackout ? .destructive : .secondary,
+                        size: .compact
+                    ) {
+                        toolManager.toggleScreenCleaningBlackout()
+                    }
+                    .help(blackoutHelpText)
+
+                    TarsierActionButton(
+                        isLocked ? L10n.t("解除锁定", "Unlock") : L10n.t("锁定键盘", "Lock"),
+                        systemImage: isLocked ? "lock.open.fill" : "lock.fill",
+                        variant: isLocked ? .destructive : .primary(accent: accent),
+                        size: .compact
+                    ) {
+                        toolManager.toggleKeyboardLock()
+                    }
                 }
+                .fixedSize()
             }
 
             Rectangle().fill(TarsierPalette.hairline.opacity(0.75)).frame(height: 1)
@@ -742,7 +805,7 @@ struct ToolboxView: View {
                     title: \.localizedTitle,
                     size: .compact
                 )
-                .disabled(isActive)
+                .disabled(isLocked)
             }
 
             if needsAccess {
@@ -752,8 +815,8 @@ struct ToolboxView: View {
                         .foregroundStyle(TarsierPalette.warning)
 
                     Text(L10n.t(
-                        "需为「Tarsier 键盘锁」授权辅助功能（仅需授权一次，后续更新 Tarsier 主程序无需重新授权）",
-                        "Grant Accessibility to Tarsier KeyLock once — preserved across future Tarsier updates"
+                        "锁键盘需为「Tarsier 键盘锁」授权辅助功能（仅需一次，主程序更新自动保留）；纯黑屏擦屏无需权限",
+                        "Locking keys needs Accessibility for Tarsier KeyLock (preserved across updates); Black Screen works without permission"
                     ))
                     .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)

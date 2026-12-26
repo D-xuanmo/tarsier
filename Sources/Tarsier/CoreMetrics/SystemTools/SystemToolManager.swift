@@ -13,7 +13,10 @@ final class SystemToolManager: ObservableObject {
     private let keyboardLockService = KeyboardCleaningLockService()
     private let chargeLimitService = BatteryChargeLimitService()
     private let screenTestController = ScreenTestOverlayController()
+    private let screenBlackoutController = ScreenCleaningBlackoutOverlayController()
     private let executionQueue = DispatchQueue(label: "com.tarsier.systemtools.exec", qos: .userInitiated)
+    private var pendingBlackoutWithKeyboardLock: Bool = false
+    private var blackoutKeyboardLockDegraded: Bool = false
 
     // MARK: - Stateful Tool States
 
@@ -31,6 +34,7 @@ final class SystemToolManager: ObservableObject {
     @Published var chargeLimitLastError: String? = nil
 
     @Published var isKeyboardLocked: Bool = false
+    @Published var isScreenCleaningBlackoutActive: Bool = false
     @Published var keyboardBlockedKeys: Int = 0
     @Published var keyboardRemainingSeconds: Int? = nil
     @Published var keyboardLockDuration: KeyboardLockDuration = .seconds60
@@ -90,7 +94,7 @@ final class SystemToolManager: ObservableObject {
     var activeStatefulCount: Int {
         var count = 0
         if isChargeLimitEnabled { count += 1 }
-        if isKeyboardLocked { count += 1 }
+        if isKeyboardLocked || isScreenCleaningBlackoutActive { count += 1 }
         if isKeepAwakeActive { count += 1 }
         if isDesktopIconsHidden { count += 1 }
         return count
@@ -110,8 +114,34 @@ final class SystemToolManager: ObservableObject {
             self?.syncKeyboardLockState()
         }
         keyboardLockService.onAsyncOutcome = { [weak self] outcome in
-            self?.syncKeyboardLockState()
-            self?.handleOutcome(outcome, for: .keyboardLock)
+            guard let self else { return }
+            self.syncKeyboardLockState()
+            if self.pendingBlackoutWithKeyboardLock {
+                self.pendingBlackoutWithKeyboardLock = false
+                if outcome.isSuccess {
+                    self.blackoutKeyboardLockDegraded = false
+                    self.syncBlackoutOverlay()
+                    let msg = L10n.t(
+                        "已开启黑屏擦屏并锁定键盘（移动鼠标可唤出解锁条）",
+                        "Black screen & keyboard lock active (move mouse to unlock)"
+                    )
+                    self.lastFeedbackByTool[.keyboardLock] = (msg, false)
+                    self.onToast?(msg)
+                } else {
+                    // 辅助功能未实际生效时，不在纯黑幕布后弹系统设置，平滑降级为纯黑屏擦屏模式
+                    SystemPermissionCenter.shared.refreshAll()
+                    self.blackoutKeyboardLockDegraded = true
+                    self.syncBlackoutOverlay()
+                    let fallbackMsg = L10n.t(
+                        "辅助功能未生效，已保持纯黑屏擦屏模式（按 ESC 或点击退出）",
+                        "Accessibility inactive — continuing in black-screen-only mode (ESC or click to exit)"
+                    )
+                    self.lastFeedbackByTool[.keyboardLock] = (fallbackMsg, false)
+                    self.onToast?(fallbackMsg)
+                }
+                return
+            }
+            self.handleOutcome(outcome, for: .keyboardLock)
         }
         chargeLimitService.onStateChange = { [weak self] in
             self?.syncChargeLimitState()
@@ -121,6 +151,19 @@ final class SystemToolManager: ObservableObject {
         }
         screenTestController.onStateChange = { [weak self] in
             self?.isScreenTestActive = self?.screenTestController.isActive ?? false
+        }
+        screenBlackoutController.onStateChange = { [weak self] in
+            guard let self else { return }
+            self.isScreenCleaningBlackoutActive = self.screenBlackoutController.isActive
+            if !self.isScreenCleaningBlackoutActive {
+                self.blackoutKeyboardLockDegraded = false
+            }
+        }
+        screenBlackoutController.onExitBlackoutOnly = { [weak self] in
+            self?.stopScreenCleaningBlackout(notifyToast: true)
+        }
+        screenBlackoutController.onUnlockAll = { [weak self] in
+            self?.unlockAllCleaningModes()
         }
         syncChargeLimitState()
     }
@@ -424,6 +467,9 @@ final class SystemToolManager: ObservableObject {
         if screenTestController.isActive {
             screenTestController.close()
         } else {
+            if isScreenCleaningBlackoutActive {
+                stopScreenCleaningBlackout(notifyToast: false)
+            }
             onWillStartScreenTest?()
             screenTestController.show()
         }
@@ -502,7 +548,152 @@ final class SystemToolManager: ObservableObject {
         }
     }
 
+    func toggleScreenCleaningBlackout() {
+        let action = ScreenCleaningBlackoutPolicy.launchAction(
+            isBlackoutActive: isScreenCleaningBlackoutActive,
+            isKeyboardLocked: isKeyboardLocked,
+            accessibilityStatus: SystemPermissionCenter.shared.accessibilityStatus
+        )
+
+        switch action {
+        case .stopBlackout:
+            stopScreenCleaningBlackout(notifyToast: true)
+
+        case .showBlackoutKeepingExistingLock:
+            if screenTestController.isActive {
+                screenTestController.close()
+            }
+            onWillStartScreenTest?()
+            blackoutKeyboardLockDegraded = false
+            screenBlackoutController.show(
+                isKeyboardLocked: true,
+                isLockingKeyboard: false,
+                keyboardLockFallbackHint: false,
+                blockedCount: keyboardBlockedKeys,
+                remainingSeconds: keyboardRemainingSeconds
+            )
+            isScreenCleaningBlackoutActive = screenBlackoutController.isActive
+            guard isScreenCleaningBlackoutActive else { return }
+            let msg = L10n.t("已开启黑屏擦屏（键盘保持锁定）", "Black screen cleaning active (keyboard stays locked)")
+            lastFeedbackByTool[.keyboardLock] = (msg, false)
+            onToast?(msg)
+
+        case .startKeyboardLockAndShowBlackout:
+            if screenTestController.isActive {
+                screenTestController.close()
+            }
+            onWillStartScreenTest?()
+            blackoutKeyboardLockDegraded = false
+            pendingBlackoutWithKeyboardLock = true
+            screenBlackoutController.show(
+                isKeyboardLocked: false,
+                isLockingKeyboard: true,
+                keyboardLockFallbackHint: false,
+                blockedCount: 0,
+                remainingSeconds: keyboardLockDuration.seconds.map { Int($0.rounded()) }
+            )
+            isScreenCleaningBlackoutActive = screenBlackoutController.isActive
+            guard isScreenCleaningBlackoutActive else {
+                pendingBlackoutWithKeyboardLock = false
+                return
+            }
+
+            if let syncOutcome = keyboardLockService.start(
+                duration: keyboardLockDuration,
+                promptIfMissingPermission: false
+            ) {
+                pendingBlackoutWithKeyboardLock = false
+                syncKeyboardLockState()
+                if syncOutcome.isSuccess {
+                    syncBlackoutOverlay()
+                    let msg = L10n.t(
+                        "已开启黑屏擦屏并锁定键盘（移动鼠标可唤出解锁条）",
+                        "Black screen & keyboard lock active (move mouse to unlock)"
+                    )
+                    lastFeedbackByTool[.keyboardLock] = (msg, false)
+                    onToast?(msg)
+                } else {
+                    SystemPermissionCenter.shared.refreshAll()
+                    blackoutKeyboardLockDegraded = true
+                    syncBlackoutOverlay()
+                    let msg = L10n.t(
+                        "辅助功能未生效，已保持纯黑屏擦屏模式（按 ESC 或点击退出）",
+                        "Accessibility inactive — continuing in black-screen-only mode (ESC or click to exit)"
+                    )
+                    lastFeedbackByTool[.keyboardLock] = (msg, false)
+                    onToast?(msg)
+                }
+            }
+
+        case .showBlackoutOnlyWithoutKeyboardLock:
+            if screenTestController.isActive {
+                screenTestController.close()
+            }
+            onWillStartScreenTest?()
+            blackoutKeyboardLockDegraded = false
+            screenBlackoutController.show(
+                isKeyboardLocked: false,
+                isLockingKeyboard: false,
+                keyboardLockFallbackHint: false,
+                blockedCount: 0,
+                remainingSeconds: nil
+            )
+            isScreenCleaningBlackoutActive = screenBlackoutController.isActive
+            guard isScreenCleaningBlackoutActive else { return }
+            let msg = L10n.t(
+                "已开启纯黑屏擦屏（未授辅助功能，按 ESC 或移动鼠标退出）",
+                "Black screen cleaning active (keyboard unlocked — ESC or move mouse to exit)"
+            )
+            lastFeedbackByTool[.keyboardLock] = (msg, false)
+            onToast?(msg)
+        }
+    }
+
+    func stopScreenCleaningBlackout(notifyToast: Bool = false) {
+        let wasActive = isScreenCleaningBlackoutActive || screenBlackoutController.isActive
+        let hadPendingLock = pendingBlackoutWithKeyboardLock
+        pendingBlackoutWithKeyboardLock = false
+        blackoutKeyboardLockDegraded = false
+
+        if hadPendingLock {
+            keyboardLockService.stop(notify: false)
+            syncKeyboardLockState()
+        }
+
+        screenBlackoutController.close()
+        isScreenCleaningBlackoutActive = false
+
+        if notifyToast && wasActive {
+            let msg = isKeyboardLocked
+                ? L10n.t("已退出黑屏（键盘保持锁定）", "Exited black screen (keyboard stays locked)")
+                : L10n.t("已退出黑屏擦屏", "Black screen cleaning ended")
+            lastFeedbackByTool[.keyboardLock] = (msg, false)
+            onToast?(msg)
+        }
+    }
+
+    func unlockAllCleaningModes() {
+        let shouldStopKeyboard = isKeyboardLocked || pendingBlackoutWithKeyboardLock
+        pendingBlackoutWithKeyboardLock = false
+        blackoutKeyboardLockDegraded = false
+        screenBlackoutController.close()
+        isScreenCleaningBlackoutActive = false
+        if shouldStopKeyboard {
+            stopKeyboardLock()
+        } else {
+            let msg = L10n.t("已退出黑屏擦屏", "Black screen cleaning ended")
+            lastFeedbackByTool[.keyboardLock] = (msg, false)
+            onToast?(msg)
+        }
+    }
+
     func stopKeyboardLock() {
+        pendingBlackoutWithKeyboardLock = false
+        blackoutKeyboardLockDegraded = false
+        if screenBlackoutController.isActive {
+            screenBlackoutController.close()
+            isScreenCleaningBlackoutActive = false
+        }
         keyboardLockService.stop(notify: true)
         syncKeyboardLockState()
         let msg = L10n.t("已解除清洁键盘锁", "Keyboard Cleaning Lock disabled")
@@ -728,6 +919,10 @@ final class SystemToolManager: ObservableObject {
     func cleanupOnAppTerminate() {
         screenTestController.close()
         isScreenTestActive = false
+        pendingBlackoutWithKeyboardLock = false
+        blackoutKeyboardLockDegraded = false
+        screenBlackoutController.close()
+        isScreenCleaningBlackoutActive = false
         chargeLimitService.restoreOnAppTerminateIfNeeded()
         keyboardLockService.stop(notify: false)
         keepAwakeService.stop(notify: false)
@@ -759,10 +954,31 @@ final class SystemToolManager: ObservableObject {
     }
 
     private func syncKeyboardLockState() {
+        let wasLocked = isKeyboardLocked
         isKeyboardLocked = keyboardLockService.isLocked
         keyboardBlockedKeys = keyboardLockService.blockedKeyCount
         keyboardRemainingSeconds = keyboardLockService.remainingSeconds
         keyboardLockService.syncOverlay()
+
+        if wasLocked && !isKeyboardLocked && isScreenCleaningBlackoutActive {
+            pendingBlackoutWithKeyboardLock = false
+            blackoutKeyboardLockDegraded = false
+            screenBlackoutController.close()
+            isScreenCleaningBlackoutActive = false
+        } else {
+            syncBlackoutOverlay()
+        }
+    }
+
+    private func syncBlackoutOverlay() {
+        guard isScreenCleaningBlackoutActive else { return }
+        screenBlackoutController.update(
+            isKeyboardLocked: isKeyboardLocked,
+            isLockingKeyboard: pendingBlackoutWithKeyboardLock,
+            keyboardLockFallbackHint: blackoutKeyboardLockDegraded,
+            blockedCount: keyboardBlockedKeys,
+            remainingSeconds: keyboardRemainingSeconds
+        )
     }
 
     private func handleOutcome(_ outcome: SystemToolExecutionOutcome, for id: SystemToolID) {

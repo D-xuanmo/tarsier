@@ -931,7 +931,7 @@ struct PopoverAtomicWidgetView: View {
         switch id {
         case .keepAwake: return manager.isKeepAwakeActive
         case .chargeLimit: return manager.isChargeLimitEnabled
-        case .keyboardLock: return manager.isKeyboardLocked
+        case .keyboardLock: return manager.isKeyboardLocked || manager.isScreenCleaningBlackoutActive
         case .hideDesktopIcons: return manager.isDesktopIconsHidden
         case .showHiddenFiles: return manager.isShowHiddenFilesEnabled
         case .toggleAppearance: return manager.isSystemDarkMode
@@ -952,6 +952,12 @@ struct PopoverAtomicWidgetView: View {
                 ? L10n.t("上限 \(manager.chargeLimitPercent)%", "Cap \(manager.chargeLimitPercent)%")
                 : L10n.t("未开启", "Off")
         case .keyboardLock:
+            if manager.isScreenCleaningBlackoutActive && manager.isKeyboardLocked {
+                return L10n.t("黑屏锁定", "Blackout")
+            }
+            if manager.isScreenCleaningBlackoutActive {
+                return L10n.t("黑屏擦屏", "Blackout")
+            }
             return manager.isKeyboardLocked ? L10n.t("已锁定", "Locked") : L10n.t("未锁定", "Off")
         case .hideDesktopIcons:
             return manager.isDesktopIconsHidden ? L10n.t("已隐藏", "Hidden") : L10n.t("显示中", "Visible")

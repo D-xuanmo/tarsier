@@ -433,30 +433,61 @@ private struct GlobalTopBarStatusCluster: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            if toolManager.isKeyboardLocked {
-                Button {
-                    toolManager.stopKeyboardLock()
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "keyboard.badge.ellipsis")
-                            .font(.system(size: 10.5, weight: .semibold))
-                        Text(keyboardPillTitle)
-                            .font(.system(size: 11, weight: .semibold).monospacedDigit())
+            if toolManager.isKeyboardLocked || toolManager.isScreenCleaningBlackoutActive {
+                HStack(spacing: 5) {
+                    if toolManager.isKeyboardLocked && !toolManager.isScreenCleaningBlackoutActive {
+                        Button {
+                            toolManager.toggleScreenCleaningBlackout()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "keyboard.badge.ellipsis")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                Text(keyboardPillTitle)
+                                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                                Text("·")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .opacity(0.55)
+                                Image(systemName: "display")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                Text(L10n.t("黑屏", "Black"))
+                                    .font(.system(size: 10.5, weight: .semibold))
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .help(L10n.t("进入全屏纯黑擦屏模式（保持键盘锁定）", "Enter pure-black screen cleaning mode (keeps keyboard locked)"))
+                    } else {
+                        Button {
+                            toolManager.unlockAllCleaningModes()
+                        } label: {
+                            HStack(spacing: 4.5) {
+                                Image(systemName: "display")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                Text(keyboardPillTitle)
+                                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .help(L10n.t("点击退出黑屏擦屏", "Click to exit black screen cleaning"))
+                    }
+
+                    Button {
+                        toolManager.unlockAllCleaningModes()
+                    } label: {
                         Image(systemName: "xmark.circle.fill")
                             .font(.system(size: 10.5))
                             .opacity(0.8)
                     }
-                    .foregroundStyle(TarsierPalette.disk)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4)
-                    .background(TarsierPalette.disk.opacity(0.14), in: Capsule())
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(TarsierPalette.disk.opacity(0.35), lineWidth: 0.75)
-                    )
+                    .buttonStyle(.plain)
+                    .help(L10n.t("点击立即解除清洁锁定", "Click to exit cleaning mode"))
                 }
-                .buttonStyle(.plain)
-                .help(L10n.t("点击立即解除清洁键盘锁", "Click to disable Keyboard Cleaning Lock"))
+                .foregroundStyle(TarsierPalette.disk)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(TarsierPalette.disk.opacity(0.14), in: Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(TarsierPalette.disk.opacity(0.35), lineWidth: 0.75)
+                )
             }
 
             if toolManager.isKeepAwakeActive {
@@ -547,10 +578,19 @@ private struct GlobalTopBarStatusCluster: View {
     }
 
     private var keyboardPillTitle: String {
+        if toolManager.isScreenCleaningBlackoutActive && toolManager.isKeyboardLocked {
+            if let rem = toolManager.keyboardRemainingSeconds {
+                return L10n.t("黑屏锁定 \(formatShortTimer(rem))", "Blackout \(formatShortTimer(rem))")
+            }
+            return L10n.t("黑屏锁定", "Blackout")
+        }
+        if toolManager.isScreenCleaningBlackoutActive {
+            return L10n.t("黑屏擦屏中", "Black Screen")
+        }
         if let rem = toolManager.keyboardRemainingSeconds {
             return L10n.t("键盘已锁 \(formatShortTimer(rem))", "Keys Locked \(formatShortTimer(rem))")
         }
-        return L10n.t("键盘已锁 · 解锁", "Keys Locked · Unlock")
+        return L10n.t("键盘已锁", "Keys Locked")
     }
 
     private var keepAwakePillTitle: String {

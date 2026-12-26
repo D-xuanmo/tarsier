@@ -698,4 +698,106 @@ struct SystemToolsTests {
         #expect(!controller.isActive)
         #expect(states == [true, false])
     }
+
+    @Test func screenCleaningBlackoutPolicyDecisionsAndRevealThreshold() {
+        // 已在黑屏中时再次点击总是退出黑屏
+        #expect(
+            ScreenCleaningBlackoutPolicy.launchAction(
+                isBlackoutActive: true,
+                isKeyboardLocked: false,
+                accessibilityStatus: .notGranted
+            ) == .stopBlackout
+        )
+        #expect(
+            ScreenCleaningBlackoutPolicy.launchAction(
+                isBlackoutActive: true,
+                isKeyboardLocked: true,
+                accessibilityStatus: .granted
+            ) == .stopBlackout
+        )
+
+        // 已锁定键盘时进入黑屏：保留现有键盘锁
+        #expect(
+            ScreenCleaningBlackoutPolicy.launchAction(
+                isBlackoutActive: false,
+                isKeyboardLocked: true,
+                accessibilityStatus: .granted
+            ) == .showBlackoutKeepingExistingLock
+        )
+        #expect(
+            ScreenCleaningBlackoutPolicy.launchAction(
+                isBlackoutActive: false,
+                isKeyboardLocked: true,
+                accessibilityStatus: .unknown
+            ) == .showBlackoutKeepingExistingLock
+        )
+
+        // 未锁键盘且已授权辅助功能：同时锁定键盘并开启黑屏
+        #expect(
+            ScreenCleaningBlackoutPolicy.launchAction(
+                isBlackoutActive: false,
+                isKeyboardLocked: false,
+                accessibilityStatus: .granted
+            ) == .startKeyboardLockAndShowBlackout
+        )
+
+        // 未锁键盘且未授权辅助功能：平滑降级为纯黑屏擦屏
+        #expect(
+            ScreenCleaningBlackoutPolicy.launchAction(
+                isBlackoutActive: false,
+                isKeyboardLocked: false,
+                accessibilityStatus: .notGranted
+            ) == .showBlackoutOnlyWithoutKeyboardLock
+        )
+        #expect(
+            ScreenCleaningBlackoutPolicy.launchAction(
+                isBlackoutActive: false,
+                isKeyboardLocked: false,
+                accessibilityStatus: .unknown
+            ) == .showBlackoutOnlyWithoutKeyboardLock
+        )
+
+        // 指针防抖阈值校验
+        let origin = NSPoint(x: 400, y: 300)
+        #expect(ScreenCleaningBlackoutPolicy.shouldRevealHUD(from: nil, to: origin))
+        #expect(!ScreenCleaningBlackoutPolicy.shouldRevealHUD(from: origin, to: NSPoint(x: 405, y: 305)))
+        #expect(ScreenCleaningBlackoutPolicy.shouldRevealHUD(from: origin, to: NSPoint(x: 418, y: 300)))
+        #expect(ScreenCleaningBlackoutPolicy.shouldRevealHUD(from: origin, to: NSPoint(x: 413, y: 313)))
+
+        // 确认 TarsierKeyLock v1 冻结版本未被修改，避免老用户辅助功能权限失效
+        #expect(KeyLockProtocol.helperVersion == "1")
+    }
+
+    @MainActor
+    @Test func screenCleaningBlackoutOverlayControllerCancelsPendingPresentationOnClose() {
+        let controller = ScreenCleaningBlackoutOverlayController()
+        var states: [Bool] = []
+        controller.onStateChange = { [weak controller] in
+            if let controller {
+                states.append(controller.isActive)
+            }
+        }
+
+        #expect(!controller.isActive)
+
+        guard !NSScreen.screens.isEmpty else {
+            controller.show(isKeyboardLocked: false, blockedCount: 0, remainingSeconds: nil)
+            #expect(!controller.isActive)
+            controller.close()
+            #expect(!controller.isActive)
+            return
+        }
+
+        controller.show(isKeyboardLocked: true, blockedCount: 3, remainingSeconds: 45)
+        #expect(controller.isActive)
+        #expect(states == [true])
+
+        controller.close()
+        #expect(!controller.isActive)
+        #expect(states == [true, false])
+
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        #expect(!controller.isActive)
+        #expect(states == [true, false])
+    }
 }

@@ -170,13 +170,25 @@ final class KeyLockHelperManager {
         sendCommand(cmd, activates: false)
     }
 
-    func requestUnlock() {
+    func requestUnlock(forceWriteUnlockCommand: Bool = false) {
         DistributedNotificationCenter.default().postNotificationName(
             KeyLockProtocol.stopRequestedNotification,
             object: nil,
             userInfo: nil,
             deliverImmediately: true
         )
+        if forceWriteUnlockCommand {
+            let cmd = KeyLockCommandPayload(
+                action: .unlock,
+                languageCode: currentLanguageCode(),
+                appearance: currentAppearanceCode()
+            )
+            let supportDir = KeyLockProtocol.supportDirectoryURL()
+            try? FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true)
+            if let data = try? JSONEncoder().encode(cmd) {
+                try? data.write(to: KeyLockProtocol.commandFileURL(), options: .atomic)
+            }
+        }
         if let state = readLatestState(), state.isLocked, isHelperProcessAlive(state.helperPID) {
             let cmd = KeyLockCommandPayload(
                 action: .unlock,
@@ -212,6 +224,7 @@ final class KeyboardCleaningLockService {
 
     private var helperStateObserver: NSObjectProtocol? = nil
     private var pendingLockRequestID: String? = nil
+    private var cancelledLockRequestIDs: Set<String> = []
     private var pendingLockTimeoutWorkItem: DispatchWorkItem? = nil
     private var usingExternalHelper: Bool = false
 
@@ -247,7 +260,10 @@ final class KeyboardCleaningLockService {
     }
 
     /// 发起清洁键盘锁：若独立子应用可用则异步拉起子应用（返回 `nil`，结果经 `onAsyncOutcome` 回调），否则同步走进程内回退实现。
-    func start(duration: KeyboardLockDuration) -> SystemToolExecutionOutcome? {
+    func start(
+        duration: KeyboardLockDuration,
+        promptIfMissingPermission: Bool = true
+    ) -> SystemToolExecutionOutcome? {
         if isLocked {
             return .succeeded(messageZh: "清洁键盘锁已开启", messageEn: "Keyboard Cleaning Lock is already active")
         }
@@ -257,7 +273,7 @@ final class KeyboardCleaningLockService {
             return nil
         }
 
-        return startInProcessFallback(duration: duration)
+        return startInProcessFallback(duration: duration, promptIfMissingPermission: promptIfMissingPermission)
     }
 
     private func startViaHelper(duration: KeyboardLockDuration) {
@@ -302,6 +318,10 @@ final class KeyboardCleaningLockService {
 
         let helperAlive = KeyLockHelperManager.shared.isHelperProcessAlive(state.helperPID)
         let activeLock = state.isLocked && helperAlive
+        if activeLock, let reqID = state.lastRequestID, cancelledLockRequestIDs.remove(reqID) != nil {
+            KeyLockHelperManager.shared.requestUnlock(forceWriteUnlockCommand: true)
+            return
+        }
         let wasLocked = isLocked
 
         usingExternalHelper = activeLock
@@ -382,7 +402,10 @@ final class KeyboardCleaningLockService {
         countdownTimer = timer
     }
 
-    private func startInProcessFallback(duration: KeyboardLockDuration) -> SystemToolExecutionOutcome {
+    private func startInProcessFallback(
+        duration: KeyboardLockDuration,
+        promptIfMissingPermission: Bool = true
+    ) -> SystemToolExecutionOutcome {
         let keyDownMask = CGEventMask(1) << CGEventType.keyDown.rawValue
         let keyUpMask = CGEventMask(1) << CGEventType.keyUp.rawValue
         let flagsMask = CGEventMask(1) << CGEventType.flagsChanged.rawValue
@@ -436,11 +459,15 @@ final class KeyboardCleaningLockService {
 
         guard let tap else {
             if SystemPermissionService.checkAccessibility() != .granted {
-                _ = SystemPermissionService.requestAccessibilityWithPrompt()
+                if promptIfMissingPermission {
+                    _ = SystemPermissionService.requestAccessibilityWithPrompt()
+                }
                 return .needsPermission(.accessibility)
             }
             if SystemPermissionService.checkInputMonitoring() != .granted {
-                _ = SystemPermissionService.requestInputMonitoring()
+                if promptIfMissingPermission {
+                    _ = SystemPermissionService.requestInputMonitoring()
+                }
                 return .needsPermission(.inputMonitoring)
             }
             return .failed(
@@ -482,6 +509,10 @@ final class KeyboardCleaningLockService {
     }
 
     func stop(notify: Bool = true) {
+        let hadPendingRequest = pendingLockRequestID != nil
+        if let pendingID = pendingLockRequestID {
+            cancelledLockRequestIDs.insert(pendingID)
+        }
         pendingLockTimeoutWorkItem?.cancel()
         pendingLockTimeoutWorkItem = nil
         pendingLockRequestID = nil
@@ -489,8 +520,8 @@ final class KeyboardCleaningLockService {
         countdownTimer?.invalidate()
         countdownTimer = nil
 
-        if usingExternalHelper {
-            KeyLockHelperManager.shared.requestUnlock()
+        if usingExternalHelper || hadPendingRequest {
+            KeyLockHelperManager.shared.requestUnlock(forceWriteUnlockCommand: hadPendingRequest)
             usingExternalHelper = false
         }
 
