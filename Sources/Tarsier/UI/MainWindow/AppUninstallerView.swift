@@ -113,7 +113,10 @@ struct AppUninstallerView: View {
         ) {
             Button(L10n.t("取消", "Cancel"), role: .cancel) {}
             Button(L10n.t("移至废纸篓", "Move to Trash"), role: .destructive) {
-                monitor.executeUninstallCurrentPlan(quitRunningProcesses: true)
+                monitor.executeUninstallCurrentPlan(
+                    quitRunningProcesses: true,
+                    orderedVisiblePaths: filteredApps.map(\.bundlePath)
+                )
             }
         } message: {
             if let plan = state.currentPlan {
@@ -490,18 +493,30 @@ struct AppUninstallerView: View {
         }
 
         if let report = state.lastReport, !report.lockedPaths.isEmpty, let firstLocked = report.lockedPaths.first {
+            let subjectZh = (report.appName != nil && report.appName != plan.app.name) ? "「\(report.appName!)」" : ""
+            let subjectEn = (report.appName != nil && report.appName != plan.app.name) ? "\"\(report.appName!)\": " : ""
             HStack(spacing: 10) {
                 Image(systemName: "lock.fill")
                     .foregroundStyle(TarsierPalette.danger)
                 Text(L10n.t(
-                    "部分文件正被进程占用未能移除（\(report.lockedPaths.count) 项），可前往「文件占用」排查解锁",
-                    "\(report.lockedPaths.count) item(s) could not be removed because they are in use"
+                    "\(subjectZh)部分文件正被进程占用未能移除（\(report.lockedPaths.count) 项），可前往「文件占用」排查解锁",
+                    "\(subjectEn)\(report.lockedPaths.count) item(s) could not be removed because they are in use"
                 ))
                 .font(.system(size: 11.5, weight: .medium))
                 Spacer()
                 TarsierActionButton(L10n.t("排查文件占用", "Inspect Locks"), systemImage: "lock.doc", variant: .destructive, size: .compact) {
                     monitor.openFileLocksForPath(firstLocked)
                 }
+                Button {
+                    state.lastReport = nil
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(.plain)
+                .help(L10n.t("关闭提示", "Dismiss"))
             }
             .padding(11)
             .background(TarsierPalette.dangerPillFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))

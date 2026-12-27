@@ -636,4 +636,195 @@ struct AppUninstallerTests {
             Issue.record("Expected .busyOrLocked for fBsyErr, got \(finderBusyOutcome)")
         }
     }
+
+    @Test func applyUninstallOutcomesUpdatesInstalledListInPlaceWithoutRescanning() {
+        var alpha = makeFakeApp(name: "Alpha", bundlePath: "/Applications/Alpha.app", bundleID: "com.acme.alpha")
+        alpha.bundleSizeBytes = 200_000_000
+        alpha.hasMeasuredSize = true
+
+        var beta = makeFakeApp(name: "Beta", bundlePath: "/Applications/Beta.app", bundleID: "com.acme.beta")
+        beta.bundleSizeBytes = 900_000_000
+        beta.hasMeasuredSize = true
+
+        var gamma = makeFakeApp(name: "Gamma", bundlePath: "/Applications/Gamma.app", bundleID: "com.acme.gamma")
+        gamma.bundleSizeBytes = 500_000_000
+        gamma.hasMeasuredSize = true
+
+        let allApps = [alpha, beta, gamma]
+        // 模拟按体积排序后的可见顺序：Beta (900MB) -> Gamma (500MB) -> Alpha (200MB)
+        let sizeOrderedPaths = [beta.bundlePath, gamma.bundlePath, alpha.bundlePath]
+
+        let betaBundle = AppRemnantItem(
+            name: "Beta.app",
+            path: beta.bundlePath,
+            category: .appBundle,
+            sizeBytes: beta.bundleSizeBytes,
+            isDirectory: true,
+            isSystemScope: false
+        )
+        let betaCache = AppRemnantItem(
+            name: "com.acme.beta",
+            path: "/Users/demo/Library/Caches/com.acme.beta",
+            category: .caches,
+            sizeBytes: 30_000_000,
+            isDirectory: true,
+            isSystemScope: false
+        )
+        let betaPlan = AppUninstallPlan(
+            app: beta,
+            remnants: [betaBundle, betaCache],
+            runningProcesses: [],
+            relatedStartupItems: []
+        )
+
+        // 1. 正常彻底卸载：仅移除 Beta，保留其余应用已统计体积，并按可见顺序选中下一项 Gamma（而非字母序首项 Alpha）
+        let full = AppUninstallerService.applyUninstallOutcomes(
+            plan: betaPlan,
+            in: allApps,
+            outcomes: [
+                betaBundle.path: .succeeded(detailZh: "已移至废纸篓", detailEn: "Moved to Trash"),
+                betaCache.path: .succeeded(detailZh: "已移至废纸篓", detailEn: "Moved to Trash")
+            ],
+            orderedVisiblePaths: sizeOrderedPaths
+        )
+        #expect(full.appBundleRemoved)
+        #expect(full.updatedPlan == nil)
+        #expect(full.updatedApps == [alpha, gamma])
+        #expect(full.updatedApps.allSatisfy { $0.hasMeasuredSize })
+        #expect(full.nextSelectedAppPath == gamma.bundlePath)
+        #expect(full.report.removedCount == 2)
+        #expect(full.report.freedBytes == 930_000_000)
+        #expect(full.report.failedItems.isEmpty)
+        #expect(full.report.appName == "Beta")
+
+        // 2. 删除可见列表末尾项时回退选中前一项
+        let alphaBundle = AppRemnantItem(
+            name: "Alpha.app",
+            path: alpha.bundlePath,
+            category: .appBundle,
+            sizeBytes: alpha.bundleSizeBytes,
+            isDirectory: true,
+            isSystemScope: false
+        )
+        let alphaPlan = AppUninstallPlan(app: alpha, remnants: [alphaBundle], runningProcesses: [], relatedStartupItems: [])
+        let tailRemoved = AppUninstallerService.applyUninstallOutcomes(
+            plan: alphaPlan,
+            in: full.updatedApps,
+            outcomes: [alphaBundle.path: .succeeded(detailZh: "已移至废纸篓", detailEn: "Moved to Trash")],
+            orderedVisiblePaths: [gamma.bundlePath, alpha.bundlePath]
+        )
+        #expect(tailRemoved.nextSelectedAppPath == gamma.bundlePath)
+        #expect(tailRemoved.updatedApps == [gamma])
+
+        // 3. 搜索过滤后仅剩唯一匹配项被卸载时，不自动跳选列表外隐藏应用
+        let filteredRemoved = AppUninstallerService.applyUninstallOutcomes(
+            plan: alphaPlan,
+            in: allApps,
+            outcomes: [alphaBundle.path: .succeeded(detailZh: "已移至废纸篓", detailEn: "Moved to Trash")],
+            orderedVisiblePaths: [alpha.bundlePath]
+        )
+        #expect(filteredRemoved.appBundleRemoved)
+        #expect(filteredRemoved.updatedApps == [beta, gamma])
+        #expect(filteredRemoved.nextSelectedAppPath == nil)
+    }
+
+    @Test func applyUninstallOutcomesPreservesAppWhenBundleRemainsAndKeepsFailureContext() {
+        let app = makeFakeApp(name: "Demo", bundlePath: "/Applications/Demo.app", bundleID: "com.acme.demo")
+        let other = makeFakeApp(name: "Other", bundlePath: "/Applications/Other.app", bundleID: "com.acme.other")
+
+        let appItem = AppRemnantItem(
+            name: "Demo.app",
+            path: app.bundlePath,
+            category: .appBundle,
+            sizeBytes: app.bundleSizeBytes,
+            isDirectory: true,
+            isSystemScope: false,
+            isSelected: false
+        )
+        let cacheItem = AppRemnantItem(
+            name: "com.acme.demo",
+            path: "/Users/demo/Library/Caches/com.acme.demo",
+            category: .caches,
+            sizeBytes: 12_000,
+            isDirectory: true,
+            isSystemScope: false
+        )
+        let vanishedState = AppRemnantItem(
+            name: "com.acme.demo.savedState",
+            path: "/Users/demo/Library/Saved Application State/com.acme.demo.savedState",
+            category: .logs,
+            sizeBytes: 4_000,
+            isDirectory: true,
+            isSystemScope: false
+        )
+        let agentPlistPath = "/Users/demo/Library/LaunchAgents/com.acme.demo.plist"
+        let agentItem = AppRemnantItem(
+            name: "com.acme.demo.plist",
+            path: agentPlistPath,
+            category: .launchAgents,
+            sizeBytes: 2_000,
+            isDirectory: false,
+            isSystemScope: false
+        )
+        let startup = StartupItem(
+            label: "com.acme.demo",
+            displayName: "Demo Agent",
+            program: "/Applications/Demo.app/Contents/MacOS/Demo",
+            plistPath: agentPlistPath,
+            scope: .userAgent,
+            isEnabled: true,
+            isRunning: true,
+            pid: 999,
+            runAtLoad: true,
+            keepAlive: false,
+            startInterval: nil
+        )
+        let plan = AppUninstallPlan(
+            app: app,
+            remnants: [appItem, cacheItem, vanishedState, agentItem],
+            runningProcesses: [ProcessCollector.ProcessIdentity(pid: 999, startTimeKey: 123)],
+            relatedStartupItems: [startup]
+        )
+
+        // 1. 仅清理关联残留（未勾选应用本体），且启动项停用后 plist 删除失败：保留应用、就地更新残留与启动项状态
+        let remnantsOnly = AppUninstallerService.applyUninstallOutcomes(
+            plan: plan,
+            in: [app, other],
+            outcomes: [
+                cacheItem.path: .succeeded(detailZh: "已移至废纸篓", detailEn: "Moved to Trash"),
+                vanishedState.path: .notFound(path: vanishedState.path),
+                agentItem.path: .busyOrLocked(path: agentItem.path, message: "Resource busy")
+            ],
+            stoppedStartupPaths: [agentPlistPath],
+            orderedVisiblePaths: [app.bundlePath, other.bundlePath]
+        )
+        #expect(!remnantsOnly.appBundleRemoved)
+        #expect(remnantsOnly.updatedApps == [app, other])
+        #expect(remnantsOnly.nextSelectedAppPath == app.bundlePath)
+        #expect(remnantsOnly.updatedPlan?.remnants == [appItem, agentItem])
+        #expect(remnantsOnly.updatedPlan?.runningProcesses.isEmpty == true)
+        #expect(remnantsOnly.updatedPlan?.relatedStartupItems.first?.isEnabled == false)
+        #expect(remnantsOnly.updatedPlan?.relatedStartupItems.first?.isRunning == false)
+        #expect(remnantsOnly.report.removedCount == 2)
+        #expect(remnantsOnly.report.freedBytes == 12_000)
+        #expect(remnantsOnly.report.lockedPaths == [agentItem.path])
+        #expect(remnantsOnly.report.failedItems.count == 1)
+
+        // 2. 应用本体移至废纸篓成功，但某残留被占用失败：移除应用并前进到下一应用，同时保留锁定路径与原应用名供提示横幅使用
+        let partialBundleRemoved = AppUninstallerService.applyUninstallOutcomes(
+            plan: plan,
+            in: [app, other],
+            outcomes: [
+                appItem.path: .succeeded(detailZh: "已移至废纸篓", detailEn: "Moved to Trash"),
+                cacheItem.path: .busyOrLocked(path: cacheItem.path, message: "Resource busy")
+            ],
+            orderedVisiblePaths: [app.bundlePath, other.bundlePath]
+        )
+        #expect(partialBundleRemoved.appBundleRemoved)
+        #expect(partialBundleRemoved.updatedApps == [other])
+        #expect(partialBundleRemoved.nextSelectedAppPath == other.bundlePath)
+        #expect(partialBundleRemoved.report.appName == "Demo")
+        #expect(partialBundleRemoved.report.lockedPaths == [cacheItem.path])
+        #expect(partialBundleRemoved.report.failedItems.count == 1)
+    }
 }

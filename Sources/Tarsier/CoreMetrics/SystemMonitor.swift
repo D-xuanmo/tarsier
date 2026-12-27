@@ -1433,14 +1433,16 @@ final class SystemMonitor: ObservableObject {
         }
     }
 
-    func selectAppForUninstall(_ app: InstalledAppInfo) {
+    func selectAppForUninstall(_ app: InstalledAppInfo, clearReport: Bool = true) {
         guard !uninstallerState.isExecutingUninstall else { return }
         if uninstallerState.isLoadingApps {
             pendingAppPath = app.bundlePath
             return
         }
         uninstallPlanTask?.cancel()
-        if uninstallerState.selectedAppPath != app.bundlePath { uninstallerState.lastReport = nil }
+        if clearReport && uninstallerState.selectedAppPath != app.bundlePath {
+            uninstallerState.lastReport = nil
+        }
         uninstallerState.selectedAppPath = app.bundlePath
         uninstallerState.currentPlan = nil
         uninstallerState.isLoadingPlan = true
@@ -1488,7 +1490,10 @@ final class SystemMonitor: ObservableObject {
         uninstallerState.currentPlan = plan
     }
 
-    func executeUninstallCurrentPlan(quitRunningProcesses: Bool = true) {
+    func executeUninstallCurrentPlan(
+        quitRunningProcesses: Bool = true,
+        orderedVisiblePaths: [String]? = nil
+    ) {
         guard let plan = uninstallerState.currentPlan, plan.app.canUninstall, plan.app.hasMeasuredSize,
               plan.app.bundlePath == uninstallerState.selectedAppPath, !uninstallerState.isLoadingApps else { return }
         guard !uninstallerState.isExecutingUninstall else { return }
@@ -1507,7 +1512,11 @@ final class SystemMonitor: ObservableObject {
                     let reason = L10n.t(zh, en)
                     self.uninstallerState.isExecutingUninstall = false
                     self.uninstallerState.lastReport = UninstallExecutionReport(
-                        removedCount: 0, freedBytes: 0, lockedPaths: [], failedItems: [(plan.app.bundlePath, reason)]
+                        removedCount: 0,
+                        freedBytes: 0,
+                        lockedPaths: [],
+                        failedItems: [(plan.app.bundlePath, reason)],
+                        appName: plan.app.name
                     )
                     self.showToast(L10n.t("卸载已停止，请刷新后重试", "Uninstall stopped. Refresh and retry.") + " · " + reason)
                 }
@@ -1541,69 +1550,78 @@ final class SystemMonitor: ObservableObject {
                     Thread.sleep(forTimeInterval: 0.08)
                 }
             }
+            var stoppedStartupPaths = Set<String>()
             let selectedPathSet = Set(selectedItems.map(\.path))
             for item in plan.relatedStartupItems where item.scope == .userAgent && item.isEnabled {
-                if selectedPathSet.contains(StorageActionService.normalizedPath(item.plistPath)) {
+                let normPlist = StorageActionService.normalizedPath(item.plistPath)
+                if selectedPathSet.contains(normPlist) {
                     let result = self.startupManager.setUserAgentEnabled(item: item, enabled: false)
                     guard case .stopped = result else { return stop("无法停用 \(item.label)", "Could not stop \(item.label)") }
+                    stoppedStartupPaths.insert(normPlist)
                 }
             }
             guard running()?.isEmpty == true else { return stop("无法确认应用已退出", "Could not confirm application exit") }
 
             // 3. 统一经 StorageActionService 安全移至废纸篓
-            var removedCount = 0
-            var freedBytes: UInt64 = 0
-            var lockedPaths: [String] = []
-            var failedItems: [(path: String, reason: String)] = []
-
+            var outcomes: [String: StorageActionOutcome] = [:]
             for item in selectedItems {
-                let outcome = StorageActionService.moveToTrash(path: item.path, volumeMountPaths: mountPaths)
-                switch outcome {
-                case .succeeded:
-                    removedCount += 1
-                    freedBytes &+= item.sizeBytes
-                case .busyOrLocked(let p, let msg):
-                    lockedPaths.append(p)
-                    failedItems.append((p, msg))
-                case .protectedPath(_, let en):
-                    failedItems.append((item.path, en))
-                case .permissionDenied(let p, let msg):
-                    failedItems.append((p, msg))
-                case .notFound:
-                    failedItems.append((item.path, "Item no longer exists"))
-                case .failed(let msg):
-                    failedItems.append((item.path, msg))
-                }
+                outcomes[item.path] = StorageActionService.moveToTrash(path: item.path, volumeMountPaths: mountPaths)
             }
-
-            let report = UninstallExecutionReport(
-                removedCount: removedCount,
-                freedBytes: freedBytes,
-                lockedPaths: lockedPaths,
-                failedItems: failedItems
-            )
 
             Task { @MainActor in
                 self.uninstallerState.isExecutingUninstall = false
+
+                let applied = AppUninstallerService.applyUninstallOutcomes(
+                    plan: plan,
+                    in: self.uninstallerState.apps,
+                    outcomes: outcomes,
+                    stoppedStartupPaths: stoppedStartupPaths,
+                    orderedVisiblePaths: orderedVisiblePaths
+                )
+                let report = applied.report
                 self.uninstallerState.lastReport = report
-                if failedItems.isEmpty {
-                    self.showToast(L10n.t(
-                        "已将「\(plan.app.name)」及 \(removedCount) 项移至废纸篓（释放 \(ByteFormat.storageDecimal(freedBytes))）",
-                        "Moved \"\(plan.app.name)\" (\(removedCount) items, \(ByteFormat.storageDecimal(freedBytes))) to Trash"
-                    ))
+
+                if report.failedItems.isEmpty {
+                    if applied.appBundleRemoved {
+                        self.showToast(L10n.t(
+                            "已将「\(plan.app.name)」移至废纸篓（共 \(report.removedCount) 项，释放 \(ByteFormat.storageDecimal(report.freedBytes))）",
+                            "Moved \"\(plan.app.name)\" (\(report.removedCount) items, \(ByteFormat.storageDecimal(report.freedBytes))) to Trash"
+                        ))
+                    } else {
+                        self.showToast(L10n.t(
+                            "已将「\(plan.app.name)」的 \(report.removedCount) 项关联文件移至废纸篓（释放 \(ByteFormat.storageDecimal(report.freedBytes))）",
+                            "Moved \(report.removedCount) associated item(s) of \"\(plan.app.name)\" to Trash (\(ByteFormat.storageDecimal(report.freedBytes)))"
+                        ))
+                    }
                 } else {
                     self.showToast(L10n.t(
-                        "已移除 \(removedCount) 项，另有 \(failedItems.count) 项未能移至废纸篓",
-                        "Removed \(removedCount) items; \(failedItems.count) could not be moved to Trash"
+                        "已移除 \(report.removedCount) 项，另有 \(report.failedItems.count) 项未能移至废纸篓",
+                        "Removed \(report.removedCount) items; \(report.failedItems.count) could not be moved to Trash"
                     ))
                 }
-                if failedItems.isEmpty { self.uninstallerState.selectedAppPath = nil }
-                if removedCount > 0 {
-                    self.invalidateStaleCleanupSnapshot()
+
+                if applied.appBundleRemoved {
+                    self.uninstallerState.apps = applied.updatedApps
+                    if let nextPath = applied.nextSelectedAppPath,
+                       let nextApp = applied.updatedApps.first(where: { $0.bundlePath == nextPath }) {
+                        self.selectAppForUninstall(nextApp, clearReport: report.failedItems.isEmpty)
+                    } else {
+                        self.uninstallPlanTask?.cancel()
+                        self.uninstallerState.selectedAppPath = nil
+                        self.uninstallerState.currentPlan = nil
+                        self.uninstallerState.isLoadingPlan = false
+                    }
+                } else {
+                    self.uninstallerState.currentPlan = applied.updatedPlan
                 }
-                self.refreshInstalledApps()
-                self.refreshStartupItems()
-                self.refreshStorageVolumes()
+
+                if report.removedCount > 0 {
+                    self.invalidateStaleCleanupSnapshot()
+                    self.refreshStorageVolumes()
+                }
+                if report.removedCount > 0 || !stoppedStartupPaths.isEmpty {
+                    self.refreshStartupItems()
+                }
             }
         }
     }

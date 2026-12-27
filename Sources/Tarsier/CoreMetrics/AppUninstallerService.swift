@@ -133,13 +133,23 @@ struct UninstallExecutionReport: Sendable, Equatable {
     var freedBytes: UInt64
     var lockedPaths: [String]
     var failedItems: [(path: String, reason: String)]
+    var appName: String? = nil
 
     static func == (lhs: UninstallExecutionReport, rhs: UninstallExecutionReport) -> Bool {
         lhs.removedCount == rhs.removedCount
             && lhs.freedBytes == rhs.freedBytes
             && lhs.lockedPaths == rhs.lockedPaths
             && lhs.failedItems.count == rhs.failedItems.count
+            && lhs.appName == rhs.appName
     }
+}
+
+struct UninstallApplyResult: Sendable {
+    var updatedApps: [InstalledAppInfo]
+    var updatedPlan: AppUninstallPlan?
+    var nextSelectedAppPath: String?
+    var appBundleRemoved: Bool
+    var report: UninstallExecutionReport
 }
 
 enum OrphanTrashFailureKind: Equatable, Sendable {
@@ -752,6 +762,149 @@ final class AppUninstallerService: @unchecked Sendable {
             failedItems: failedItems
         )
         return (updated, report)
+    }
+
+    /// 根据逐项移至废纸篓结果就地更新已安装应用列表与当前卸载计划，
+    /// 避免卸载单个应用后触发全量重扫与体积重算导致列表跳动、重置或覆盖失败报告。
+    static func applyUninstallOutcomes(
+        plan: AppUninstallPlan,
+        in apps: [InstalledAppInfo],
+        outcomes: [String: StorageActionOutcome],
+        stoppedStartupPaths: Set<String> = [],
+        orderedVisiblePaths: [String]? = nil
+    ) -> UninstallApplyResult {
+        var removedCount = 0
+        var freedBytes: UInt64 = 0
+        var lockedPaths: [String] = []
+        var failedItems: [(path: String, reason: String)] = []
+        var remainingRemnants: [AppRemnantItem] = []
+        var removedPaths = Set<String>()
+
+        for item in plan.remnants {
+            guard let outcome = outcomes[item.path] else {
+                remainingRemnants.append(item)
+                continue
+            }
+            switch outcome {
+            case .succeeded:
+                removedCount += 1
+                freedBytes &+= item.sizeBytes
+                removedPaths.insert(StorageActionService.normalizedPath(item.path))
+            case .notFound:
+                // 目标已在磁盘消失（例如应用退出时自行清理状态/缓存），不再滞留为幽灵项
+                removedCount += 1
+                removedPaths.insert(StorageActionService.normalizedPath(item.path))
+            case .busyOrLocked(let p, let msg):
+                remainingRemnants.append(item)
+                lockedPaths.append(p)
+                failedItems.append((p, msg))
+            case .protectedPath(_, let en):
+                remainingRemnants.append(item)
+                failedItems.append((item.path, en))
+            case .permissionDenied(let p, let msg):
+                remainingRemnants.append(item)
+                failedItems.append((p, msg))
+            case .failed(let msg):
+                remainingRemnants.append(item)
+                failedItems.append((item.path, msg))
+            }
+        }
+
+        let normalizedBundlePath = StorageActionService.normalizedPath(plan.app.bundlePath)
+        let appBundleRemoved: Bool = {
+            if removedPaths.contains(normalizedBundlePath) {
+                return true
+            }
+            if let bundleOutcome = outcomes[plan.app.bundlePath] {
+                switch bundleOutcome {
+                case .succeeded, .notFound:
+                    return true
+                default:
+                    return false
+                }
+            }
+            return false
+        }()
+
+        let report = UninstallExecutionReport(
+            removedCount: removedCount,
+            freedBytes: freedBytes,
+            lockedPaths: lockedPaths,
+            failedItems: failedItems,
+            appName: plan.app.name
+        )
+
+        if !appBundleRemoved {
+            var updatedPlan = plan
+            updatedPlan.remnants = remainingRemnants
+            updatedPlan.runningProcesses = []
+            updatedPlan.relatedStartupItems = plan.relatedStartupItems.compactMap { startup in
+                let normPlist = StorageActionService.normalizedPath(startup.plistPath)
+                if removedPaths.contains(normPlist) {
+                    return nil
+                }
+                if stoppedStartupPaths.contains(normPlist) {
+                    var stopped = startup
+                    stopped.isEnabled = false
+                    stopped.isRunning = false
+                    stopped.pid = nil
+                    return stopped
+                }
+                return startup
+            }
+            return UninstallApplyResult(
+                updatedApps: apps,
+                updatedPlan: updatedPlan,
+                nextSelectedAppPath: plan.app.bundlePath,
+                appBundleRemoved: false,
+                report: report
+            )
+        }
+
+        let updatedApps = apps.filter {
+            StorageActionService.normalizedPath($0.bundlePath) != normalizedBundlePath
+        }
+        let remainingByNormalizedPath = Dictionary(
+            updatedApps.map { (StorageActionService.normalizedPath($0.bundlePath), $0.bundlePath) },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        let nextSelectedAppPath: String? = {
+            let sourceOrder = orderedVisiblePaths ?? apps.map(\.bundlePath)
+            if let removedIndex = sourceOrder.firstIndex(where: {
+                StorageActionService.normalizedPath($0) == normalizedBundlePath
+            }) {
+                if removedIndex + 1 < sourceOrder.count {
+                    for candidate in sourceOrder[(removedIndex + 1)...] {
+                        if let resolved = remainingByNormalizedPath[StorageActionService.normalizedPath(candidate)] {
+                            return resolved
+                        }
+                    }
+                }
+                if removedIndex > 0 {
+                    for candidate in sourceOrder[..<removedIndex].reversed() {
+                        if let resolved = remainingByNormalizedPath[StorageActionService.normalizedPath(candidate)] {
+                            return resolved
+                        }
+                    }
+                }
+                return nil
+            }
+            for candidate in sourceOrder {
+                if let resolved = remainingByNormalizedPath[StorageActionService.normalizedPath(candidate)] {
+                    return resolved
+                }
+            }
+            return nil
+        }()
+
+        return UninstallApplyResult(
+            updatedApps: updatedApps,
+            updatedPlan: nil,
+            nextSelectedAppPath: nextSelectedAppPath,
+            appBundleRemoved: true,
+            report: report
+        )
     }
 
     static func runningProcesses(for app: InstalledAppInfo, in processes: [ProcessItem]) -> [ProcessCollector.ProcessIdentity] {
