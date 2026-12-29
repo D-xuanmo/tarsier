@@ -12,6 +12,25 @@ struct MenuBarStatusTests {
     }
 
     @MainActor
+    @Test func idleLoadChangesReachTheirFinalPoseInOneUpdate() {
+        let animator = TarsierEyeAnimator()
+        defer { animator.stop() }
+        var changes = 0
+        let subscription = animator.objectWillChange.sink { changes += 1 }
+        defer { subscription.cancel() }
+        for (index, load) in [65.0, 81, 45].enumerated() {
+            animator.updateMetrics(cpuUsage: load, isAlert: false)
+            #expect(changes == index + 1)
+            #expect(abs(animator.pose.pupilRadius - (2.1 + (load - 45) / 40 * 0.45)) < 0.0001)
+            animator.updateMetrics(cpuUsage: load, isAlert: false)
+            #expect(changes == index + 1)
+        }
+        animator.setActive(visible: false, animationsEnabled: true)
+        animator.updateMetrics(cpuUsage: 80, isAlert: false)
+        #expect(animator.pose == TarsierEyeAnimator.Pose())
+    }
+
+    @MainActor
     @Test func staticEyeOnlyPublishesVisibleAlertChanges() {
         let animator = TarsierEyeAnimator()
         animator.setActive(visible: true, animationsEnabled: false)

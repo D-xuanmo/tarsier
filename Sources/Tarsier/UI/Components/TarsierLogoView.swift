@@ -153,6 +153,10 @@ final class TarsierEyeAnimator: ObservableObject {
         isVisible && isAnimationEnabled
     }
 
+    private var isIdleMenuBar: Bool {
+        !isInteractivePreview && !isHovering && !isPopoverOpen && !isAlert
+    }
+
     func setActive(visible: Bool, animationsEnabled: Bool) {
         let changed = (isVisible != visible) || (isAnimationEnabled != animationsEnabled)
         isVisible = visible
@@ -176,7 +180,8 @@ final class TarsierEyeAnimator: ObservableObject {
 
     func updateMetrics(cpuUsage: Double, isAlert: Bool) {
         let enteredAlert = isAlert && !self.isAlert
-        let changed = self.cpuUsage != cpuUsage || self.isAlert != isAlert
+        let alertChanged = isAlert != self.isAlert
+        let changed = self.cpuUsage != cpuUsage || alertChanged
         self.cpuUsage = cpuUsage
         self.isAlert = isAlert
 
@@ -192,6 +197,12 @@ final class TarsierEyeAnimator: ObservableObject {
             triggerBlink(double: false)
         }
         recomputeTargets()
+        // 普通负载只改变不足半点的瞳孔半径，和本次读数一起显示。
+        // 已在进行的眨眼、扫视和告警仍由帧循环推进。
+        if isIdleMenuBar && !alertChanged && frameTimer == nil {
+            if pose != target { pose = target }
+            return
+        }
         startFrameTimerIfNeeded()
     }
 
@@ -306,8 +317,15 @@ final class TarsierEyeAnimator: ObservableObject {
 
     private func startFrameTimerIfNeeded() {
         guard canAnimate else { return }
+        // 空闲扫视位移只有约 1–2 pt。16 FPS 仍能采到眨眼的闭合阶段。
+        // 交互或告警打断扫视时立即恢复 24 FPS。
+        let interval = 1.0 / (isIdleMenuBar ? 16.0 : 24.0)
+        if let frameTimer {
+            guard frameTimer.timeInterval > interval else { return }
+            stopFrameTimer()
+        }
         // CPU 的小幅波动常常对应同一个瞳孔大小，避免为静止图标唤醒菜单栏。
-        guard frameTimer == nil, blinkStartTime != nil || pose != target else { return }
+        guard isBlinking || pose != target else { return }
         if shouldReduceMotion {
             // 减弱动态效果模式下直接切换目标态，不启动高频帧循环
             blinkStartTime = nil
@@ -318,12 +336,12 @@ final class TarsierEyeAnimator: ObservableObject {
             if pose != target { pose = target }
             return
         }
-        if blinkStartTime == nil && isNearTarget(pose) {
+        if !isBlinking && isNearTarget(pose) {
             pose = target
             return
         }
         lastFrameTime = CACurrentMediaTime()
-        let timer = Timer(timeInterval: 1.0 / 24.0, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.stepFrame()
             }
@@ -332,10 +350,15 @@ final class TarsierEyeAnimator: ObservableObject {
         frameTimer = timer
     }
 
-    // 在 20×16 pt 图标上，剩余位移小于约 0.05 pt 时直接绘制终帧。
+    private var isBlinking: Bool {
+        blinkStartTime != nil || nextQueuedBlinkTime != nil || queuedBlinks > 0
+    }
+
+    // 空闲扫视剩余位移不足约 0.16 pt 时直接绘制终帧，避免整条菜单反复重绘。
     private func isNearTarget(_ frame: Pose) -> Bool {
-        abs(frame.gazeX - target.gazeX) < 0.025
-            && abs(frame.gazeY - target.gazeY) < 0.025
+        let gazeTolerance: CGFloat = isIdleMenuBar ? 0.10 : 0.025
+        return abs(frame.gazeX - target.gazeX) < gazeTolerance
+            && abs(frame.gazeY - target.gazeY) < gazeTolerance
             && abs(frame.pupilRadius - target.pupilRadius) < 0.04
             && abs(frame.catchlightStrength - target.catchlightStrength) < 0.04
     }
@@ -347,7 +370,7 @@ final class TarsierEyeAnimator: ObservableObject {
         }
 
         let now = CACurrentMediaTime()
-        let dt = min(0.05, max(0.004, now - lastFrameTime))
+        let dt = min(0.075, max(0.004, now - lastFrameTime))
         lastFrameTime = now
 
         // 1. 衰减告警微脉冲并同步目标值
@@ -394,7 +417,6 @@ final class TarsierEyeAnimator: ObservableObject {
         }
 
         // 4. 全部收敛后停止定时器。双眨眼之间的相同帧无需重绘。
-        let isBlinking = (blinkStartTime != nil) || (nextQueuedBlinkTime != nil) || (queuedBlinks > 0)
         if !isBlinking && alertPulseBoost == 0 && isNearTarget(next) {
             next = target
             stopFrameTimer()

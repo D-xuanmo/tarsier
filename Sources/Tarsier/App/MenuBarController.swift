@@ -13,6 +13,7 @@ final class MenuBarController: NSObject {
     private var lastSuggestionBlink = Date.distantPast
     private var widthStabilizer = MenuBarWidthStabilizer()
     private var isPopoverOpen = false
+    private var isUpdatingReadings = false
 
     var onLeftClick: ((NSStatusBarButton?) -> Void)?
     var onOpenMainWindow: (() -> Void)?
@@ -66,10 +67,17 @@ final class MenuBarController: NSObject {
         let monitor = SystemMonitor.shared
         let settings = AppSettings.shared
         let readings = MenuBarReadings(monitor: monitor, settings: settings)
+        // @Published 会同步回调。将这次采样产生的眼睛变化与读数合成一张状态栏图片。
+        isUpdatingReadings = true
         eyeAnimator.setActive(visible: readings.showIcon, animationsEnabled: settings.animateMenuBarIcon)
         eyeAnimator.updateMetrics(cpuUsage: monitor.cpu.totalUsage, isAlert: MenuBarStatus.isAlert(monitor.cpu))
+        isUpdatingReadings = false
 
-        guard force || readings != renderer.readings || statusItem.button?.image == nil else { return }
+        guard force || readings != renderer.readings || statusItem.button?.image == nil else {
+            handlePoseUpdate(eyeAnimator.pose)
+            return
+        }
+        renderer.pose = eyeAnimator.pose
         renderer.readings = readings
         let hint = renderer.hasSuggestion ? L10n.t("，有能效建议", ", efficiency suggestion available") : ""
         statusItem.button?.setAccessibilityLabel(readings.accessibilityLabel + hint)
@@ -92,7 +100,7 @@ final class MenuBarController: NSObject {
     }
 
     private func handlePoseUpdate(_ pose: TarsierEyeAnimator.Pose) {
-        guard pose != renderer.pose else { return }
+        guard !isUpdatingReadings, pose != renderer.pose else { return }
         renderer.pose = pose
         guard renderer.readings.showIcon else { return }
         let desired = ceil(max(MenuBarLayout.minimumItemLength, renderer.contentWidth + MenuBarLayout.horizontalPadding * 2))
