@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import Testing
 @testable import Tarsier
@@ -234,15 +235,18 @@ struct ProcessListStabilizerTests {
         #expect(controller.pinRevision == initialRev)
 
         controller.markHoverDisplaced(true)
+        // 并行测试可能让主线程停顿超过整个宽限期。直接记录解除冻结的时刻，
+        // 避免把 Task.sleep 的最短等待时间当成实际恢复时间。
+        var releasedAt: ContinuousClock.Instant?
+        let subscription = controller.$pinRevision.dropFirst().sink { _ in releasedAt = .now }
+        defer { subscription.cancel() }
+        let exitedAt = ContinuousClock.now
         controller.hoverExited(target: target)
-
-        // Still pinned during grace window (check immediately while grace timer is pending)
-        #expect(controller.hoverAnchor == anchor)
-        try await Task.sleep(nanoseconds: 30_000_000)
         #expect(controller.hoverAnchor == anchor)
 
-        // Released after grace window and settles once because row was displaced
-        try await Task.sleep(nanoseconds: 240_000_000)
+        try await Task.sleep(for: .milliseconds(270))
+        let release = try #require(releasedAt)
+        #expect(exitedAt.duration(to: release) >= .seconds(controller.hoverGraceDuration))
         #expect(controller.hoverAnchor == nil)
         #expect(controller.pinRevision == initialRev + 1)
     }
