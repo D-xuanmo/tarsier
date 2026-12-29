@@ -5,6 +5,20 @@ import Testing
 @testable import Tarsier
 
 struct SamplingTests {
+    @Test func historyOnlyDiskSamplesSkipDiscoveryAndPreservePreviouslyLoadedVolumes() throws {
+        let collector = NetworkAndDiskCollector()
+        let initial = collector.collectDisk(refreshDetails: false)
+        #expect(initial.volumes.isEmpty)
+        #expect(initial.smart == nil)
+        let visible = collector.collectDisk()
+        try #require(visible.volumes.first?.isRootVolume == true)
+        let background = collector.collectDisk(refreshDetails: false)
+        #expect(background.volumes == visible.volumes)
+        #expect(background.smart == visible.smart)
+        #expect(background.readBytesPerSec.isFinite && background.writeBytesPerSec.isFinite)
+        #expect(background.readIOPS >= 0 && background.writeIOPS >= 0)
+    }
+
     @Test func onlyBackgroundBatterySamplingIsThrottled() {
         let battery = BatteryMetrics(isPresent: true)
         for interval in [0.5, 1, 2, 5] {

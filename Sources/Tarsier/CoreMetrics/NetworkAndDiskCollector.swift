@@ -238,7 +238,7 @@ final class NetworkAndDiskCollector {
         )
     }
 
-    func collectDisk() -> DiskMetrics {
+    func collectDisk(refreshDetails: Bool = true) -> DiskMetrics {
         let now = Date().timeIntervalSinceReferenceDate
         var totalRead: UInt64 = 0
         var totalWrite: UInt64 = 0
@@ -302,15 +302,15 @@ final class NetworkAndDiskCollector {
         prevDiskWriteTimeNs = totalWriteTimeNs
         prevDiskTimestamp = now
 
-        // 多卷容量每 5 秒刷新一次（同步仅读取 <0.1ms statfs，变动超 10MB 会自动触发 APFS Purgeable 重算）
-        if lastVolumeCheckTime == 0 || (now - lastVolumeCheckTime) >= 5.0 {
+        // 后台历史只用读写速率和 IOPS，避免触发挂载卷遍历和 APFS 可清除空间查询。
+        if refreshDetails && (lastVolumeCheckTime == 0 || (now - lastVolumeCheckTime) >= 5.0) {
             cachedVolumes = volumeCollector.collectVolumes(now: now)
             lastVolumeCheckTime = now
         }
         let rootVolume = cachedVolumes.first(where: \.isRootVolume) ?? cachedVolumes.first
 
         // NVMe SMART 每 120 秒刷新一次
-        if lastSmartCheckTime == 0 || (now - lastSmartCheckTime) >= 120.0 {
+        if refreshDetails && (lastSmartCheckTime == 0 || (now - lastSmartCheckTime) >= 120.0) {
             cachedSmart = readNVMeSMART()
             lastSmartCheckTime = now
         }

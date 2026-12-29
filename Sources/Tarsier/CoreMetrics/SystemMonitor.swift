@@ -924,7 +924,7 @@ final class SystemMonitor: ObservableObject {
             // 4. 按需采集磁盘（仅窗口可见或写历史时；首采复用快速阶段快照并补齐 SMC 温度）
             var diskSnap: DiskMetrics? = nil
             if shouldScanDisk {
-                var d = earlyDiskSnap ?? self.metricsSampling.netDiskCollector.collectDisk()
+                var d = earlyDiskSnap ?? self.metricsSampling.netDiskCollector.collectDisk(refreshDetails: anyVisible || forceAll)
                 if d.smartTemperatureC == nil {
                     d.smartTemperatureC = self.lastThermalSnap.nandTemperatureC
                 }
