@@ -74,10 +74,11 @@ extension PerformanceSample {
     }
 }
 
-/// 近十分钟保留每次刷新，较早的数据使用约十秒一次的本地快照。
+/// 常驻最近十分钟。更早的快照只在查看长时段曲线时从 SQLite 补入。
 struct PerformanceHistory {
     private var live: [PerformanceSample] = []
     private var snapshots: [PerformanceSample] = []
+    private(set) var loadedRange: PerformanceRange?
 
     mutating func append(_ sample: PerformanceSample, isSnapshot: Bool) {
         let now = sample.timestamp
@@ -88,7 +89,8 @@ struct PerformanceHistory {
         live.removeFirst(live.prefix { $0.timestamp < now - PerformanceRange.tenMinutes.duration }.count)
         live.append(sample)
         if isSnapshot {
-            snapshots.removeFirst(snapshots.prefix { $0.timestamp < now - PerformanceRange.oneDay.duration }.count)
+            let cutoff = now - (loadedRange ?? .tenMinutes).duration
+            snapshots.removeFirst(snapshots.prefix { $0.timestamp < cutoff }.count)
             if snapshots.last?.timestamp != now { snapshots.append(sample) }
         }
     }
@@ -102,9 +104,18 @@ struct PerformanceHistory {
         return result.reversed()
     }
 
-    mutating func prepend(_ stored: [PerformanceSample]) {
+    mutating func prepend(_ stored: [PerformanceSample], for range: PerformanceRange = .oneDay) {
         let first = snapshots.first?.timestamp ?? .infinity
         snapshots.insert(contentsOf: stored.prefix { $0.timestamp < first }, at: 0)
+        loadedRange = range
+    }
+
+    mutating func trimSnapshots(to range: PerformanceRange) {
+        guard let loadedRange, loadedRange.duration > range.duration else { return }
+        self.loadedRange = range
+        let end = live.last?.timestamp ?? Date().timeIntervalSince1970
+        // 重新分配较小的数组，让长时段快照占用的底层缓冲区也能释放。
+        snapshots = Array(snapshots.drop { $0.timestamp < end - range.duration })
     }
 
     func chart(for range: PerformanceRange) -> PerformanceChartData {

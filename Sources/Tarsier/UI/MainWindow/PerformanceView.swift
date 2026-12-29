@@ -24,7 +24,10 @@ struct PerformanceView: View {
 
             PerformanceContent(monitor: monitor, navigation: monitor.navigation, charts: charts)
         }
-        .task { await monitor.loadPerformanceHistory() }
+        .task(id: monitor.isMainWindowVisible ? range : nil) {
+            guard monitor.isMainWindowVisible else { return }
+            await monitor.loadPerformanceHistory(for: range)
+        }
     }
 }
 

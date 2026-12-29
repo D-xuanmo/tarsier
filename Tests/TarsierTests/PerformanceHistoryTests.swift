@@ -49,6 +49,49 @@ struct PerformanceHistoryTests {
         #expect(history.chart(for: .oneDay).axis.timestamps == day.axis.timestamps)
     }
 
+    @Test func backgroundKeepsOnlyRecentSnapshotsAndAllLiveReadings() {
+        var history = PerformanceHistory()
+        for time in stride(from: 0, through: 86_400, by: 2) {
+            history.append(sample(Double(time)), isSnapshot: time.isMultiple(of: 10))
+        }
+        let live = history.chart(for: .tenMinutes)
+        #expect(live.samples.count == 301)
+        #expect(live.axis.timestamps.first == 85_800)
+        #expect(history.chart(for: .oneDay).samples.count == 61)
+        #expect(history.recentValues { $0.cpu }.count == 60)
+    }
+
+    @Test @MainActor func longerRangesReloadFromSQLiteAfterLeavingPerformance() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = HistoryStore(dbURL: dir.appendingPathComponent("history.sqlite"))
+        let now = Date().timeIntervalSince1970.rounded(.down)
+        let times = [now - 84_000, now - 3_000, now - 600, now - 60]
+        for time in times {
+            store.record(sample(time), topProcesses: []) { Issue.record($0) }
+        }
+        let short = try await store.fetchPerformance(through: now, range: .tenMinutes)
+        #expect(short.map(\.timestamp) == Array(times.suffix(2)))
+
+        let monitor = SystemMonitor(historyStore: store)
+        monitor.selectNav(.performance)
+        for range in [PerformanceRange.fiveMinutes, .oneHour, .oneDay, .oneHour, .oneDay] {
+            await monitor.loadPerformanceHistory(for: range)
+            let chart = monitor.performanceHistory.chart(for: range)
+            #expect(chart.axis.timestamps == times.filter { $0 >= chart.axis.end - range.duration })
+            #expect(chart.samples.allSatisfy { $0.details?.cores == [26, 70] })
+        }
+        monitor.selectNav(.history)
+        #expect(monitor.performanceHistory.chart(for: .oneDay).axis.timestamps == [now - 60])
+        monitor.selectNav(.performance)
+        await monitor.loadPerformanceHistory(for: .oneDay)
+        #expect(monitor.performanceHistory.chart(for: .oneDay).axis.timestamps == times)
+        try await monitor.clearHistory()
+        await monitor.loadPerformanceHistory(for: .oneDay)
+        #expect(monitor.performanceHistory.chart(for: .oneDay).samples.isEmpty)
+    }
+
     @Test func timeAxisPreservesGapsAndSkipsMissingReadings() {
         let axis = PerformanceAxis(range: .twoMinutes, end: 120, timestamps: [10, 12, 17, 19, 100, 120])
         let values: [Double?] = [10, nil, 0, 4, 9, 1]

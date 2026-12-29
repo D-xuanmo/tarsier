@@ -124,18 +124,18 @@ final class HistoryStore: @unchecked Sendable {
     }
 
     /// 性能页只读指标，不解析每个采样点的 Top 进程。
-    func fetchPerformance(through end: TimeInterval) async throws -> [PerformanceSample] {
-        try await withCheckedThrowingContinuation { continuation in
+    func fetchPerformance(through end: TimeInterval, range: PerformanceRange = .oneDay) async throws -> [PerformanceSample] {
+        let window = (end - range.duration)...end
+        return try await withCheckedThrowingContinuation { continuation in
             queue.async { [self] in
-                continuation.resume(with: Result { try readPerformance(through: end) })
+                continuation.resume(with: Result { try readPerformance(in: window) })
             }
         }
     }
 
-    private func readPerformance(through end: TimeInterval) throws -> [PerformanceSample] {
+    private func readPerformance(in window: ClosedRange<TimeInterval>) throws -> [PerformanceSample] {
         if let setupError { throw setupError }
         var result: [PerformanceSample] = []
-        let window = (end - PerformanceRange.oneDay.duration)...end
         try Self.readSamples(on: db, in: window, includingProcesses: false) { sample, _ in
             result.append(sample)
         }

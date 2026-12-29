@@ -363,7 +363,7 @@ final class SystemMonitor: ObservableObject {
     private var isPrivilegedTerminationInFlight: Bool = false
 
     private(set) var performanceHistory = PerformanceHistory()
-    private var didLoadPerformanceHistory = false
+    private var performanceHistoryRequest: UInt64 = 0
 
     // 进程页及浮窗仍使用最近 60 个读数，随每次采样刷新缓存，避免视图 body 反复扫描历史数组。
     private(set) var cpuHistory: [Double] = []
@@ -645,8 +645,10 @@ final class SystemMonitor: ObservableObject {
         deferredChangeWorkItem = nil
     }
 
-    private func refreshRecentHistoryCaches() {
+    private func refreshRecentHistoryCaches(menuBarOnly: Bool = false) {
         cpuHistory = performanceHistory.recentValues { $0.cpu }
+        // 后台只有菜单栏 CPU 波形使用这些缓存，重新显示窗口时再补齐其余曲线。
+        guard !menuBarOnly else { return }
         cpuSysHistory = performanceHistory.recentValues { $0.details?.cpuSystem }
         memHistory = performanceHistory.recentValues { $0.memory }
         netDownHistory = performanceHistory.recentValues { $0.netDown }
@@ -683,6 +685,7 @@ final class SystemMonitor: ObservableObject {
         isMainWindowVisible = visible
         if timer != nil { scheduleTimer() }
         if visible {
+            refreshRecentHistoryCaches()
             storageCacheEvictionTask?.cancel()
             storageCacheEvictionTask = nil
             sampleNow(includeConnections: activeNav == .connections, forceAll: true)
@@ -691,6 +694,7 @@ final class SystemMonitor: ObservableObject {
                 ensureDefaultStorageTargetSelected()
             }
         } else {
+            releaseLongRangeHistory()
             // 主窗口关闭后延迟 5 分钟自动释放大目录树缓存，保持后台常驻轻量化
             storageCacheEvictionTask?.cancel()
             storageCacheEvictionTask = Task { @MainActor [weak self] in
@@ -719,6 +723,7 @@ final class SystemMonitor: ObservableObject {
         if !visible {
             popoverTab = layout.enabledGroupTabs.first ?? .procs
         } else {
+            refreshRecentHistoryCaches()
             let includePorts = layout.needsPortsRefresh(activeGroupTab: popoverTab)
             sampleNow(includeConnections: includePorts, forceAll: true)
             refreshStorageVolumes()
@@ -753,6 +758,7 @@ final class SystemMonitor: ObservableObject {
 
     func selectNav(_ tab: MainNavTab) {
         guard activeNav != tab else { return }
+        if activeNav == .performance { releaseLongRangeHistory() }
         activeNav = tab
         switch tab {
         case .processes, .performance:
@@ -999,7 +1005,7 @@ final class SystemMonitor: ObservableObject {
                 self.cpu = cpuSnap
                 self.memory = memSnap
                 self.performanceHistory.append(sample, isSnapshot: shouldRecordHistory)
-                self.refreshRecentHistoryCaches()
+                self.refreshRecentHistoryCaches(menuBarOnly: !self.isMainWindowVisible && !self.isPopoverVisible)
                 if let netSnap { self.network = netSnap }
                 if let diskSnap { self.disk = diskSnap }
                 if let gpuSnap { self.gpu = gpuSnap }
@@ -1338,21 +1344,33 @@ final class SystemMonitor: ObservableObject {
         }
     }
 
-    func loadPerformanceHistory() async {
-        guard !didLoadPerformanceHistory else { return }
+    private func releaseLongRangeHistory() {
+        performanceHistoryRequest &+= 1
+        performanceHistory.trimSnapshots(to: .tenMinutes)
+    }
+
+    func loadPerformanceHistory(for range: PerformanceRange = .oneDay) async {
+        guard !Task.isCancelled else { return }
+        // 短时段共用十分钟的缓存，包含本次启动前的快照。
+        let requested: PerformanceRange = range.duration < PerformanceRange.tenMinutes.duration ? .tenMinutes : range
+        performanceHistoryRequest &+= 1
+        let request = performanceHistoryRequest
+        performanceHistory.trimSnapshots(to: requested)
+        guard performanceHistory.loadedRange != requested else { return }
         do {
-            let stored = try await historyStore.fetchPerformance(through: Date().timeIntervalSince1970)
-            guard !Task.isCancelled else { return }
+            let stored = try await historyStore.fetchPerformance(through: Date().timeIntervalSince1970, range: requested)
+            guard !Task.isCancelled, request == performanceHistoryRequest else { return }
             objectWillChange.send()
-            performanceHistory.prepend(stored)
-            didLoadPerformanceHistory = true
+            performanceHistory.prepend(stored, for: requested)
         } catch {
+            guard !Task.isCancelled, request == performanceHistoryRequest else { return }
             showToast(L10n.t("性能历史读取失败", "Performance history unavailable") + " · " + error.localizedDescription)
         }
     }
 
     func clearHistory() async throws {
         try await historyStore.clearAll()
+        performanceHistoryRequest &+= 1
         objectWillChange.send()
         performanceHistory = PerformanceHistory()
         refreshRecentHistoryCaches()
