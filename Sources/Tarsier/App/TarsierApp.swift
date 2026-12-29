@@ -10,10 +10,6 @@ final class TarsierAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         AppSettings.shared.applyAppearance()
-        if let iconURL = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
-           let iconImage = NSImage(contentsOf: iconURL) {
-            NSApp.applicationIconImage = iconImage
-        }
 
         let menuBar = MenuBarController()
         self.menuBarController = menuBar
