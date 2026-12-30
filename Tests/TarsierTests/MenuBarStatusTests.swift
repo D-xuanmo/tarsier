@@ -251,7 +251,7 @@ struct MenuBarStatusTests {
         #expect(!renderer.usesColorAccents)
         #expect(templateImage.isTemplate)
         #expect(templateImage.size.width == width)
-        #expect(templateImage.size.height >= MenuBarLayout.canvasHeight)
+        #expect(templateImage.size.height == MenuBarLayout.canvasHeight)
 
         // 模板图前景应保留满不透明度，避免系统着色时整体发灰
         let rep = try #require(NSBitmapImageRep(
@@ -380,6 +380,7 @@ struct MenuBarStatusTests {
         let netImage = try #require(netRenderer.cgImage)
         let fanImage = try #require(fanRenderer.cgImage)
         #expect(netImage.height == fanImage.height)
+        #expect(CGFloat(netImage.height) / netRenderer.scale <= MenuBarLayout.canvasHeight)
 
         let base = MenuBarReadings(
             showIcon: true,
@@ -443,6 +444,7 @@ struct MenuBarStatusTests {
     @MainActor
     @Test func pureCoreGraphicsMenuBarRendersAllItemsAndMatchesTemplateRules() throws {
         func renderOpaquePixelCount(_ image: NSImage, appearanceName: NSAppearance.Name) throws -> Int {
+            #expect(image.size.height == MenuBarLayout.canvasHeight)
             let appearance = try #require(NSAppearance(named: appearanceName))
             let rep = try #require(NSBitmapImageRep(
                 bitmapDataPlanes: nil,
@@ -464,6 +466,13 @@ struct MenuBarStatusTests {
                 NSGraphicsContext.restoreGraphicsState()
             }
             let data = try #require(rep.bitmapData)
+            // 2× 下最外侧一行像素应留空，包括高温和第二行手动转速的下划线。
+            for y in [0, rep.pixelsHigh - 1] {
+                let edgeIsClear = (0..<rep.pixelsWide).allSatisfy { x in
+                    data[y * rep.bytesPerRow + x * 4 + 3] == 0
+                }
+                #expect(edgeIsClear)
+            }
             var opaque = 0
             for y in 0..<rep.pixelsHigh {
                 for x in 0..<rep.pixelsWide {
@@ -513,7 +522,7 @@ struct MenuBarStatusTests {
             network: MenuBarMetricFormat.network(upBytesPerSec: 25 * 1024, downBytesPerSec: 1.2 * 1_048_576),
             battery: MenuBarMetricFormat.battery(60),
             power: MenuBarMetricFormat.power(42.5),
-            fans: [FanSensorMetrics(index: 0, currentRPM: 4200, controlMode: .manual), FanSensorMetrics(index: 1, currentRPM: 4300)]
+            fans: [FanSensorMetrics(index: 0, currentRPM: 4200, controlMode: .manual), FanSensorMetrics(index: 1, currentRPM: 4300, controlMode: .manual)]
         )
         renderer.hasSuggestion = true
         let coloredWidth = ceil(max(MenuBarLayout.minimumItemLength, renderer.contentWidth + MenuBarLayout.horizontalPadding * 2))

@@ -164,29 +164,27 @@ enum MenuBarLayout {
     static let iconToLabelSpacing: CGFloat = 3.5
     static let itemSpacing: CGFloat = 4.5
     static let metricIconSpacing: CGFloat = 1.5
-    static let metricIconSize: CGFloat = 9
-    static let batteryIconSize: CGFloat = 8.5
+    static let metricIconSize: CGFloat = 10.5
+    static let batteryIconSize: CGFloat = 10
     static let metricIconWeight: Font.Weight = .regular
     static let metricIconOpacity: Double = 0.76
     static let sparklineSize = CGSize(width: 16, height: 10)
-    static let metricFontSize: CGFloat = 10.5
+    static let metricFontSize: CGFloat = 13
     static let metricFontWeight: Font.Weight = .regular
     static let textTracking: CGFloat = -0.25
-    static let networkArrowSize: CGFloat = 6.5
-    static let networkArrowWidth: CGFloat = 6.5
+
+    // 网速和转速共用双行排版。每行 11 pt，收紧行距后为 22 pt 画布上下各留 1 pt。
+    static let stackedFontSize: CGFloat = 9
+    static let stackedFontWeight: Font.Weight = .medium
+    static let stackedTextTracking: CGFloat = -0.2
+    static let stackedLineSpacing: CGFloat = -2
+    static let networkArrowSize: CGFloat = 7.5
+    static let networkArrowWidth = networkArrowSize
     static let networkSpacing: CGFloat = 1.5
-    static let networkLineSpacing: CGFloat = -1.0
-    static let networkFontSize: CGFloat = 8
-    static let networkFontWeight: Font.Weight = .medium
-    static let networkTextTracking: CGFloat = -0.2
-    static let fanIconSize: CGFloat = 9.5
-    static let fanIconWidth: CGFloat = 9.5
+    static let fanIconSize: CGFloat = 10.5
+    static let fanIconWidth = fanIconSize
     static let fanSpacing: CGFloat = 1.5
-    static let fanLineSpacing: CGFloat = -1.0
-    static let fanRPMFontSize: CGFloat = 8
-    static let fanRPMFontWeight: Font.Weight = .medium
-    static let fanUnitFontSize: CGFloat = 7
-    static let fanTextTracking: CGFloat = -0.2
+    static let fanUnitFontSize: CGFloat = 8
     static let suggestionDotSize: CGFloat = 4.5
 }
 
@@ -440,8 +438,7 @@ final class MenuBarImageRenderer {
     }
 
     nonisolated(unsafe) private static let metricFont = NSFont.monospacedDigitSystemFont(ofSize: MenuBarLayout.metricFontSize, weight: .regular)
-    nonisolated(unsafe) private static let networkFont = NSFont.monospacedDigitSystemFont(ofSize: MenuBarLayout.networkFontSize, weight: .medium)
-    nonisolated(unsafe) private static let fanRPMFont = NSFont.monospacedDigitSystemFont(ofSize: MenuBarLayout.fanRPMFontSize, weight: .medium)
+    nonisolated(unsafe) private static let stackedFont = NSFont.monospacedDigitSystemFont(ofSize: MenuBarLayout.stackedFontSize, weight: .medium)
     nonisolated(unsafe) private static let fanUnitFont = NSFont.systemFont(ofSize: MenuBarLayout.fanUnitFontSize, weight: .regular)
 
     nonisolated(unsafe) private static var baseSymbolCache: [SymbolKey: NSImage] = [:]
@@ -642,11 +639,11 @@ final class MenuBarImageRenderer {
                 if let net = readings.network {
                     let upArrow = SymbolKey(name: "arrow.up", pointSize: MenuBarLayout.networkArrowSize, weightRaw: NSFont.Weight.semibold.rawValue)
                     let downArrow = SymbolKey(name: "arrow.down", pointSize: MenuBarLayout.networkArrowSize, weightRaw: NSFont.Weight.semibold.rawValue)
-                    let upSize = Self.measureText(net.upload, font: Self.networkFont, tracking: MenuBarLayout.networkTextTracking)
-                    let downSize = Self.measureText(net.download, font: Self.networkFont, tracking: MenuBarLayout.networkTextTracking)
+                    let upSize = Self.measureText(net.upload, font: Self.stackedFont, tracking: MenuBarLayout.stackedTextTracking)
+                    let downSize = Self.measureText(net.download, font: Self.stackedFont, tracking: MenuBarLayout.stackedTextTracking)
                     let textW = max(upSize.width, downSize.width)
                     let width = MenuBarLayout.networkArrowWidth + MenuBarLayout.networkSpacing + textW
-                    let height = max(16, upSize.height + downSize.height + MenuBarLayout.networkLineSpacing)
+                    let height = max(16, upSize.height + downSize.height + MenuBarLayout.stackedLineSpacing)
                     measured = .stackedNetwork(
                         upArrow: upArrow,
                         downArrow: downArrow,
@@ -690,25 +687,25 @@ final class MenuBarImageRenderer {
                         weightRaw: NSFont.Weight.regular.rawValue
                     )
                     let line1 = String(Int(round(max(0, readings.fans[0].currentRPM))))
-                    let line1Size = Self.measureText(line1, font: Self.fanRPMFont, tracking: MenuBarLayout.fanTextTracking)
+                    let line1Size = Self.measureText(line1, font: Self.stackedFont, tracking: MenuBarLayout.stackedTextTracking)
                     let line2: String
                     let line2Size: CGSize
                     let line2Manual: Bool
                     let line2IsUnit: Bool
                     if readings.fans.count >= 2 {
                         line2 = String(Int(round(max(0, readings.fans[1].currentRPM))))
-                        line2Size = Self.measureText(line2, font: Self.fanRPMFont, tracking: MenuBarLayout.fanTextTracking)
+                        line2Size = Self.measureText(line2, font: Self.stackedFont, tracking: MenuBarLayout.stackedTextTracking)
                         line2Manual = readings.fans[1].isManualMode
                         line2IsUnit = false
                     } else {
                         line2 = "RPM"
-                        line2Size = Self.measureText(line2, font: Self.fanUnitFont, tracking: MenuBarLayout.fanTextTracking)
+                        line2Size = Self.measureText(line2, font: Self.fanUnitFont, tracking: MenuBarLayout.stackedTextTracking)
                         line2Manual = false
                         line2IsUnit = true
                     }
                     let textW = max(line1Size.width, line2Size.width)
                     let width = MenuBarLayout.fanIconWidth + MenuBarLayout.fanSpacing + textW
-                    let height = max(16, line1Size.height + line2Size.height + MenuBarLayout.fanLineSpacing)
+                    let height = max(16, line1Size.height + line2Size.height + MenuBarLayout.stackedLineSpacing)
                     measured = .stackedFans(
                         symbol: sym,
                         anyRunning: anyRunning,
@@ -978,12 +975,12 @@ final class MenuBarImageRenderer {
                 }
 
             case .stackedNetwork(let upArrow, let downArrow, let upload, let uploadSize, let download, let downloadSize, let width, _):
-                let blockH = uploadSize.height + downloadSize.height + MenuBarLayout.networkLineSpacing
+                let blockH = uploadSize.height + downloadSize.height + MenuBarLayout.stackedLineSpacing
                 let topY = midY - blockH * 0.5
                 let textRight = x + width
                 let attrs: [NSAttributedString.Key: Any] = [
-                    .font: networkFont,
-                    .kern: MenuBarLayout.networkTextTracking,
+                    .font: stackedFont,
+                    .kern: MenuBarLayout.stackedTextTracking,
                     .foregroundColor: textColor
                 ]
                 if let img = tintedSymbol(for: upArrow, tint: iconTint) {
@@ -997,7 +994,7 @@ final class MenuBarImageRenderer {
                 }
                 (upload as NSString).draw(at: NSPoint(x: textRight - uploadSize.width, y: topY), withAttributes: attrs)
 
-                let row2Y = topY + uploadSize.height + MenuBarLayout.networkLineSpacing
+                let row2Y = topY + uploadSize.height + MenuBarLayout.stackedLineSpacing
                 if let img = tintedSymbol(for: downArrow, tint: iconTint) {
                     let rect = alignToBackingGrid(NSRect(
                         x: x + (MenuBarLayout.networkArrowWidth - img.size.width) * 0.5,
@@ -1022,12 +1019,12 @@ final class MenuBarImageRenderer {
                     ))
                     img.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1.0, respectFlipped: true, hints: nil)
                 }
-                let blockH = line1Size.height + line2Size.height + MenuBarLayout.fanLineSpacing
+                let blockH = line1Size.height + line2Size.height + MenuBarLayout.stackedLineSpacing
                 let topY = midY - blockH * 0.5
                 let textRight = x + width
                 var rpmAttrs: [NSAttributedString.Key: Any] = [
-                    .font: fanRPMFont,
-                    .kern: MenuBarLayout.fanTextTracking,
+                    .font: stackedFont,
+                    .kern: MenuBarLayout.stackedTextTracking,
                     .foregroundColor: textColor
                 ]
                 if line1Manual && !isTemplate {
@@ -1037,11 +1034,11 @@ final class MenuBarImageRenderer {
                 let line1X = textRight - line1Size.width
                 (line1 as NSString).draw(at: NSPoint(x: line1X, y: topY), withAttributes: rpmAttrs)
 
-                let row2Y = topY + line1Size.height + MenuBarLayout.fanLineSpacing
+                let row2Y = topY + line1Size.height + MenuBarLayout.stackedLineSpacing
                 let line2X = textRight - line2Size.width
                 var row2Attrs: [NSAttributedString.Key: Any] = [
-                    .font: line2IsUnit ? fanUnitFont : fanRPMFont,
-                    .kern: MenuBarLayout.fanTextTracking,
+                    .font: line2IsUnit ? fanUnitFont : stackedFont,
+                    .kern: MenuBarLayout.stackedTextTracking,
                     .foregroundColor: textColor
                 ]
                 if line2Manual && !isTemplate {
@@ -1531,7 +1528,7 @@ struct MenuBarNetworkSpeedView: View {
         Grid(
             alignment: .trailing,
             horizontalSpacing: MenuBarLayout.networkSpacing,
-            verticalSpacing: MenuBarLayout.networkLineSpacing
+            verticalSpacing: MenuBarLayout.stackedLineSpacing
         ) {
             speedRow(symbol: "arrow.up", text: network.upload)
             speedRow(symbol: "arrow.down", text: network.download)
@@ -1547,8 +1544,8 @@ struct MenuBarNetworkSpeedView: View {
                 .gridColumnAlignment(.center)
 
             Text(verbatim: text)
-                .font(.system(size: MenuBarLayout.networkFontSize, weight: MenuBarLayout.networkFontWeight).monospacedDigit())
-                .tracking(MenuBarLayout.networkTextTracking)
+                .font(.system(size: MenuBarLayout.stackedFontSize, weight: MenuBarLayout.stackedFontWeight).monospacedDigit())
+                .tracking(MenuBarLayout.stackedTextTracking)
                 .foregroundStyle(primaryColor)
                 .lineLimit(1)
         }
@@ -1580,7 +1577,7 @@ struct MenuBarFanSpeedView: View {
                 .foregroundStyle(iconTint)
                 .frame(width: MenuBarLayout.fanIconWidth, alignment: .center)
 
-            VStack(alignment: .trailing, spacing: MenuBarLayout.fanLineSpacing) {
+            VStack(alignment: .trailing, spacing: MenuBarLayout.stackedLineSpacing) {
                 if fans.count >= 2 {
                     fanLine(rpm: fans[0].currentRPM, isManual: fans[0].isManualMode)
                     fanLine(rpm: fans[1].currentRPM, isManual: fans[1].isManualMode)
@@ -1588,7 +1585,7 @@ struct MenuBarFanSpeedView: View {
                     fanLine(rpm: first.currentRPM, isManual: first.isManualMode)
                     Text("RPM")
                         .font(.system(size: MenuBarLayout.fanUnitFontSize, weight: .regular))
-                        .tracking(MenuBarLayout.fanTextTracking)
+                        .tracking(MenuBarLayout.stackedTextTracking)
                         .foregroundStyle(primaryColor)
                         .lineLimit(1)
                 }
@@ -1599,8 +1596,8 @@ struct MenuBarFanSpeedView: View {
     private func fanLine(rpm: Double, isManual: Bool) -> some View {
         let rounded = Int(round(max(0, rpm)))
         return Text(verbatim: String(rounded))
-            .font(.system(size: MenuBarLayout.fanRPMFontSize, weight: MenuBarLayout.fanRPMFontWeight).monospacedDigit())
-            .tracking(MenuBarLayout.fanTextTracking)
+            .font(.system(size: MenuBarLayout.stackedFontSize, weight: MenuBarLayout.stackedFontWeight).monospacedDigit())
+            .tracking(MenuBarLayout.stackedTextTracking)
             .foregroundStyle(primaryColor)
             .underline(isManual && !isTemplate, color: TarsierPalette.warning)
             .lineLimit(1)
