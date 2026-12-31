@@ -1,11 +1,41 @@
 import AppKit
+import Combine
 
 @MainActor
 final class TarsierAppDelegate: NSObject, NSApplicationDelegate {
     private var menuBarController: MenuBarController?
+    private var menuLanguageSubscription: AnyCancellable?
     private let floatingPanel = FloatingPanelController()
     private let mainWindow = MainWindowController()
     private var didAutoShowPopover = false
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        menuLanguageSubscription = AppSettings.shared.$language.sink { language in
+            NSApp.mainMenu = Self.makeMainMenu(language: language.resolved)
+        }
+    }
+
+    private static func makeMainMenu(language: ResolvedLanguage) -> NSMenu {
+        let english = language == .en
+        let menu = NSMenu()
+        let appMenu = NSMenu(title: "Tarsier")
+        menu.addItem(withTitle: appMenu.title, action: nil, keyEquivalent: "").submenu = appMenu
+        appMenu.addItem(
+            withTitle: english ? "Quit Tarsier" : "退出 Tarsier",
+            action: #selector(NSApplication.terminate(_:)),
+            keyEquivalent: ""
+        )
+
+        // 纯 AppKit 入口不会自动生成编辑菜单。保留空 target，让当前编辑器处理快捷键。
+        let edit = NSMenu(title: english ? "Edit" : "编辑")
+        menu.addItem(withTitle: edit.title, action: nil, keyEquivalent: "").submenu = edit
+        edit.addItem(withTitle: english ? "Cut" : "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: english ? "Copy" : "复制", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: english ? "Paste" : "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(.separator())
+        edit.addItem(withTitle: english ? "Select All" : "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        return menu
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)

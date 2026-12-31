@@ -64,7 +64,7 @@ Open **History Analysis**, choose a time range and click **Peak CPU** to see the
 | Fans are loud or the battery drains quickly | Compare CPU, memory, disk, network, GPU, battery and thermal charts in **Performance**. Supported Macs also show a chassis heat map, fan speeds and NVMe SMART data. |
 | A development server reports a busy port | Enter `:3000` in **Ports** for an exact match. Once you verify the owner, **Release** asks that process to quit. |
 | A file won’t move or a disk won’t eject | Drop a file, folder or external drive into **File Locks** to see which processes are using it. Save your work before releasing locks. |
-| An app keeps starting in the background | **Processes** flags a restart and shows the new PID. Check the associated services in **Startup Items** before stopping them. Stopping all services for an app can affect its other background tasks. |
+| An app keeps starting in the background | **Processes** flags a restart and shows the new PID. In **Startup Items**, check the associated services or press ⌘V in the search field to paste a service name or executable path. Stopping all services for an app can affect its other background tasks. |
 
 ## Put everyday tools in the menu bar
 
