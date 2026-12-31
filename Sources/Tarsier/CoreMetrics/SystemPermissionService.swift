@@ -72,8 +72,8 @@ enum SystemPermissionKind: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .fullDiskAccess:
             return L10n.t(
-                "授权后需彻底重启 Tarsier 生效；本地重编后若开关已开仍无效，可点「已开启仍无效？」重置旧记录",
-                "Relaunch Tarsier after granting; if already ON after a rebuild, use \"Already enabled?\" to reset stale TCC records"
+                "开关已打开时，请先重启 Tarsier。若仍无效，在系统设置中移除旧条目，用「+」重新添加当前应用。",
+                "If already enabled, relaunch Tarsier. If access is still unavailable, remove the old entry and use + to add the current app."
             )
         case .accessibility:
             return L10n.t(
@@ -402,8 +402,6 @@ final class SystemPermissionCenter: ObservableObject {
     @Published private(set) var fullDiskAccessStatus: SystemPermissionStatus = .unknown
     @Published private(set) var accessibilityStatus: SystemPermissionStatus = .unknown
     @Published private(set) var inputMonitoringStatus: SystemPermissionStatus = .unknown
-    /// 记录本次运行中已跳转过系统设置、授权后通常需要重启生效的权限
-    @Published private(set) var pendingRelaunchKinds: Set<SystemPermissionKind> = []
     /// 正在执行 TCC 清理的权限集合（防止重复触发管理员弹窗）
     @Published private(set) var resettingKinds: Set<SystemPermissionKind> = []
     /// 当前是否正在由权限中心发起重启（用于避免退出时重复弹温控确认框）
@@ -441,8 +439,6 @@ final class SystemPermissionCenter: ObservableObject {
         let im: SystemPermissionStatus = state.inputMonitoringGranted ? .granted : .notGranted
         if accessibilityStatus != ax { accessibilityStatus = ax }
         if inputMonitoringStatus != im { inputMonitoringStatus = im }
-        if ax == .granted { pendingRelaunchKinds.remove(.accessibility) }
-        if im == .granted { pendingRelaunchKinds.remove(.inputMonitoring) }
     }
 
     func refresh(_ kind: SystemPermissionKind) {
@@ -468,9 +464,6 @@ final class SystemPermissionCenter: ObservableObject {
             if accessibilityStatus != latest { accessibilityStatus = latest }
         case .inputMonitoring:
             if inputMonitoringStatus != latest { inputMonitoringStatus = latest }
-        }
-        if latest == .granted {
-            pendingRelaunchKinds.remove(kind)
         }
     }
 
@@ -506,12 +499,8 @@ final class SystemPermissionCenter: ObservableObject {
                 break
             }
         }
-        let notGranted = status(for: kind) != .granted
-        if kind.requiresAppRelaunchAfterGrant && !useHelper && notGranted {
-            pendingRelaunchKinds.insert(kind)
-        }
         SystemPermissionService.openSystemSettings(for: kind)
-        if showDragGuide ?? notGranted {
+        if showDragGuide ?? (status(for: kind) != .granted) {
             PermissionDragGuideWindowController.shared.show(for: kind)
         }
     }
@@ -531,9 +520,6 @@ final class SystemPermissionCenter: ObservableObject {
                 return
             }
             self.resettingKinds.remove(kind)
-            if succeeded && kind.requiresAppRelaunchAfterGrant && !kind.usesKeyLockHelper {
-                self.pendingRelaunchKinds.insert(kind)
-            }
             self.refreshAll()
             if showGuide {
                 PermissionDragGuideWindowController.shared.show(for: kind)

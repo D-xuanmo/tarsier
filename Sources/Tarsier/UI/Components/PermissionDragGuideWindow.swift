@@ -8,6 +8,7 @@ enum PermissionDragGuideLayout {
     static let cardWidth: CGFloat = 436
     static let shadowPadding: CGFloat = 24
     static let defaultSidebarWidth: CGFloat = 212
+    static let settingsFooterHeight: CGFloat = 48
 
     /// 将 CoreGraphics 左上角原点坐标（主屏顶边向下）转换为 AppKit 左下角原点坐标
     static func convertCGWindowRectToAppKit(_ cgRect: CGRect, primaryScreenHeight: CGFloat) -> NSRect {
@@ -35,8 +36,8 @@ enum PermissionDragGuideLayout {
             } else {
                 cardX = settings.midX - cardW / 2.0
             }
-            // 贴合在系统设置窗口底部边缘偏上 14pt，箭头自然指向上方应用列表
-            let cardY = settings.minY + 14
+            // 连同浮窗的透明边缘一起避开列表下方的「+」「−」按钮。
+            let cardY = settings.minY + settingsFooterHeight + shadowPadding
             rawCardOrigin = NSPoint(x: cardX, y: cardY)
         } else {
             // 找不到系统设置窗口时退回屏幕中下方
@@ -66,18 +67,58 @@ final class PermissionDragGuideWindowController {
 
     @MainActor
     final class GuideModel: ObservableObject {
-        @Published var kind: SystemPermissionKind = .fullDiskAccess
-        @Published var hasCompletedDrop: Bool = false
-        @Published var isDraggingApp: Bool = false
+        enum DragState {
+            case ready, dragging, notAccepted, dropped
+        }
+
+        @Published private(set) var kind: SystemPermissionKind = .fullDiskAccess
+        @Published var dragState: DragState = .ready
         @Published var isGrantedBannerVisible: Bool = false
         @Published var statusNote: String? = nil
+        private var helperURL: URL?
+
+        func prepare(for kind: SystemPermissionKind) {
+            self.kind = kind
+            helperURL = kind.usesKeyLockHelper ? KeyLockHelperManager.shared.ensureInstalled() : nil
+            dragState = .ready
+            isGrantedBannerVisible = false
+            statusNote = nil
+        }
+
+        var needsRelaunchCue: Bool {
+            kind.requiresAppRelaunchAfterGrant && helperURL == nil
+        }
+
+        func beginDrag() {
+            statusNote = nil
+            dragState = .dragging
+        }
+
+        func endDrag(_ operation: NSDragOperation) {
+            guard dragState == .dragging else { return }
+            // AppKit 只报告拖放结果，无法据此判断接收方或系统开关状态。
+            dragState = operation.isEmpty ? .notAccepted : .dropped
+        }
+
+        var dragHint: String {
+            switch dragState {
+            case .ready, .dragging:
+                return needsRelaunchCue
+                    ? L10n.t("未列出时，向上拖入或点「+」添加。已开启可直接重启。", "Drag up or click + to add the app. If already enabled, just relaunch.")
+                    : L10n.t("未列出时，向上拖入或点「+」添加。", "If the app is missing, drag it up or click + to add it.")
+            case .notAccepted:
+                return needsRelaunchCue
+                    ? L10n.t("拖放未完成。未列出请点「+」添加，已开启可直接重启。", "Drop incomplete. Click + if missing, or relaunch if already enabled.")
+                    : L10n.t("拖放未完成。未列出请点「+」添加。", "Drop incomplete. Click + if the app is missing.")
+            case .dropped:
+                return needsRelaunchCue
+                    ? L10n.t("请确认开关已打开再重启。未列出请点「+」添加。", "Check the switch before relaunching. Click + if the app is missing.")
+                    : L10n.t("请确认开关已打开。未列出请点「+」添加。", "Check the switch. Click + if the app is missing.")
+            }
+        }
 
         var appBundleURL: URL {
-            if (kind == .accessibility || kind == .inputMonitoring),
-               let helperURL = KeyLockHelperManager.shared.ensureInstalled() {
-                return helperURL.standardizedFileURL
-            }
-            return Bundle.main.bundleURL.standardizedFileURL
+            (helperURL ?? Bundle.main.bundleURL).standardizedFileURL
         }
 
         var isAppBundle: Bool {
@@ -85,8 +126,7 @@ final class PermissionDragGuideWindowController {
         }
 
         var appDisplayName: String {
-            if (kind == .accessibility || kind == .inputMonitoring),
-               KeyLockHelperManager.shared.isHelperAvailable {
+            if helperURL != nil {
                 return L10n.t(KeyLockProtocol.displayNameZh, KeyLockProtocol.displayNameEn)
             }
             return (Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
@@ -115,14 +155,7 @@ final class PermissionDragGuideWindowController {
         autoDismissWorkItem?.cancel()
         autoDismissWorkItem = nil
 
-        let switchingKind = model.kind != kind
-        model.kind = kind
-        if switchingKind || panel == nil {
-            model.hasCompletedDrop = false
-            model.isDraggingApp = false
-            model.isGrantedBannerVisible = false
-            model.statusNote = nil
-        }
+        model.prepare(for: kind)
         userManuallyMovedPanel = false
         sawSystemSettingsWindow = false
         missingSettingsTicks = 0
@@ -141,7 +174,7 @@ final class PermissionDragGuideWindowController {
         // 系统设置首次冷启动可能慢于 openURL，补几次轻量贴合确保自动落位并保持置顶
         for delay in [0.25, 0.6, 1.1] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                guard let self, self.panel != nil, !self.userManuallyMovedPanel else { return }
+                guard let self, self.panel != nil, !self.userManuallyMovedPanel, self.model.dragState != .dragging else { return }
                 self.repositionRelativeToSystemSettings(force: false)
                 self.panel?.orderFrontRegardless()
             }
@@ -172,29 +205,23 @@ final class PermissionDragGuideWindowController {
             permissions: SystemPermissionCenter.shared,
             onClose: { [weak self] in self?.close() },
             onDragStarted: { [weak self] in
-                self?.model.isDraggingApp = true
+                self?.model.beginDrag()
             },
             onDragEnded: { [weak self] operation in
                 guard let self else { return }
-                self.model.isDraggingApp = false
-                if !operation.isEmpty {
-                    self.model.hasCompletedDrop = true
-                    self.model.statusNote = nil
-                    if self.model.kind == .accessibility || self.model.kind == .inputMonitoring {
-                        KeyLockHelperManager.shared.requestProbe(force: true)
-                    }
-                    SystemPermissionCenter.shared.refresh(self.model.kind)
+                self.model.endDrag(operation)
+                if self.model.kind.usesKeyLockHelper {
+                    KeyLockHelperManager.shared.requestProbe(force: true)
                 }
+                self.handlePollTick()
             },
             onResetTCC: { [weak self] in
                 guard let self else { return }
                 let targetKind = self.model.kind
                 SystemPermissionCenter.shared.resetRecord(for: targetKind, showGuide: false) { [weak self] ok in
-                    guard let self else { return }
-                    self.model.hasCompletedDrop = false
-                    self.model.statusNote = ok
-                        ? L10n.t("旧签名记录已清理，请直接将下方 Tarsier 拖入上方列表", "Old TCC record cleared — drag Tarsier into the list above")
-                        : L10n.t("请在上方列表中选中 Tarsier 点左下角「−」移除，再把下方 Tarsier 拖入", "Select Tarsier above, click '−' to remove, then drag Tarsier into the list")
+                    guard let self, self.model.kind == targetKind else { return }
+                    self.model.dragState = .ready
+                    self.model.statusNote = ok ? targetKind.localizedResetSuccessMessage : targetKind.localizedResetFallbackMessage
                     self.repositionRelativeToSystemSettings(force: true)
                     self.panel?.orderFrontRegardless()
                 }
@@ -271,6 +298,8 @@ final class PermissionDragGuideWindowController {
             return
         }
 
+        // 拖放期间保留原生拖拽源，不移动浮窗或用成功提示替换拖拽条。
+        guard model.dragState != .dragging else { return }
         // 1. 实时刷新当前目标权限状态，已授权时展示绿勾并自动收起
         let kind = model.kind
         SystemPermissionCenter.shared.refresh(kind)
@@ -286,8 +315,13 @@ final class PermissionDragGuideWindowController {
             return
         }
 
+        if model.isGrantedBannerVisible {
+            autoDismissWorkItem?.cancel()
+            autoDismissWorkItem = nil
+            model.isGrantedBannerVisible = false
+        }
+
         // 2. 跟踪系统设置窗口位置，若用户关闭系统设置则自动收起浮层
-        guard !model.isDraggingApp else { return }
         if let rect = findSystemSettingsWindowRect() {
             sawSystemSettingsWindow = true
             missingSettingsTicks = 0
@@ -397,10 +431,6 @@ private struct PermissionDragGuideContentView: View {
 
     @State private var arrowFloatingUp: Bool = false
 
-    private var needsRelaunchCue: Bool {
-        model.kind.requiresAppRelaunchAfterGrant
-    }
-
     private var isResetting: Bool {
         permissions.isResetting(model.kind)
     }
@@ -430,8 +460,8 @@ private struct PermissionDragGuideContentView: View {
                     AppBundleDraggablePill(
                         bundleURL: model.appBundleURL,
                         appName: model.appDisplayName,
-                        isDragging: model.isDraggingApp,
-                        hasDropped: model.hasCompletedDrop,
+                        isDragging: model.dragState == .dragging,
+                        hasDropped: model.dragState == .dropped,
                         onDragStarted: onDragStarted,
                         onDragEnded: onDragEnded
                     )
@@ -440,7 +470,9 @@ private struct PermissionDragGuideContentView: View {
                     nonBundleFallbackRow
                 }
 
-                footerRow
+                if !model.isGrantedBannerVisible {
+                    footerRow
+                }
             }
         }
         .padding(.horizontal, 14)
@@ -496,10 +528,10 @@ private struct PermissionDragGuideContentView: View {
                     .foregroundStyle(.primary)
                     .lineLimit(2)
 
-                if let note = model.statusNote {
-                    Text(note)
+                if !model.isGrantedBannerVisible && (model.statusNote != nil || model.isAppBundle) {
+                    Text(model.statusNote ?? model.dragHint)
                         .font(.system(size: 10.5))
-                        .foregroundStyle(TarsierPalette.warning)
+                        .foregroundStyle(model.statusNote != nil || model.dragState == .notAccepted ? TarsierPalette.warning : Color.secondary)
                         .lineLimit(2)
                 }
             }
@@ -516,25 +548,12 @@ private struct PermissionDragGuideContentView: View {
             ))
             .fontWeight(.semibold)
             .foregroundStyle(TarsierPalette.success)
-        } else if model.hasCompletedDrop && needsRelaunchCue {
-            Text(L10n.t(
-                "已拖入列表，请确认开关已开启，然后点下方「重启生效」",
-                "Dropped! Make sure it's toggled ON, then click Relaunch below"
-            ))
-            .fontWeight(.medium)
         } else {
-            let permissionName = model.kind.localizedTitle
-            if !L10n.isEnglish {
-                (Text("将 ")
-                    + Text(model.appDisplayName).bold()
-                    + Text(" 拖入上方列表以授予 ")
-                    + Text("「\(permissionName)」").bold())
-            } else {
-                (Text("Drag ")
-                    + Text(model.appDisplayName).bold()
-                    + Text(" to the list above to allow ")
-                    + Text(permissionName).bold())
-            }
+            Text(L10n.t(
+                "在「\(model.kind.localizedTitle)」中开启 \(model.appDisplayName)",
+                "Enable \(model.appDisplayName) in \(model.kind.localizedTitle)"
+            ))
+            .fontWeight(.semibold)
         }
     }
 
@@ -589,7 +608,7 @@ private struct PermissionDragGuideContentView: View {
                         .font(.system(size: 9.5, weight: .semibold))
                     Text(isResetting
                          ? L10n.t("重置中...", "Resetting...")
-                         : L10n.t("已开启仍无效？重置旧记录", "Already ON? Reset TCC"))
+                         : L10n.t("重置旧记录", "Reset Old Entry"))
                         .font(.system(size: 10.5, weight: .medium))
                 }
                 .foregroundStyle(.secondary)
@@ -599,33 +618,34 @@ private struct PermissionDragGuideContentView: View {
 
             Spacer(minLength: 4)
 
-            if !model.isGrantedBannerVisible {
-                if needsRelaunchCue {
-                    Button(action: onRelaunch) {
-                        HStack(spacing: 4) {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.system(size: 9.5, weight: .bold))
-                            Text(L10n.t("重启 Tarsier 生效", "Relaunch to Apply"))
-                                .font(.system(size: 10.5, weight: .semibold))
-                        }
-                        .foregroundStyle(model.hasCompletedDrop ? Color.white : TarsierPalette.accent)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(
-                            (model.hasCompletedDrop ? TarsierPalette.accentSolid : TarsierPalette.accent.opacity(0.12)),
-                            in: Capsule()
-                        )
-                    }
+            if model.isAppBundle {
+                Button(L10n.t("访达定位", "Show in Finder"), action: onRevealInFinder)
                     .buttonStyle(.plain)
-                } else {
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(TarsierPalette.accent.opacity(0.75))
-                            .frame(width: 5.5, height: 5.5)
-                        Text(L10n.t("等待授权自动识别…", "Waiting for grant…"))
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.tertiary)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(TarsierPalette.accent)
+            }
+            if model.needsRelaunchCue {
+                Button(action: onRelaunch) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 9.5, weight: .bold))
+                        Text(L10n.t("重启 Tarsier", "Relaunch Tarsier"))
+                            .font(.system(size: 10.5, weight: .semibold))
                     }
+                    .foregroundStyle(Color.white)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(TarsierPalette.accentSolid, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            } else {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(TarsierPalette.accent.opacity(0.75))
+                        .frame(width: 5.5, height: 5.5)
+                    Text(L10n.t("等待授权自动识别…", "Waiting for grant…"))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.tertiary)
                 }
             }
         }
@@ -664,7 +684,7 @@ private struct AppBundleDraggablePill: NSViewRepresentable {
     }
 }
 
-private final class AppBundleDragNSView: NSView, NSDraggingSource {
+final class AppBundleDragNSView: NSView, NSDraggingSource {
     private var bundleURL: URL
     private var appName: String
     private var isHovered: Bool = false
@@ -699,6 +719,11 @@ private final class AppBundleDragNSView: NSView, NSDraggingSource {
     override var mouseDownCanMoveWindow: Bool { false }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    // 图标和文字仅用于展示。让整行接收非激活浮窗的首击，避免子控件吃掉按下事件或拖动窗口。
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        super.hitTest(point) == nil ? nil : self
+    }
 
     private func setupUI() {
         wantsLayer = true

@@ -204,6 +204,61 @@ struct SystemToolsTests {
         #expect(unknown == .unknown)
     }
 
+    @Test @MainActor func permissionDragStartsAnywhereOnTheAppRow() throws {
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 436, height: 132))
+        let row = AppBundleDragNSView(bundleURL: Bundle.main.bundleURL, appName: "Tarsier")
+        row.frame = NSRect(x: 54, y: 44, width: 368, height: 44)
+        container.addSubview(row)
+        container.layoutSubtreeIfNeeded()
+
+        // 图标、名称、提示和把手都必须保留拖拽条的首击行为。
+        try #require(!row.subviews.isEmpty)
+        for part in row.subviews {
+            let point = NSPoint(x: part.frame.midX, y: part.frame.midY)
+            let hit = try #require(container.hitTest(row.convert(point, to: container)))
+            #expect(hit === row)
+            #expect(!hit.mouseDownCanMoveWindow)
+            #expect(hit.acceptsFirstMouse(for: nil))
+        }
+        #expect(container.hitTest(NSPoint(x: row.frame.midX, y: row.frame.midY)) === row)
+        #expect(container.hitTest(.zero) !== row)
+        row.isHidden = true
+        #expect(container.hitTest(NSPoint(x: row.frame.midX, y: row.frame.midY)) !== row)
+    }
+
+    @Test @MainActor func permissionDragFeedbackSeparatesDropFromGrant() {
+        let model = PermissionDragGuideWindowController.GuideModel()
+        model.prepare(for: .fullDiskAccess)
+        let initialHint = model.dragHint
+        #expect(model.needsRelaunchCue)
+        #expect(model.appBundleURL == Bundle.main.bundleURL.standardizedFileURL)
+
+        for operation in [NSDragOperation.copy, .link, .generic] {
+            model.statusNote = "previous attempt"
+            model.beginDrag()
+            #expect(model.dragState == .dragging)
+            #expect(model.statusNote == nil)
+            model.endDrag(operation)
+            #expect(model.dragState == .dropped)
+            #expect(!model.isGrantedBannerVisible)
+            let droppedHint = model.dragHint
+            #expect(droppedHint != initialHint)
+
+            model.beginDrag()
+            model.endDrag([])
+            #expect(model.dragState == .notAccepted)
+            #expect(!model.isGrantedBannerVisible)
+            #expect(model.dragHint != initialHint && model.dragHint != droppedHint)
+            #expect(model.dragHint.contains("+"))
+        }
+
+        model.beginDrag()
+        model.prepare(for: .fullDiskAccess)
+        model.endDrag(.copy)
+        #expect(model.dragState == .ready)
+        #expect(model.dragHint == initialHint)
+    }
+
     @Test func permissionDragGuideLayoutConvertsCoordinatesAndClampsToScreen() {
         // CoreGraphics (y向下) -> AppKit (y向上)
         let cgRect = CGRect(x: 200, y: 120, width: 715, height: 640)
@@ -211,16 +266,16 @@ struct SystemToolsTests {
         #expect(appKitRect == NSRect(x: 200, y: 320, width: 715, height: 640))
 
         let screen = NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let panelSize = NSSize(width: 484, height: 212)
+        let panelSize = NSSize(width: 484, height: 236)
         let origin = PermissionDragGuideLayout.calculatePanelOrigin(
             settingsWindowRect: appKitRect,
             visibleScreenFrame: screen,
             panelSize: panelSize
         )
         let cardOriginX = origin.x + PermissionDragGuideLayout.shadowPadding
-        let cardOriginY = origin.y + PermissionDragGuideLayout.shadowPadding
-        // 贴合在系统设置右侧列表底部
-        #expect(cardOriginY == appKitRect.minY + 14)
+        // 保留系统设置底部添加/移除按钮的点击空间，包括透明的浮窗边缘。
+        #expect(origin.y >= appKitRect.minY + 48)
+        #expect(origin.y + panelSize.height < appKitRect.maxY)
         #expect(cardOriginX > appKitRect.minX + PermissionDragGuideLayout.defaultSidebarWidth)
 
         // 极端靠边位置仍应被安全裁剪回屏幕可见区

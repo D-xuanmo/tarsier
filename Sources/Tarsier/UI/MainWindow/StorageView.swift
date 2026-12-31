@@ -305,16 +305,15 @@ struct StorageView: View {
 
             Spacer(minLength: 8)
 
-            // 权限受限精简胶囊：点击直达系统设置并弹出底部拖拽授权引导浮层（重启生效与 TCC 重置统一收口在浮层内）
+            // 打开设置或完成拖放都不能证明系统开关已打开。
             if permissions.fullDiskAccessStatus == .notGranted {
-                let waitingRelaunch = permissions.pendingRelaunchKinds.contains(.fullDiskAccess)
                 Button {
                     permissions.openSystemSettings(for: .fullDiskAccess, showDragGuide: true)
                 } label: {
                     HStack(spacing: 5) {
-                        Image(systemName: waitingRelaunch ? "arrow.clockwise.circle.fill" : "exclamationmark.shield.fill")
+                        Image(systemName: "exclamationmark.shield.fill")
                             .font(.system(size: 10.5))
-                        Text(waitingRelaunch ? L10n.t("重启生效 / 全盘权限", "Relaunch / Disk Access") : L10n.t("授予全盘权限", "Grant Disk Access"))
+                        Text(L10n.t("设置全盘权限", "Set Up Disk Access"))
                             .font(.system(size: 11, weight: .semibold))
                     }
                     .foregroundStyle(TarsierPalette.warning)
@@ -326,7 +325,7 @@ struct StorageView: View {
                     )
                 }
                 .buttonStyle(.plain)
-                .help(L10n.t("点击打开系统设置并弹出拖拽引导浮层，可将 Tarsier 直接拖入列表授权或一键重启生效", "Click to open Full Disk Access settings with the drag-to-grant guide overlay"))
+                .help(L10n.t("打开完全磁盘访问权限设置。若已开启，请重启 Tarsier。", "Open Full Disk Access settings. If already enabled, relaunch Tarsier."))
             }
 
             if activeTab == .spaceCleanup {
